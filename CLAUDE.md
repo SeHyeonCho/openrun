@@ -1,12 +1,12 @@
 # OpenRun
 
-선착순 티켓 예매 동시성 엔진이다. 어떤 동시 요청에서도 좌석을 초과 판매(oversell)하지 않는 것이 핵심 불변식이다.
+소규모 공연을 위한 선착순 좌석 예매 서비스다. 어떤 동시 요청에서도 좌석을 초과 판매(oversell)하지 않는 것이 핵심 불변식이다.
 
 ## 기술 스택
 
 - Java 21, Spring Boot 4.1, Gradle
 - MySQL 8.4. Redis는 쓰는 단계(가상 대기열, 서버 여러 대)에서 그때 맞는 클라이언트와 함께 넣는다
-- 로컬 인프라(MySQL)는 Docker Compose로 띄우고, 애플리케이션은 IDE에서 실행한다
+- 로컬 인프라(MySQL)는 Docker Compose로 띄우고, 애플리케이션은 `bootRun`으로 실행한다(IDE에서 실행해도 된다. 아래 "로컬 실행")
 - 구매자 화면: TypeScript, React, Vite, React Router, React Query, MSW(목 API), Vitest. `frontend/`에 있다
 
 ## 명령어
