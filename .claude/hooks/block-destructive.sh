@@ -1,7 +1,8 @@
 #!/bin/bash
-# PreToolUse(Bash) 훅: 커밋하지 않은 작업을 지우는 명령을 막는다.
+# PreToolUse(Bash) 훅: 커밋하지 않은 작업을 지우는 명령과, 리뷰 스레드를 직접 해결 처리하는 호출을 막는다.
 # 권한 규칙은 명령 앞부분만 맞춰 보므로 `bash -c '...'` 안의 명령까지 보려고 훅으로 둔다.
-# 막는 것: git clean, git checkout -- / git checkout ., git restore(--staged만 쓴 경우 제외), rm -rf
+# 막는 것: git clean, git checkout -- / git checkout ., git restore(--staged만 쓴 경우 제외), rm -rf,
+#         GraphQL resolveReviewThread·unresolveReviewThread(스레드는 CodeRabbit이 해결한다. CLAUDE.md 코드 리뷰)
 
 input=$(cat)
 
@@ -18,6 +19,11 @@ block() {
     echo "필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요." >&2
     exit 2
 }
+
+if printf '%s\n' "$cmd" | grep -q 'gh api' && printf '%s\n' "$cmd" | grep -q 'resolveReviewThread'; then
+    echo "[block-destructive] 리뷰 스레드는 직접 해결 처리하지 않습니다(CLAUDE.md 코드 리뷰). CodeRabbit이 답글과 새 커밋을 보고 해결하게 하세요." >&2
+    exit 2
+fi
 
 git_sub='git([[:space:]]+-C[[:space:]]+[^[:space:]]+)?[[:space:]]+'
 
