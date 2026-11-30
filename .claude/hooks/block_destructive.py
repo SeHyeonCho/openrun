@@ -292,7 +292,7 @@ def check_text(text, depth=0):
             for inner in item.substitutions:
                 check_text(inner, depth + 1)
     for pipeline in pipelines(items):
-        values = [w.value for words, _ in pipeline for w in words]
+        values = split_env_strings([w.value for words, _ in pipeline for w in words])
         has_shell = any(name(v) in SHELLS for v in values)
         to_gh_api = any(name(v) == 'gh' for v in values) and 'api' in values
         for position, (words, inputs) in enumerate(pipeline):
@@ -363,7 +363,8 @@ def shell_reads_stdin(values):
         j = 0
         while j < len(args):
             arg = args[j]
-            if arg == '--':
+            if arg in ('--', '-'):
+                # 단독 -는 --와 같은 옵션 끝 표시다(bash - < script.sh는 표준 입력을 읽는다)
                 j += 1
                 break
             if arg in ('--rcfile', '--init-file'):
@@ -405,18 +406,9 @@ def check_argv(argv, depth):
     args = argv[1:]
 
     if command == 'env':
-        # env -S(--split-string)는 문자열을 다시 단어로 나눠 실행한다
-        for k, arg in enumerate(args):
-            if arg.startswith('--split-string='):
-                check_text(arg.split('=', 1)[1], depth + 1)
-            elif arg == '--split-string' and k + 1 < len(args):
-                check_text(args[k + 1], depth + 1)
-            elif arg.startswith('-') and not arg.startswith('--') and 'S' in arg:
-                value = arg[arg.index('S') + 1:]
-                if value:
-                    check_text(value, depth + 1)
-                elif k + 1 < len(args):
-                    check_text(args[k + 1], depth + 1)
+        # env -S(--split-string)는 문자열을 단어로 나눠 뒤의 인자와 이어 실행한다(env -S 'git -C .' clean -fd)
+        argv = split_env_strings(argv)
+        args = argv[1:]
     if command in WRAPPERS:
         # 감싸는 명령의 옵션 값까지 정확히 알 수 없으므로, 뒤의 모든 위치를 명령의 시작으로 보고 검사한다
         for start in range(1, len(argv)):
