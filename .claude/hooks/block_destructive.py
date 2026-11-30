@@ -397,23 +397,14 @@ def check_argv(argv, depth):
 
 
 def check_env_split(args):
-    """env가 실행할 명령 앞의 옵션에 -S·--split-string이 있으면 막는다. 명령 뒤의 -S(git commit -S 등)는 env 옵션이 아니다."""
-    k = 0
-    while k < len(args):
-        arg = args[k]
-        if arg == '--' or not (arg.startswith('-') or ASSIGNMENT.match(arg)):
-            return
-        if arg.startswith('--split-string') or (len(long_head := arg.split('=', 1)[0]) >= 4 and '--split-string'.startswith(long_head)):
+    """env의 인자 가운데 S가 든 짧은 옵션 묶음(-S, -iS)이나 --s로 시작하는 긴 옵션(--split-string과 그 축약형)이 있으면 막는다.
+    env가 실행할 명령이 어디서 시작하는지는 옵션 문법(축약형, 값을 받는 옵션)을 다시 읽어야 알 수 있으므로,
+    위치를 가리지 않고 모든 인자를 본다. 그래서 env로 감싼 명령의 -S(env git commit -S)도 막힌다."""
+    for arg in args:
+        if arg.startswith('--s'):
             raise Blocked('env -S / --split-string')
-        if arg.startswith('-') and not arg.startswith('--'):
-            flags = short_flags(arg, 'uCS')
-            if 'S' in flags:
-                raise Blocked('env -S / --split-string')
-            if arg[-1] in 'uC' and len(flags) == len(arg) - 1:
-                k += 1  # -u 이름, -C 디렉터리의 값
-        elif arg in ('--unset', '--chdir'):
-            k += 1
-        k += 1
+        if arg.startswith('-') and not arg.startswith('--') and 'S' in arg[1:]:
+            raise Blocked('env -S / --split-string')
 
 
 def check_git(args):
