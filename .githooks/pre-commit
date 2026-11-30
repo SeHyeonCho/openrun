@@ -20,8 +20,17 @@ EOF
     exit 1
 fi
 
-if git diff --cached --name-only --diff-filter=ACMRD | grep -q '^frontend/'; then
-    root=$(git rev-parse --show-toplevel)
+root=$(git rev-parse --show-toplevel)
+# 출력 문자열 대신 경로 제한과 종료 코드로 본다. --no-renames로 frontend/ 밖으로 옮긴 파일도 삭제로 잡고,
+# 경로를 글자로 비교하지 않아 따옴표로 감싸 나오는 파일명(한글 등)도 놓치지 않는다
+git diff --cached --quiet --no-renames -- "$root/frontend"
+frontend_changed=$?
+if [ "$frontend_changed" -gt 1 ]; then
+    echo "[pre-commit] 스테이징한 화면 파일을 확인하지 못했습니다(git diff 종료 코드 $frontend_changed)." >&2
+    exit 1
+fi
+
+if [ "$frontend_changed" -eq 1 ]; then
     if [ ! -d "$root/frontend/node_modules" ]; then
         echo "[pre-commit] 화면 파일이 커밋에 있어 타입 검사가 필요합니다. frontend/에서 npm ci를 먼저 실행하세요." >&2
         exit 1
