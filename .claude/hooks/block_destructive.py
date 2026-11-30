@@ -7,6 +7,7 @@
 - 파이프로 이어진 명령 묶음에 셸이 있으면, 묶음이 받는 heredoc과 here-string을 모두 명령으로 검사한다
 - 셸이 표준 입력에서 명령을 읽으면(파이프 뒤의 bash, bash < 파일) 그 내용을 알 수 없으므로 막는다
 - 명령 치환이 너무 깊게 겹쳐 끝까지 보지 못하면 막는다
+- env -S·--split-string은 문자열을 다시 명령으로 쪼개는 별도 문법(역슬래시+밑줄 구분, 겹침 등)이라 해석하지 않고 막는다
 - gh api가 받는 요청 본문(heredoc, here-string)에 resolveReviewThread가 있으면 막는다.
   파일로 넘기는 요청(--input file.json)은 내용을 볼 수 없어 settings.json의 deny 규칙에 맡긴다
 그래서 `echo git clean`처럼 실행되지 않는 명령도 막힐 수 있다. 그럴 때는 스크립트를 파일로 써서 실행한다.
@@ -292,7 +293,7 @@ def check_text(text, depth=0):
             for inner in item.substitutions:
                 check_text(inner, depth + 1)
     for pipeline in pipelines(items):
-        values = split_env_strings([w.value for words, _ in pipeline for w in words])
+        values = [w.value for words, _ in pipeline for w in words]
         has_shell = any(name(v) in SHELLS for v in values)
         to_gh_api = any(name(v) == 'gh' for v in values) and 'api' in values
         for position, (words, inputs) in enumerate(pipeline):
@@ -315,46 +316,9 @@ def check_text(text, depth=0):
                         check_text(inner, depth + 1)
 
 
-def words_of(text):
-    return [item.value for item in lex(text) if isinstance(item, Word)]
-
-
-def split_env_strings(values):
-    """env -S·--split-string의 문자열을 단어로 풀어 그 자리에 넣는다. 바깥 명령의 입력 정보와 함께 판정하려는 것이다."""
-    out = []
-    seen_env = False
-    k = 0
-    while k < len(values):
-        value = values[k]
-        if name(value) == 'env':
-            seen_env = True
-        if seen_env and value == '--split-string' and k + 1 < len(values):
-            out.extend(words_of(values[k + 1]))
-            k += 2
-            continue
-        if seen_env and value.startswith('--split-string='):
-            out.extend(words_of(value.split('=', 1)[1]))
-            k += 1
-            continue
-        if seen_env and value.startswith('-') and not value.startswith('--') and 'S' in value:
-            rest = value[value.index('S') + 1:]
-            if rest:
-                out.extend(words_of(rest))
-                k += 1
-                continue
-            if k + 1 < len(values):
-                out.extend(words_of(values[k + 1]))
-                k += 2
-                continue
-        out.append(value)
-        k += 1
-    return out
-
-
 def shell_reads_stdin(values):
     """셸이 -c 문자열이나 스크립트 파일 없이(또는 -s로) 표준 입력에서 명령을 읽는지 본다.
     값을 받는 셸 옵션(-o errexit, +O 이름, --rcfile 파일)의 값은 스크립트 파일로 보지 않는다."""
-    values = split_env_strings(values)
     for k, value in enumerate(values):
         if name(value) not in SHELLS:
             continue
@@ -406,9 +370,7 @@ def check_argv(argv, depth):
     args = argv[1:]
 
     if command == 'env':
-        # env -S(--split-string)는 문자열을 단어로 나눠 뒤의 인자와 이어 실행한다(env -S 'git -C .' clean -fd)
-        argv = split_env_strings(argv)
-        args = argv[1:]
+        check_env_split(args)
     if command in WRAPPERS:
         # 감싸는 명령의 옵션 값까지 정확히 알 수 없으므로, 뒤의 모든 위치를 명령의 시작으로 보고 검사한다
         for start in range(1, len(argv)):
@@ -432,6 +394,26 @@ def check_argv(argv, depth):
     elif command == 'gh':
         if args[:1] == ['api'] and any('resolveReviewThread' in a for a in args):
             raise Blocked('resolveReviewThread')
+
+
+def check_env_split(args):
+    """env가 실행할 명령 앞의 옵션에 -S·--split-string이 있으면 막는다. 명령 뒤의 -S(git commit -S 등)는 env 옵션이 아니다."""
+    k = 0
+    while k < len(args):
+        arg = args[k]
+        if arg == '--' or not (arg.startswith('-') or ASSIGNMENT.match(arg)):
+            return
+        if arg.startswith('--split-string') or (len(long_head := arg.split('=', 1)[0]) >= 4 and '--split-string'.startswith(long_head)):
+            raise Blocked('env -S / --split-string')
+        if arg.startswith('-') and not arg.startswith('--'):
+            flags = short_flags(arg, 'uCS')
+            if 'S' in flags:
+                raise Blocked('env -S / --split-string')
+            if arg[-1] in 'uC' and len(flags) == len(arg) - 1:
+                k += 1  # -u 이름, -C 디렉터리의 값
+        elif arg in ('--unset', '--chdir'):
+            k += 1
+        k += 1
 
 
 def check_git(args):
