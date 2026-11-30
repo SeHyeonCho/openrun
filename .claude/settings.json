@@ -26,7 +26,9 @@
     "ask": [
       "Bash(git push *)",
       "Bash(gh issue create *)",
-      "Bash(gh pr create *)"
+      "Bash(gh pr create *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh api *merge*)"
     ],
     "deny": [
       "Read(//**/.env)",
@@ -41,6 +43,19 @@
       "Bash(git push * main)",
       "Bash(git push * main:*)",
       "Bash(git reset --hard*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/block-destructive.sh"
+          }
+        ]
+      }
     ]
   }
 }
