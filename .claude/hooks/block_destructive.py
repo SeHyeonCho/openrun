@@ -315,17 +315,74 @@ def check_text(text, depth=0):
                         check_text(inner, depth + 1)
 
 
+def words_of(text):
+    return [item.value for item in lex(text) if isinstance(item, Word)]
+
+
+def split_env_strings(values):
+    """env -S·--split-string의 문자열을 단어로 풀어 그 자리에 넣는다. 바깥 명령의 입력 정보와 함께 판정하려는 것이다."""
+    out = []
+    seen_env = False
+    k = 0
+    while k < len(values):
+        value = values[k]
+        if name(value) == 'env':
+            seen_env = True
+        if seen_env and value == '--split-string' and k + 1 < len(values):
+            out.extend(words_of(values[k + 1]))
+            k += 2
+            continue
+        if seen_env and value.startswith('--split-string='):
+            out.extend(words_of(value.split('=', 1)[1]))
+            k += 1
+            continue
+        if seen_env and value.startswith('-') and not value.startswith('--') and 'S' in value:
+            rest = value[value.index('S') + 1:]
+            if rest:
+                out.extend(words_of(rest))
+                k += 1
+                continue
+            if k + 1 < len(values):
+                out.extend(words_of(values[k + 1]))
+                k += 2
+                continue
+        out.append(value)
+        k += 1
+    return out
+
+
 def shell_reads_stdin(values):
-    """셸이 -c 문자열이나 스크립트 파일 없이(또는 -s로) 표준 입력에서 명령을 읽는지 본다."""
+    """셸이 -c 문자열이나 스크립트 파일 없이(또는 -s로) 표준 입력에서 명령을 읽는지 본다.
+    값을 받는 셸 옵션(-o errexit, +O 이름, --rcfile 파일)의 값은 스크립트 파일로 보지 않는다."""
+    values = split_env_strings(values)
     for k, value in enumerate(values):
         if name(value) not in SHELLS:
             continue
         args = values[k + 1:]
-        if any(a.startswith('-') and not a.startswith('--') and 'c' in a[1:] for a in args):
-            return False
-        if any(a.startswith('-') and not a.startswith('--') and 's' in a[1:] for a in args):
-            return True
-        return not any(not a.startswith('-') for a in args)
+        stdin_flag = False
+        j = 0
+        while j < len(args):
+            arg = args[j]
+            if arg == '--':
+                j += 1
+                break
+            if arg in ('--rcfile', '--init-file'):
+                j += 2
+                continue
+            if arg.startswith('--'):
+                j += 1
+                continue
+            if arg[:1] in ('-', '+') and len(arg) > 1:
+                flags = arg[1:]
+                if arg[0] == '-' and 'c' in flags:
+                    return False
+                if arg[0] == '-' and 's' in flags:
+                    stdin_flag = True
+                j += 2 if flags[-1] in 'oO' else 1
+                continue
+            break
+        has_script = j < len(args)
+        return stdin_flag or not has_script
     return False
 
 
