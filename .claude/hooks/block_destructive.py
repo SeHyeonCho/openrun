@@ -1,6 +1,7 @@
 """PreToolUse(Bash) 훅 본체: 커밋하지 않은 작업을 지우는 명령과 리뷰 스레드를 직접 해결 처리하는 호출을 막는다.
 
-판정 기준은 "셸이 실제로 실행할 명령"이다. 명령 문자열을 셸처럼 단어로 나누고(따옴표, 줄 잇기, 명령 구분자),
+판정 기준은 "셸이 실제로 실행할 명령"이다. 작은따옴표 밖의 명령 치환($(...), `...`, <(...))을 먼저 꺼내 검사하고,
+명령 문자열을 셸처럼 단어로 나눈 뒤(따옴표, 줄 잇기, 명령 구분자, 리다이렉트),
 명령마다 실행 파일 이름과 옵션을 해석해 판정한다. `bash -c`, `eval`, `find -exec`의 안쪽 명령도 같은 방법으로 본다.
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담거나 인코딩한 명령은 해석하지 않는다.
 """
@@ -25,15 +26,83 @@ class Blocked(Exception):
 
 def tokens(text):
     text = text.replace('\\\n', '')
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()`\n')
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()`<>\n')
     lexer.whitespace = ' \t\r'
+    # 공백과 구분 문자로만 나눈다. 끄면 한글·+·@·: 같은 문자가 든 경로가 여러 단어로 쪼개진다
+    lexer.whitespace_split = True
     lexer.commenters = ''
     return list(lexer)
 
 
+def matching_paren(text, start):
+    depth = 0
+    quote = None
+    i = start
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == quote:
+                quote = None
+            elif c == '\\' and quote == '"':
+                i += 1
+        elif c in ('"', "'"):
+            quote = c
+        elif c == '\\':
+            i += 1
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(text)
+
+
+def substitutions(text):
+    """작은따옴표 밖에 있는 $(...), `...`, <(...), >(...)의 안쪽 명령을 꺼낸다. 큰따옴표 안에서도 셸이 실행하는 부분이다."""
+    found = []
+    quote = None
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == '\\':
+            i += 1
+        elif c == "'" and quote is None:
+            quote = "'"
+        elif c == '"':
+            quote = None if quote == '"' else '"'
+        elif c in '$<>' and text[i + 1:i + 2] == '(' and text[i + 2:i + 3] != '(':
+            end = matching_paren(text, i + 1)
+            found.append(text[i + 2:end])
+            i = end
+        elif c == '`':
+            end = text.find('`', i + 1)
+            end = len(text) if end < 0 else end
+            found.append(text[i + 1:end])
+            i = end
+        i += 1
+    return found
+
+
+def is_redirect(token):
+    return bool(token) and set(token) <= set('<>&') and ('<' in token or '>' in token)
+
+
 def commands(text):
     current = []
+    skip_target = False
     for token in tokens(text):
+        if skip_target:
+            # 리다이렉트 뒤의 파일 이름은 명령이나 인자가 아니다
+            skip_target = False
+            continue
+        if is_redirect(token):
+            skip_target = True
+            continue
         if token and set(token) <= SEPARATORS:
             if current:
                 yield current
@@ -53,9 +122,23 @@ def long_option(arg, full, minimum=3):
     return len(head) >= minimum and full.startswith(head)
 
 
+def short_flags(arg, value_options=''):
+    """붙여 쓴 짧은 옵션(-df)을 한 글자씩 읽는다. 값을 받는 옵션을 만나면 그 뒤는 값이라 멈춘다."""
+    flags = set()
+    if not arg.startswith('-') or arg.startswith('--') or len(arg) < 2:
+        return flags
+    for flag in arg[1:]:
+        flags.add(flag)
+        if flag in value_options:
+            break
+    return flags
+
+
 def check_text(text, depth=0):
     if depth > 5:
         return
+    for inner in substitutions(text):
+        check_text(inner, depth + 1)
     for argv in commands(text):
         check_argv(argv, depth)
 
@@ -107,10 +190,12 @@ def check_git(args):
     if sub == 'checkout':
         if any(a == '--' or a == '.' or a.startswith('./') for a in rest):
             raise Blocked('git checkout -- / . / ./경로')
-        if any(a in ('-f', '--force') or (a.startswith('-') and not a.startswith('--') and 'f' in a[1:]) for a in rest):
+        # -b, -B는 브랜치 이름을 값으로 받는다(-bfoo의 f는 옵션이 아니다)
+        if any(long_option(a, '--force') or 'f' in short_flags(a, 'bB') for a in rest):
             raise Blocked('git checkout -f')
     if sub == 'switch':
-        if any(long_option(a, '--discard-changes') or a in ('-f', '--force') for a in rest):
+        # -c, -C는 브랜치 이름을 값으로 받는다
+        if any(long_option(a, '--discard-changes') or long_option(a, '--force') or 'f' in short_flags(a, 'cC') for a in rest):
             raise Blocked('git switch --discard-changes / -f')
     if sub == 'restore':
         check_restore(rest)
@@ -136,16 +221,12 @@ def check_restore(args):
             elif (long_option(arg, '--source', minimum=4) or long_option(arg, '--pathspec-from-file')) and '=' not in arg:
                 j += 1
         elif arg.startswith('-') and len(arg) > 1:
-            flags = arg[1:]
-            for k, flag in enumerate(flags):
-                if flag == 'S':
-                    staged = True
-                elif flag == 'W':
-                    worktree = True
-                elif flag == 's':
-                    if k == len(flags) - 1:
-                        j += 1
-                    break
+            # -s는 소스를 값으로 받는다(-sTEST의 S는 --staged가 아니다)
+            flags = short_flags(arg, 's')
+            staged = staged or 'S' in flags
+            worktree = worktree or 'W' in flags
+            if arg[1:].find('s') == len(arg) - 2:
+                j += 1
         j += 1
     if worktree or not staged:
         raise Blocked('git restore')
@@ -159,9 +240,10 @@ def check_rm(args):
         if arg.startswith('--'):
             recursive = recursive or long_option(arg, '--recursive')
             force = force or long_option(arg, '--force')
-        elif arg.startswith('-') and len(arg) > 1:
-            recursive = recursive or 'r' in arg[1:] or 'R' in arg[1:]
-            force = force or 'f' in arg[1:]
+        else:
+            flags = short_flags(arg)
+            recursive = recursive or 'r' in flags or 'R' in flags
+            force = force or 'f' in flags
     if recursive and force:
         raise Blocked('rm -rf')
 
