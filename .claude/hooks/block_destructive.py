@@ -1,40 +1,44 @@
 """PreToolUse(Bash) 훅 본체: 커밋하지 않은 작업을 지우는 명령과 리뷰 스레드를 직접 해결 처리하는 호출을 막는다.
 
-판정 기준은 "셸이 실제로 실행할 명령"이다. 작은따옴표 밖의 명령 치환($(...), `...`, <(...))을 먼저 꺼내 검사하고,
-명령 문자열을 셸처럼 단어로 나눈 뒤(따옴표, 줄 잇기, 명령 구분자, 리다이렉트),
-명령마다 실행 파일 이름과 옵션을 해석해 판정한다. `bash -c`, `eval`, `find -exec`의 안쪽 명령도 같은 방법으로 본다.
+판정 기준은 "셸이 실제로 실행할 명령"이다. 명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고,
+따옴표 밖의 연산자로만 명령을 나눈다. 셸이 실행하는 명령 치환($(...), `...`, 따옴표 밖의 <(...))과
+셸이 받는 heredoc 본문은 꺼내서 같은 방법으로 검사한다. 명령마다 실행 파일 이름과 옵션을 해석해 판정한다.
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담거나 인코딩한 명령은 해석하지 않는다.
 """
 import json
 import os
 import re
-import shlex
 import sys
 
-SEPARATORS = {';', '&', '|', '(', ')', '`', '\n'}
 WRAPPERS = {'sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'xargs', 'nohup', 'time', 'nice', 'timeout', 'caffeinate'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 GIT_VALUE_OPTIONS = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path', '--super-prefix', '--attr-source'}
 ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 # 명령 앞에 오는 셸 예약어(for ... ; do rm ...)는 건너뛰고 그 뒤를 명령으로 본다
 KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '}'}
+OPERATOR_CHARS = ';&|<>'
+WORD_BREAK = ' \t\r\n' + OPERATOR_CHARS + '()'
 
 
 class Blocked(Exception):
     pass
 
 
-def tokens(text):
-    text = text.replace('\\\n', '')
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()`<>\n')
-    lexer.whitespace = ' \t\r'
-    # 공백과 구분 문자로만 나눈다. 끄면 한글·+·@·: 같은 문자가 든 경로가 여러 단어로 쪼개진다
-    lexer.whitespace_split = True
-    lexer.commenters = ''
-    return list(lexer)
+class Word:
+    def __init__(self, value, quoted, substitutions):
+        self.value = value
+        self.quoted = quoted
+        self.substitutions = substitutions
+
+
+class Operator:
+    def __init__(self, value):
+        self.value = value
+        self.heredoc = None  # << 연산자면 (본문, 구분자에 따옴표가 있었는지)
 
 
 def matching_paren(text, start):
+    """text[start]의 '('와 짝인 ')'의 위치. 따옴표 안의 괄호는 세지 않는다."""
     depth = 0
     quote = None
     i = start
@@ -59,58 +63,158 @@ def matching_paren(text, start):
     return len(text)
 
 
-def substitutions(text):
-    """작은따옴표 밖에 있는 $(...), `...`, <(...), >(...)의 안쪽 명령을 꺼낸다. 큰따옴표 안에서도 셸이 실행하는 부분이다."""
+def closing_backtick(text, start):
+    i = start + 1
+    while i < len(text):
+        if text[i] == '\\':
+            i += 2
+            continue
+        if text[i] == '`':
+            return i
+        i += 1
+    return len(text)
+
+
+def read_substitution(text, i, found):
+    """text[i]에서 시작하는 $(...), $((...)), `...`를 읽어 실행되는 명령은 found에 넣고, 끝난 다음 위치를 돌려준다."""
+    if text[i] == '`':
+        end = closing_backtick(text, i)
+        found.append(text[i + 1:end])
+        return end + 1
+    end = matching_paren(text, i + 1)
+    if text[i + 2:i + 3] != '(':
+        found.append(text[i + 2:end])
+    return end + 1
+
+
+def read_word(text, i):
+    chars = []
+    quoted = False
     found = []
-    quote = None
+    while i < len(text) and text[i] not in WORD_BREAK:
+        c = text[i]
+        if c == '\\':
+            if text[i + 1:i + 2] != '\n':
+                chars.append(text[i + 1:i + 2])
+                quoted = True
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            end = len(text) if end < 0 else end
+            chars.append(text[i + 1:end])
+            quoted = True
+            i = end + 1
+        elif c == '"':
+            quoted = True
+            i += 1
+            while i < len(text) and text[i] != '"':
+                if text[i] == '\\':
+                    if text[i + 1:i + 2] != '\n':
+                        chars.append(text[i + 1:i + 2])
+                    i += 2
+                elif text[i] == '`' or (text[i] == '$' and text[i + 1:i + 2] == '('):
+                    start = i
+                    i = read_substitution(text, i, found)
+                    chars.append(text[start:i])
+                else:
+                    chars.append(text[i])
+                    i += 1
+            i += 1
+        elif c == '`' or (c == '$' and text[i + 1:i + 2] == '('):
+            start = i
+            i = read_substitution(text, i, found)
+            chars.append(text[start:i])
+        else:
+            chars.append(c)
+            i += 1
+    return Word(''.join(chars), quoted, found), i
+
+
+def read_heredoc(text, i, delimiter, strip_tabs):
+    lines = []
+    while i < len(text):
+        end = text.find('\n', i)
+        end = len(text) if end < 0 else end
+        line = text[i:end]
+        i = end + 1
+        if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+            return '\n'.join(lines), i
+        lines.append(line)
+    return '\n'.join(lines), len(text)
+
+
+def lex(text):
+    items = []
+    pending = []  # 줄이 끝나면 본문을 읽을 heredoc: (연산자, 구분자, 탭 제거 여부)
     i = 0
     while i < len(text):
         c = text[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif c == '\\':
+        if c in ' \t\r':
             i += 1
-        elif c == "'" and quote is None:
-            quote = "'"
-        elif c == '"':
-            quote = None if quote == '"' else '"'
-        elif c in '$<>' and text[i + 1:i + 2] == '(' and text[i + 2:i + 3] != '(':
+        elif c == '\\' and text[i + 1:i + 2] == '\n':
+            i += 2
+        elif c == '\n':
+            items.append(Operator('\n'))
+            i += 1
+            for operator, delimiter, quoted, strip_tabs in pending:
+                body, i = read_heredoc(text, i, delimiter, strip_tabs)
+                operator.heredoc = (body, quoted)
+            pending = []
+        elif c in '<>' and text[i + 1:i + 2] == '(':
+            # 따옴표 밖의 프로세스 치환은 실행된다
             end = matching_paren(text, i + 1)
-            found.append(text[i + 2:end])
-            i = end
-        elif c == '`':
-            end = text.find('`', i + 1)
-            end = len(text) if end < 0 else end
-            found.append(text[i + 1:end])
-            i = end
-        i += 1
-    return found
-
-
-def is_redirect(token):
-    return bool(token) and set(token) <= set('<>&') and ('<' in token or '>' in token)
-
-
-def commands(text):
-    current = []
-    skip_target = False
-    for token in tokens(text):
-        if skip_target:
-            # 리다이렉트 뒤의 파일 이름은 명령이나 인자가 아니다
-            skip_target = False
-            continue
-        if is_redirect(token):
-            skip_target = True
-            continue
-        if token and set(token) <= SEPARATORS:
-            if current:
-                yield current
-            current = []
+            items.append(Word(text[i:end + 1], False, [text[i + 2:end]]))
+            i = end + 1
+        elif c in '()':
+            items.append(Operator(c))
+            i += 1
+        elif c in OPERATOR_CHARS:
+            j = i
+            while j < len(text) and text[j] in OPERATOR_CHARS:
+                j += 1
+            if text[i:j] == '<<' and text[j:j + 1] == '-':
+                j += 1
+            operator = Operator(text[i:j])
+            items.append(operator)
+            i = j
+            if operator.value in ('<<', '<<-'):
+                while i < len(text) and text[i] in ' \t':
+                    i += 1
+                delimiter, i = read_word(text, i)
+                items.append(delimiter)
+                pending.append((operator, delimiter.value, delimiter.quoted, operator.value == '<<-'))
         else:
-            current.append(token)
-    if current:
-        yield current
+            word, i = read_word(text, i)
+            items.append(word)
+    return items
+
+
+def is_redirect(operator):
+    return '<' in operator.value or '>' in operator.value
+
+
+def commands(items):
+    """따옴표 밖의 연산자로 명령을 나눈다. 리다이렉트는 뒤의 파일 이름 단어 하나만 건너뛴다."""
+    words, heredocs = [], []
+    skip_target = False
+    for item in items:
+        if isinstance(item, Word):
+            if skip_target:
+                skip_target = False
+            else:
+                words.append(item.value)
+            continue
+        skip_target = False
+        if is_redirect(item):
+            skip_target = True
+            if item.heredoc is not None:
+                heredocs.append(item.heredoc)
+            continue
+        if words or heredocs:
+            yield words, heredocs
+        words, heredocs = [], []
+    if words or heredocs:
+        yield words, heredocs
 
 
 def name(word):
@@ -134,13 +238,37 @@ def short_flags(arg, value_options=''):
     return flags
 
 
+def substitutions_in_heredoc(body):
+    """따옴표 없는 구분자의 heredoc 본문은 따옴표가 글자일 뿐이고, $(...)와 `...`만 실행된다."""
+    found = []
+    i = 0
+    while i < len(body):
+        if body[i] == '\\':
+            i += 2
+        elif body[i] == '`' or (body[i] == '$' and body[i + 1:i + 2] == '('):
+            i = read_substitution(body, i, found)
+        else:
+            i += 1
+    return found
+
+
 def check_text(text, depth=0):
     if depth > 5:
         return
-    for inner in substitutions(text):
-        check_text(inner, depth + 1)
-    for argv in commands(text):
-        check_argv(argv, depth)
+    items = lex(text)
+    for item in items:
+        if isinstance(item, Word):
+            for inner in item.substitutions:
+                check_text(inner, depth + 1)
+    for words, heredocs in commands(items):
+        check_argv(words, depth)
+        for body, quoted in heredocs:
+            if any(name(w) in SHELLS for w in words):
+                # 셸이 본문을 받으면 본문이 그대로 실행된다
+                check_text(body, depth + 1)
+            elif not quoted:
+                for inner in substitutions_in_heredoc(body):
+                    check_text(inner, depth + 1)
 
 
 def check_argv(argv, depth):
@@ -281,8 +409,8 @@ def main():
             print(f'[block-destructive] 커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {blocked}', file=sys.stderr)
             print('필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요.', file=sys.stderr)
         return 2
-    except ValueError:
-        # 따옴표가 닫히지 않는 등 해석하지 못하면, 막을 명령 이름이 글자로라도 있을 때 막는다
+    except Exception:
+        # 해석하다 예상하지 못한 오류가 나면, 막을 명령 이름이 글자로라도 있을 때 막는다
         if FALLBACK.search(command):
             print('[block-destructive] 명령을 해석하지 못했고, 지울 수 있는 명령 이름이 들어 있어 막았습니다. '
                   '스크립트를 파일로 써서 실행하세요.', file=sys.stderr)
