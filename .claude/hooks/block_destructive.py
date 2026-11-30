@@ -5,10 +5,12 @@
 - 명령의 첫 단어만이 아니라 따옴표 밖 단어의 모든 위치에서 위험한 명령이 시작되는지 본다
 - 셸이 실행하는 명령 치환($(...), `...`, 산술식 안의 치환, 따옴표 밖의 <(...))은 꺼내서 검사한다
 - 파이프로 이어진 명령 묶음에 셸이 있으면, 묶음이 받는 heredoc과 here-string을 모두 명령으로 검사한다
+- 셸이 표준 입력에서 명령을 읽으면(파이프 뒤의 bash, bash < 파일) 그 내용을 알 수 없으므로 막는다
+- 명령 치환이 너무 깊게 겹쳐 끝까지 보지 못하면 막는다
 - gh api가 받는 요청 본문(heredoc, here-string)에 resolveReviewThread가 있으면 막는다.
   파일로 넘기는 요청(--input file.json)은 내용을 볼 수 없어 settings.json의 deny 규칙에 맡긴다
 그래서 `echo git clean`처럼 실행되지 않는 명령도 막힐 수 있다. 그럴 때는 스크립트를 파일로 써서 실행한다.
-실수 방지 장치이고 보안 경계는 아니다. 변수에 담거나 인코딩한 명령은 해석하지 않는다.
+실수 방지 장치이고 보안 경계는 아니다. 변수에 담거나 인코딩한 명령, source로 읽는 파일의 내용은 해석하지 않는다.
 """
 import json
 import os
@@ -92,10 +94,10 @@ def read_substitution(text, i, found):
         return end + 1
     end = matching_paren(text, i + 1)
     if text[i + 2:i + 3] == '(':
-        # 산술식 자체는 명령이 아니지만, 안의 $(...)와 `...`는 계산 전에 실행된다
+        # 산술식 안의 $(...)와 `...`는 계산 전에 실행된다. 또 ))로 닫히지 않는 $((는 셸이 명령 치환으로 읽으므로
+        # 본문도 명령으로 검사한다. 산술식의 숫자와 연산자는 위험한 명령 이름이 아니라 그대로 허용된다
         found.extend(substitutions_in_text(text[i + 3:end]))
-    else:
-        found.append(text[i + 2:end])
+    found.append(text[i + 2:end])
     return end + 1
 
 
@@ -233,6 +235,8 @@ def pipelines(items):
                 inputs.append(item.heredoc)
             if item.herestring is not None:
                 inputs.append((item.herestring, True))
+            if item.value in ('<', '<>'):
+                inputs.append((None, True))  # 파일에서 읽는 입력. 내용은 알 수 없다
             continue
         end_command()
         if item.value not in ('|', '|&'):
@@ -281,7 +285,7 @@ def substitutions_in_text(body):
 
 def check_text(text, depth=0):
     if depth > 5:
-        return
+        raise Blocked('명령 치환이 너무 깊게 겹쳐 끝까지 확인하지 못함')
     items = lex(text)
     for item in items:
         if isinstance(item, Word):
@@ -291,9 +295,16 @@ def check_text(text, depth=0):
         values = [w.value for words, _ in pipeline for w in words]
         has_shell = any(name(v) in SHELLS for v in values)
         to_gh_api = any(name(v) == 'gh' for v in values) and 'api' in values
-        for words, inputs in pipeline:
+        for position, (words, inputs) in enumerate(pipeline):
             check_every_position(words, depth)
+            stdin_shell = shell_reads_stdin([w.value for w in words])
+            if stdin_shell and position > 0:
+                raise Blocked('파이프로 셸에 넘기는 명령(내용을 확인할 수 없음)')
             for body, quoted in inputs:
+                if body is None:
+                    if stdin_shell:
+                        raise Blocked('파일을 표준 입력으로 받는 셸(내용을 확인할 수 없음)')
+                    continue
                 if to_gh_api and 'resolveReviewThread' in body:
                     raise Blocked('resolveReviewThread')
                 if has_shell:
@@ -302,6 +313,20 @@ def check_text(text, depth=0):
                 elif not quoted:
                     for inner in substitutions_in_text(body):
                         check_text(inner, depth + 1)
+
+
+def shell_reads_stdin(values):
+    """셸이 -c 문자열이나 스크립트 파일 없이(또는 -s로) 표준 입력에서 명령을 읽는지 본다."""
+    for k, value in enumerate(values):
+        if name(value) not in SHELLS:
+            continue
+        args = values[k + 1:]
+        if any(a.startswith('-') and not a.startswith('--') and 'c' in a[1:] for a in args):
+            return False
+        if any(a.startswith('-') and not a.startswith('--') and 's' in a[1:] for a in args):
+            return True
+        return not any(not a.startswith('-') for a in args)
+    return False
 
 
 def check_every_position(words, depth):
@@ -322,6 +347,19 @@ def check_argv(argv, depth):
     command = name(argv[0])
     args = argv[1:]
 
+    if command == 'env':
+        # env -S(--split-string)는 문자열을 다시 단어로 나눠 실행한다
+        for k, arg in enumerate(args):
+            if arg.startswith('--split-string='):
+                check_text(arg.split('=', 1)[1], depth + 1)
+            elif arg == '--split-string' and k + 1 < len(args):
+                check_text(args[k + 1], depth + 1)
+            elif arg.startswith('-') and not arg.startswith('--') and 'S' in arg:
+                value = arg[arg.index('S') + 1:]
+                if value:
+                    check_text(value, depth + 1)
+                elif k + 1 < len(args):
+                    check_text(args[k + 1], depth + 1)
     if command in WRAPPERS:
         # 감싸는 명령의 옵션 값까지 정확히 알 수 없으므로, 뒤의 모든 위치를 명령의 시작으로 보고 검사한다
         for start in range(1, len(argv)):
