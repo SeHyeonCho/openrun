@@ -1,8 +1,13 @@
 """PreToolUse(Bash) 훅 본체: 커밋하지 않은 작업을 지우는 명령과 리뷰 스레드를 직접 해결 처리하는 호출을 막는다.
 
-판정 기준은 "셸이 실제로 실행할 명령"이다. 명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고,
-따옴표 밖의 연산자로만 명령을 나눈다. 셸이 실행하는 명령 치환($(...), `...`, 따옴표 밖의 <(...))과
-셸이 받는 heredoc 본문은 꺼내서 같은 방법으로 검사한다. 명령마다 실행 파일 이름과 옵션을 해석해 판정한다.
+명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고, 따옴표 밖의 셸 연산자로만 명령을 나눈다.
+셸 문법을 모두 해석할 수는 없으므로 "의심되면 막는다"를 원칙으로 한다.
+- 명령의 첫 단어만이 아니라 따옴표 밖 단어의 모든 위치에서 위험한 명령이 시작되는지 본다
+- 셸이 실행하는 명령 치환($(...), `...`, 산술식 안의 치환, 따옴표 밖의 <(...))은 꺼내서 검사한다
+- 파이프로 이어진 명령 묶음에 셸이 있으면, 묶음이 받는 heredoc과 here-string을 모두 명령으로 검사한다
+- gh api가 받는 요청 본문(heredoc, here-string)에 resolveReviewThread가 있으면 막는다.
+  파일로 넘기는 요청(--input file.json)은 내용을 볼 수 없어 settings.json의 deny 규칙에 맡긴다
+그래서 `echo git clean`처럼 실행되지 않는 명령도 막힐 수 있다. 그럴 때는 스크립트를 파일로 써서 실행한다.
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담거나 인코딩한 명령은 해석하지 않는다.
 """
 import json
@@ -17,6 +22,9 @@ ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 # 명령 앞에 오는 셸 예약어(for ... ; do rm ...)는 건너뛰고 그 뒤를 명령으로 본다
 KEYWORDS = {'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{', '}'}
 OPERATOR_CHARS = ';&|<>'
+# 가장 긴 것부터 맞춘다. 목록에 없는 글자 조합(;> 등)은 한 글자씩 나눈다
+OPERATORS = sorted(['<<<', '<<-', '&>>', '&&', '||', ';;', ';&', '>>', '<<', '>&', '<&', '&>', '>|', '|&', '<>',
+                    ';', '&', '|', '<', '>'], key=len, reverse=True)
 WORD_BREAK = ' \t\r\n' + OPERATOR_CHARS + '()'
 
 
@@ -35,6 +43,7 @@ class Operator:
     def __init__(self, value):
         self.value = value
         self.heredoc = None  # << 연산자면 (본문, 구분자에 따옴표가 있었는지)
+        self.herestring = None  # <<< 연산자면 뒤의 문자열
 
 
 def matching_paren(text, start):
@@ -82,7 +91,10 @@ def read_substitution(text, i, found):
         found.append(text[i + 1:end])
         return end + 1
     end = matching_paren(text, i + 1)
-    if text[i + 2:i + 3] != '(':
+    if text[i + 2:i + 3] == '(':
+        # 산술식 자체는 명령이 아니지만, 안의 $(...)와 `...`는 계산 전에 실행된다
+        found.extend(substitutions_in_text(text[i + 3:end]))
+    else:
         found.append(text[i + 2:end])
     return end + 1
 
@@ -169,23 +181,24 @@ def lex(text):
             items.append(Operator(c))
             i += 1
         elif c in OPERATOR_CHARS:
-            j = i
-            while j < len(text) and text[j] in OPERATOR_CHARS:
-                j += 1
-            if text[i:j] == '<<' and text[j:j + 1] == '-':
-                j += 1
-            operator = Operator(text[i:j])
+            value = next(op for op in OPERATORS if text.startswith(op, i))
+            operator = Operator(value)
             items.append(operator)
-            i = j
-            if operator.value in ('<<', '<<-'):
+            i += len(value)
+            if value in ('<<', '<<-', '<<<'):
                 while i < len(text) and text[i] in ' \t':
                     i += 1
-                delimiter, i = read_word(text, i)
-                items.append(delimiter)
-                pending.append((operator, delimiter.value, delimiter.quoted, operator.value == '<<-'))
+                target, i = read_word(text, i)
+                items.append(target)
+                if value == '<<<':
+                    operator.herestring = target.value
+                else:
+                    pending.append((operator, target.value, target.quoted, value == '<<-'))
         else:
             word, i = read_word(text, i)
-            items.append(word)
+            # 리다이렉트 바로 앞의 숫자(2>)는 파일 디스크립터 번호라 단어가 아니다
+            if not (word.value.isdigit() and not word.quoted and text[i:i + 1] in ('<', '>')):
+                items.append(word)
     return items
 
 
@@ -193,28 +206,42 @@ def is_redirect(operator):
     return '<' in operator.value or '>' in operator.value
 
 
-def commands(items):
-    """따옴표 밖의 연산자로 명령을 나눈다. 리다이렉트는 뒤의 파일 이름 단어 하나만 건너뛴다."""
-    words, heredocs = [], []
+def pipelines(items):
+    """따옴표 밖의 연산자로 명령을 나누고, |·|&로 이어진 명령은 한 묶음으로 둔다.
+    명령은 (단어 목록, 받는 입력 목록)이고 입력은 (내용, 구분자에 따옴표가 있었는지)다.
+    리다이렉트는 뒤의 파일 이름 단어 하나만 건너뛴다."""
+    pipeline, words, inputs = [], [], []
     skip_target = False
+
+    def end_command():
+        nonlocal words, inputs
+        if words or inputs:
+            pipeline.append((words, inputs))
+        words, inputs = [], []
+
     for item in items:
         if isinstance(item, Word):
             if skip_target:
                 skip_target = False
             else:
-                words.append(item.value)
+                words.append(item)
             continue
         skip_target = False
         if is_redirect(item):
             skip_target = True
             if item.heredoc is not None:
-                heredocs.append(item.heredoc)
+                inputs.append(item.heredoc)
+            if item.herestring is not None:
+                inputs.append((item.herestring, True))
             continue
-        if words or heredocs:
-            yield words, heredocs
-        words, heredocs = [], []
-    if words or heredocs:
-        yield words, heredocs
+        end_command()
+        if item.value not in ('|', '|&'):
+            if pipeline:
+                yield pipeline
+            pipeline = []
+    end_command()
+    if pipeline:
+        yield pipeline
 
 
 def name(word):
@@ -238,8 +265,8 @@ def short_flags(arg, value_options=''):
     return flags
 
 
-def substitutions_in_heredoc(body):
-    """따옴표 없는 구분자의 heredoc 본문은 따옴표가 글자일 뿐이고, $(...)와 `...`만 실행된다."""
+def substitutions_in_text(body):
+    """따옴표가 글자일 뿐인 본문(따옴표 없는 heredoc, 산술식)에서 실행되는 $(...)와 `...`를 꺼낸다."""
     found = []
     i = 0
     while i < len(body):
@@ -260,15 +287,29 @@ def check_text(text, depth=0):
         if isinstance(item, Word):
             for inner in item.substitutions:
                 check_text(inner, depth + 1)
-    for words, heredocs in commands(items):
-        check_argv(words, depth)
-        for body, quoted in heredocs:
-            if any(name(w) in SHELLS for w in words):
-                # 셸이 본문을 받으면 본문이 그대로 실행된다
-                check_text(body, depth + 1)
-            elif not quoted:
-                for inner in substitutions_in_heredoc(body):
-                    check_text(inner, depth + 1)
+    for pipeline in pipelines(items):
+        values = [w.value for words, _ in pipeline for w in words]
+        has_shell = any(name(v) in SHELLS for v in values)
+        to_gh_api = any(name(v) == 'gh' for v in values) and 'api' in values
+        for words, inputs in pipeline:
+            check_every_position(words, depth)
+            for body, quoted in inputs:
+                if to_gh_api and 'resolveReviewThread' in body:
+                    raise Blocked('resolveReviewThread')
+                if has_shell:
+                    # 묶음 안의 셸이 이 입력을 받아 실행할 수 있다
+                    check_text(body, depth + 1)
+                elif not quoted:
+                    for inner in substitutions_in_text(body):
+                        check_text(inner, depth + 1)
+
+
+def check_every_position(words, depth):
+    """첫 단어와 따옴표 밖 단어마다 그 자리에서 명령이 시작된다고 보고 검사한다(의심되면 막는다)."""
+    values = [w.value for w in words]
+    for start, word in enumerate(words):
+        if start == 0 or not word.quoted:
+            check_argv(values[start:], depth)
 
 
 def check_argv(argv, depth):
