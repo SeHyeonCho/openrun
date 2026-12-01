@@ -6,4 +6,6 @@ import org.springframework.data.jpa.repository.JpaRepository;
 public interface BuyerRepository extends JpaRepository<Buyer, Long> {
 
     Optional<Buyer> findByKakaoId(Long kakaoId);
+
+    Optional<Buyer> findByPublicId(String publicId);
 }

@@ -80,7 +80,8 @@ VITE_API_MOCK=false npm run dev   # http://localhost:5173, 위 서버에 붙는�
 ```
 - `.env`는 필수다. 없으면 앱이 시작 단계에서 실패한다.
 - 카카오 앱 키는 Kakao Developers에서 앱을 만들고 카카오 로그인을 켠 뒤 받는다. 동의 항목은 닉네임만 쓰고, Redirect URI에 `http://localhost:8080/login/oauth2/code/kakao`를 등록한다. 구매자 화면 개발 서버(`frontend/`)를 거쳐 로그인하려면 `http://localhost:5173/login/oauth2/code/kakao`도 등록한다. 키가 비어 있으면 앱이 시작 단계에서 실패한다.
-- IDE에서 실행하려면 실행 구성의 Active profiles에 `local`을 지정한다. (또는 VM 옵션 `-Dspring.profiles.active=local`) 로컬 프로필은 판매 기간 안의 회차가 하나도 없으면 시작할 때 샘플 공연과 회차를 만든다.
+- IDE에서 실행하려면 실행 구성의 Active profiles에 `local`을 지정한다. (또는 VM 옵션 `-Dspring.profiles.active=local`) 로컬 프로필은 판매 기간 안이고 살 수 있는 좌석이 남은 회차가 없으면 시작할 때 샘플 공연과 회차를 만든다. 부하 측정용 공연은 세지 않는다.
+- 부하 측정은 `./gradlew bootRun --args='--spring.profiles.active=local,loadtest'`로 띄운다. 측정 전용 프로필(`loadtest`)은 측정용 로그인과 측정 데이터 준비 API를 켜고, 운영 프로필과 함께 켜면 앱이 시작되지 않는다. 측정 방법은 [부하 측정 명세](docs/perf/load-test.md)에 있다.
 - DB는 Docker로 띄우고, 애플리케이션은 Docker 밖에서 실행한다.
 - 구매자 화면은 `npm run dev`만 쓰면 서버 없이 목 API로 뜬다. Node 버전과 목 API 시나리오는 [frontend/README.md](frontend/README.md)에 있다.
 - 테스트: `./gradlew test`는 Testcontainers로 MySQL을 띄우므로 Docker만 켜져 있으면 되고 `.env`는 필요 없다. 화면 테스트는 `frontend/`에서 `npm test`.

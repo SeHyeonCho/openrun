@@ -39,7 +39,7 @@ public class LocalSampleDataLoader implements ApplicationRunner {
     @Transactional
     public void run(ApplicationArguments args) {
         Instant now = clock.instant();
-        if (showtimeRepository.existsBySalesOpenAtLessThanEqualAndSalesCloseAtAfter(now, now)) {
+        if (hasPurchasableShowtime(now)) {
             return;
         }
         Performance performance = performanceRepository.save(
@@ -57,6 +57,12 @@ public class LocalSampleDataLoader implements ApplicationRunner {
                 Showtime.create(performance, SeatType.GENERAL,
                         secondDay, secondDay.plus(RUNNING_TIME), salesOpenAt, 10, 4));
         seatRepository.saveAll(generalSeats(generalShow));
+    }
+
+    private boolean hasPurchasableShowtime(Instant now) {
+        List<Long> onSale = showtimeRepository.findOnSaleIdsExcludingLoadTest(now);
+        return !onSale.isEmpty() && seatRepository.countRemainingByShowtimeIds(onSale, now).stream()
+                .anyMatch(remaining -> remaining.remaining() > 0);
     }
 
     private List<Seat> reservedSeats(Showtime showtime) {

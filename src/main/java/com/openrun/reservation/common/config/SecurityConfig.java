@@ -15,6 +15,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.logout.HttpStatusReturningLogoutSuccessHandler;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.csrf.CsrfFilter;
+import org.springframework.security.web.csrf.CsrfTokenRepository;
 
 @Configuration
 public class SecurityConfig {
@@ -23,16 +24,17 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http, KakaoOAuth2UserService kakaoOAuth2UserService,
-            Clock clock, @Value("${server.servlet.session.cookie.secure}") boolean secureCookies) throws Exception {
+            Clock clock, CsrfTokenRepository csrfTokenRepository) throws Exception {
         http
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers(HttpMethod.GET, "/api/showtimes/*/availability").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/showtimes/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/performances/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/orders/*").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/loadtest/**").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
-                .csrf(csrf -> csrf.spa().csrfTokenRepository(csrfTokenRepository(secureCookies)))
+                .csrf(csrf -> csrf.spa().csrfTokenRepository(csrfTokenRepository))
                 .addFilterAfter(new CsrfCookieFilter(), CsrfFilter.class)
                 .oauth2Login(login -> login
                         .userInfoEndpoint(userInfo -> userInfo.userService(kakaoOAuth2UserService))
@@ -49,7 +51,8 @@ public class SecurityConfig {
         return http.build();
     }
 
-    private CookieCsrfTokenRepository csrfTokenRepository(boolean secure) {
+    @Bean
+    public CsrfTokenRepository csrfTokenRepository(@Value("${server.servlet.session.cookie.secure}") boolean secure) {
         CookieCsrfTokenRepository repository = CookieCsrfTokenRepository.withHttpOnlyFalse();
         repository.setCookieCustomizer(cookie -> cookie.secure(secure).sameSite("Lax"));
         return repository;

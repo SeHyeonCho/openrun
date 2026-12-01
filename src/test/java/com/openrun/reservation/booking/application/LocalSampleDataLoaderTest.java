@@ -9,6 +9,7 @@ import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
 import com.openrun.reservation.booking.domain.SalesStatus;
+import com.openrun.reservation.booking.domain.Seat;
 import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.SeatType;
 import com.openrun.reservation.booking.domain.Showtime;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
@@ -50,6 +52,9 @@ class LocalSampleDataLoaderTest {
 
     @Autowired
     private DatabaseCleaner databaseCleaner;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     private LocalSampleDataLoader loader;
 
@@ -119,6 +124,51 @@ class LocalSampleDataLoaderTest {
 
         assertThat(performanceRepository.count()).isEqualTo(2);
         assertThat(showtimeRepository.existsBySalesOpenAtLessThanEqualAndSalesCloseAtAfter(NOW, NOW)).isTrue();
+    }
+
+    @Test
+    @DisplayName("판매 중인 샘플 회차가 모두 매진이면 판매 기간이 남아 있어도 샘플 공연을 새로 만든다")
+    void createsNewSampleWhenOnSaleShowtimesAreSoldOut() {
+        clock.setInstant(NOW);
+        load();
+        jdbcTemplate.update("UPDATE seat SET status = 'NOT_FOR_SALE'");
+
+        clock.setInstant(NOW.plus(Duration.ofDays(1)));
+        load();
+
+        assertThat(performanceRepository.count()).isEqualTo(2);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM seat WHERE status = 'AVAILABLE'", Integer.class))
+                .isPositive();
+    }
+
+    @Test
+    @DisplayName("판매 중인 회차에 살 수 있는 좌석이 한 석이라도 남으면 새로 만들지 않는다")
+    void skipsWhileOneSeatRemains() {
+        clock.setInstant(NOW);
+        load();
+        jdbcTemplate.update("UPDATE seat SET status = 'NOT_FOR_SALE'");
+        jdbcTemplate.update("UPDATE seat SET status = 'AVAILABLE' ORDER BY id LIMIT 1");
+
+        clock.setInstant(NOW.plus(Duration.ofDays(1)));
+        load();
+
+        assertThat(performanceRepository.count()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("판매 중인 회차가 부하 측정용 공연뿐이면 샘플 공연을 새로 만든다")
+    void ignoresLoadTestPerformances() {
+        Performance loadTest = performanceRepository.saveAndFlush(Performance.create("부하 측정 공연", "부하 측정 전용"));
+        jdbcTemplate.update("INSERT INTO load_test_performance (performance_id) VALUES (?)", loadTest.getId());
+        Instant startsAt = NOW.plus(Duration.ofDays(1));
+        Showtime showtime = showtimeRepository.save(Showtime.create(loadTest, SeatType.RESERVED, startsAt,
+                startsAt.plus(Duration.ofHours(2)), NOW.minus(Duration.ofHours(1)), 2, 4));
+        seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
+        clock.setInstant(NOW);
+
+        load();
+
+        assertThat(performanceRepository.count()).isEqualTo(2);
     }
 
     private void load() {
