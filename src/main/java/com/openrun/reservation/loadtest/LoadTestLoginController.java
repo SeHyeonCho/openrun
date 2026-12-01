@@ -15,6 +15,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.context.SecurityContextHolderStrategy;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextRepository;
+import org.springframework.security.web.csrf.CsrfTokenRepository;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.RestController;
 class LoadTestLoginController {
 
     private final LoadTestBuyerService loadTestBuyerService;
+    private final CsrfTokenRepository csrfTokenRepository;
     private final Clock clock;
     private final SecurityContextRepository securityContextRepository = new HttpSessionSecurityContextRepository();
     private final SecurityContextHolderStrategy securityContextHolderStrategy =
@@ -46,6 +48,8 @@ class LoadTestLoginController {
                 UsernamePasswordAuthenticationToken.authenticated(buyer, null, buyer.getAuthorities()));
         securityContextHolderStrategy.setContext(context);
         securityContextRepository.saveContext(context, httpRequest, httpResponse);
+        // 카카오 로그인(CsrfAuthenticationStrategy)처럼 로그인 전 토큰을 버리고 새 토큰을 쿠키로 내려 준다
+        csrfTokenRepository.saveToken(csrfTokenRepository.generateToken(httpRequest), httpRequest, httpResponse);
         return MeResponse.of(buyer, clock.instant());
     }
 }
