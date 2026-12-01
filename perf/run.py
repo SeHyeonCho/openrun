@@ -154,6 +154,8 @@ def run_once(args, preset, jar, label, n):
         run['k6_memory_max_mb'] = monitor.memory_max_mb
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
+        if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
+            run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
         if monitor.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다')
     finally:
@@ -254,6 +256,9 @@ class Monitor:
         self.memory_max_mb = 0.0
         self.memory_exceeded = False
         self.app_died = False
+        self.cpu_samples = 0
+        self.memory_samples = 0
+        self.error = None
         self.cores = os.cpu_count() or 1
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -266,6 +271,12 @@ class Monitor:
         self._thread.join()
 
     def _run(self):
+        try:
+            self._sample()
+        except Exception as e:
+            self.error = repr(e)
+
+    def _sample(self):
         last = None
         while not self._stop.wait(1):
             if self.app.poll() is not None:
@@ -276,12 +287,14 @@ class Monitor:
             if cpu is not None:
                 if last is not None and now > last[0]:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
+                    self.cpu_samples += 1
                 last = (now, cpu)
             out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
             parts = out.stdout.split()
             if len(parts) != 1:
                 continue
             rss_kb = float(parts[0])
+            self.memory_samples += 1
             self.memory_max_mb = max(self.memory_max_mb, rss_kb / 1024)
             if rss_kb / 1024 > self.memory_limit_mb and not self.memory_exceeded:
                 self.memory_exceeded = True
@@ -293,6 +306,7 @@ def analyse_raw(path):
     """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부)와 k6 쪽 오류를 찾는다."""
     result = {'server_failures': [], 'invalid': []}
     if not os.path.exists(path):
+        result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
     requests, connection_refused, client_errors = [], 0, {}
     with gzip.open(path, 'rt', newline='') as f:
