@@ -158,8 +158,8 @@ class LocalSampleDataLoaderTest {
     @Test
     @DisplayName("판매 중인 회차가 부하 측정용 공연뿐이면 샘플 공연을 새로 만든다")
     void ignoresLoadTestPerformances() {
-        Performance loadTest = performanceRepository.save(
-                Performance.create(LoadTestPerformances.MEASUREMENT_TITLE, LoadTestPerformances.VENUE));
+        Performance loadTest = performanceRepository.saveAndFlush(Performance.create("부하 측정 공연", "부하 측정 전용"));
+        jdbcTemplate.update("INSERT INTO load_test_performance (performance_id) VALUES (?)", loadTest.getId());
         Instant startsAt = NOW.plus(Duration.ofDays(1));
         Showtime showtime = showtimeRepository.save(Showtime.create(loadTest, SeatType.RESERVED, startsAt,
                 startsAt.plus(Duration.ofHours(2)), NOW.minus(Duration.ofHours(1)), 2, 4));

@@ -12,3 +12,10 @@ ALTER TABLE buyer
         (type = 'KAKAO' AND kakao_id IS NOT NULL)
         OR (type = 'LOAD_TEST' AND kakao_id IS NULL)
     );
+
+CREATE TABLE load_test_performance
+(
+    performance_id BIGINT NOT NULL,
+    PRIMARY KEY (performance_id),
+    CONSTRAINT fk_load_test_performance_performance FOREIGN KEY (performance_id) REFERENCES performance (id)
+);

@@ -121,9 +121,10 @@ class LoadTestDatasetTest {
     }
 
     @Test
-    @DisplayName("다시 준비하면 이전 측정의 주문·선점 요청 기록·구매자를 지우고, 측정용이 아닌 데이터는 그대로 둔다")
+    @DisplayName("다시 준비하면 이전 측정의 주문·선점 요청 기록·구매자를 지우고, 측정용이 아닌 데이터는 제목이 같아도 그대로 둔다")
     void replacesOnlyLoadTestData() throws Exception {
-        Showtime other = otherShowtime();
+        Showtime other = otherShowtime("직접 만든 공연");
+        Showtime sameTitle = otherShowtime("부하 측정 공연");
         Long otherSeat = seatRepository.save(Seat.forSale(other, SeatType.RESERVED, "A1")).getId();
         Long kakaoBuyer = buyerRepository.saveAndFlush(Buyer.registerWithKakao(1001L, "밤산책")).getId();
         String body = """
@@ -143,7 +144,8 @@ class LoadTestDatasetTest {
         assertThat(count("SELECT COUNT(*) FROM showtime WHERE id = ?", first.showtimeId())).isZero();
         assertThat(count("SELECT COUNT(*) FROM buyer WHERE public_id IN (?, ?)",
                 first.buyerIds().get(0), first.buyerIds().get(1))).isZero();
-        assertThat(count("SELECT COUNT(*) FROM performance WHERE title LIKE '부하 측정%'")).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM load_test_performance")).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM showtime WHERE id = ?", sameTitle.getId())).isEqualTo(1);
         assertShowtime(second.showtimeId(), "RESERVED", 2);
         assertThat(count("SELECT COUNT(*) FROM showtime WHERE id = ?", other.getId())).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM seat WHERE id = ? AND status = 'AVAILABLE'", otherSeat)).isEqualTo(1);
@@ -249,8 +251,8 @@ class LoadTestDatasetTest {
                 .andExpect(status().isCreated());
     }
 
-    private Showtime otherShowtime() {
-        Performance performance = performanceRepository.save(Performance.create("직접 만든 공연", "테스트 공연장"));
+    private Showtime otherShowtime(String title) {
+        Performance performance = performanceRepository.save(Performance.create(title, "테스트 공연장"));
         Instant startsAt = Instant.now().plus(Duration.ofDays(7));
         return showtimeRepository.save(Showtime.create(performance, SeatType.RESERVED,
                 startsAt, startsAt.plus(Duration.ofHours(2)), Instant.now().minus(Duration.ofHours(1)), 10, 4));

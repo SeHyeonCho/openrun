@@ -60,8 +60,7 @@ public class LocalSampleDataLoader implements ApplicationRunner {
     }
 
     private boolean hasPurchasableShowtime(Instant now) {
-        List<Long> onSale = showtimeRepository.findOnSaleIdsExcludingPerformanceTitles(now,
-                LoadTestPerformances.TITLES);
+        List<Long> onSale = showtimeRepository.findOnSaleIdsExcludingLoadTest(now);
         return !onSale.isEmpty() && seatRepository.countRemainingByShowtimeIds(onSale, now).stream()
                 .anyMatch(remaining -> remaining.remaining() > 0);
     }

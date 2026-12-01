@@ -23,15 +23,19 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class LoadTestShowtimeService {
 
+    private static final String MEASUREMENT_TITLE = "부하 측정 공연";
+    private static final String WARMUP_TITLE = "부하 측정 준비 공연";
+    private static final String VENUE = "부하 측정 전용";
     private static final Duration SHOW_AFTER_SALES_CLOSE = Duration.ofDays(1);
     private static final Duration RUNNING_TIME = Duration.ofHours(2);
+    // ADR 0003 잠금 순서(선점 요청 기록 → 구매자 잠금 → 좌석 → 주문 → 회차 순번)를 따르고, 외래 키가 가리키는 행보다 먼저 지운다
     private static final List<String> DELETE_BY_SHOWTIME = List.of(
-            "DELETE FROM order_entry_number WHERE showtime_id IN (:showtimeIds)",
             "DELETE FROM hold_request WHERE showtime_id IN (:showtimeIds)",
+            "DELETE FROM showtime_buyer WHERE showtime_id IN (:showtimeIds)",
             "DELETE FROM order_seat WHERE order_id IN (SELECT id FROM orders WHERE showtime_id IN (:showtimeIds))",
             "DELETE FROM seat WHERE showtime_id IN (:showtimeIds)",
+            "DELETE FROM order_entry_number WHERE showtime_id IN (:showtimeIds)",
             "DELETE FROM orders WHERE showtime_id IN (:showtimeIds)",
-            "DELETE FROM showtime_buyer WHERE showtime_id IN (:showtimeIds)",
             "DELETE FROM showtime_entry_sequence WHERE showtime_id IN (:showtimeIds)",
             "DELETE FROM showtime WHERE id IN (:showtimeIds)");
 
@@ -42,28 +46,35 @@ public class LoadTestShowtimeService {
 
     @Transactional
     public void deleteAll() {
-        MapSqlParameterSource titles = new MapSqlParameterSource("titles", LoadTestPerformances.TITLES);
-        List<Long> showtimeIds = jdbcTemplate.queryForList("""
-                SELECT s.id FROM showtime s JOIN performance p ON p.id = s.performance_id
-                WHERE p.title IN (:titles)
-                """, titles, Long.class);
-        if (!showtimeIds.isEmpty()) {
-            MapSqlParameterSource ids = new MapSqlParameterSource("showtimeIds", showtimeIds);
-            DELETE_BY_SHOWTIME.forEach(sql -> jdbcTemplate.update(sql, ids));
+        List<Long> performanceIds = jdbcTemplate.getJdbcTemplate()
+                .queryForList("SELECT performance_id FROM load_test_performance", Long.class);
+        if (performanceIds.isEmpty()) {
+            return;
         }
-        jdbcTemplate.update("DELETE FROM performance WHERE title IN (:titles)", titles);
+        MapSqlParameterSource performances = new MapSqlParameterSource("performanceIds", performanceIds);
+        List<Long> showtimeIds = jdbcTemplate.queryForList(
+                "SELECT id FROM showtime WHERE performance_id IN (:performanceIds)", performances, Long.class);
+        if (!showtimeIds.isEmpty()) {
+            MapSqlParameterSource showtimes = new MapSqlParameterSource("showtimeIds", showtimeIds);
+            DELETE_BY_SHOWTIME.forEach(sql -> jdbcTemplate.update(sql, showtimes));
+        }
+        jdbcTemplate.update("DELETE FROM load_test_performance WHERE performance_id IN (:performanceIds)",
+                performances);
+        jdbcTemplate.update("DELETE FROM performance WHERE id IN (:performanceIds)", performances);
     }
 
     @Transactional
     public LoadTestShowtimes create(LoadTestShowtimeSpec spec) {
-        Showtime measurement = createShowtime(LoadTestPerformances.MEASUREMENT_TITLE, spec);
-        Showtime warmup = createShowtime(LoadTestPerformances.WARMUP_TITLE, spec);
+        Showtime measurement = createShowtime(MEASUREMENT_TITLE, spec);
+        Showtime warmup = createShowtime(WARMUP_TITLE, spec);
         return new LoadTestShowtimes(measurement.getPerformance().getId(), measurement.getId(),
                 warmup.getPerformance().getId(), warmup.getId());
     }
 
     private Showtime createShowtime(String title, LoadTestShowtimeSpec spec) {
-        Performance performance = performanceRepository.save(Performance.create(title, LoadTestPerformances.VENUE));
+        Performance performance = performanceRepository.saveAndFlush(Performance.create(title, VENUE));
+        jdbcTemplate.getJdbcTemplate()
+                .update("INSERT INTO load_test_performance (performance_id) VALUES (?)", performance.getId());
         Instant startsAt = spec.salesCloseAt().plus(SHOW_AFTER_SALES_CLOSE);
         Showtime showtime = showtimeRepository.save(Showtime.create(performance, spec.seatType(),
                 startsAt, startsAt.plus(RUNNING_TIME), spec.salesOpenAt(), spec.salesCloseAt(),
