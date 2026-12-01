@@ -177,8 +177,12 @@ def run_once(args, preset, jar, label, n):
             run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
             run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
                                                        run['aggregated_at'])
+        else:
+            run['invalid'].append('k6 요약에 측정 데이터 준비 결과가 없다(측정 데이터 준비 실패)')
     else:
         run['invalid'].append('k6 요약이 없다(k6가 끝까지 돌지 못했다)')
+    if run['k6_exit_code'] != 0:
+        run['invalid'].append(f'k6가 종료 코드 {run["k6_exit_code"]}로 끝났다')
     run['verdict'] = 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
     with open(os.path.join(run_dir, 'run.json'), 'w') as f:
         json.dump(run, f, ensure_ascii=False, indent=2)
