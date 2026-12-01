@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 class LoadTestDatasetService {
 
     static final int MAX_ROWS = 26;
+    static final int MAX_SEATS = 10_000;
     static final int MAX_BUYERS = 20_000;
 
     private final LoadTestShowtimeService loadTestShowtimeService;
@@ -50,11 +51,16 @@ class LoadTestDatasetService {
                 throw ApiProblemException.badRequest(
                         "지정석은 rows(1~" + MAX_ROWS + ")와 columns(1 이상)만 정한다");
             }
-            return new LoadTestShowtimeSpec(SeatType.RESERVED, request.rows(), request.columns(),
-                    request.rows() * request.columns(), request.salesOpenAt(), request.salesCloseAt());
+            long seats = (long) request.rows() * request.columns();
+            if (seats > MAX_SEATS) {
+                throw ApiProblemException.badRequest("좌석은 " + MAX_SEATS + "석 이하여야 한다");
+            }
+            return new LoadTestShowtimeSpec(SeatType.RESERVED, request.rows(), request.columns(), (int) seats,
+                    request.salesOpenAt(), request.salesCloseAt());
         }
-        if (request.seats() == null || request.rows() != null || request.columns() != null || request.seats() < 1) {
-            throw ApiProblemException.badRequest("자유석은 seats(1 이상)만 정한다");
+        if (request.seats() == null || request.rows() != null || request.columns() != null || request.seats() < 1
+                || request.seats() > MAX_SEATS) {
+            throw ApiProblemException.badRequest("자유석은 seats(1~" + MAX_SEATS + ")만 정한다");
         }
         return new LoadTestShowtimeSpec(SeatType.GENERAL, 0, 0, request.seats(), request.salesOpenAt(),
                 request.salesCloseAt());

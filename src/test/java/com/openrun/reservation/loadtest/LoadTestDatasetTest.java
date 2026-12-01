@@ -161,7 +161,10 @@ class LoadTestDatasetTest {
             "{\"seatType\": \"GENERAL\", \"seats\": 0, \"buyers\": 10}",
             "{\"seatType\": \"GENERAL\", \"seats\": 300, \"buyers\": 0}",
             "{\"seatType\": \"GENERAL\", \"seats\": 300, \"buyers\": 20001}",
-            "{\"seats\": 300, \"buyers\": 10}"
+            "{\"seats\": 300, \"buyers\": 10}",
+            "{\"seatType\": \"GENERAL\", \"seats\": 10001, \"buyers\": 10}",
+            "{\"seatType\": \"GENERAL\", \"seats\": 2147483647, \"buyers\": 10}",
+            "{\"seatType\": \"RESERVED\", \"rows\": 26, \"columns\": 2147483647, \"buyers\": 10}"
     })
     @DisplayName("좌석·구매자 값이 맞지 않으면 400으로 거부하고 데이터를 만들지 않는다")
     void rejectsInvalidRequest(String fields) throws Exception {
