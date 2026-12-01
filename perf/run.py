@@ -224,8 +224,29 @@ def stop_app(app):
     return None if elapsed > SHUTDOWN_LIMIT_SECONDS else round(elapsed, 1)
 
 
+def cpu_seconds(pid):
+    """프로세스가 지금까지 쓴 CPU 시간(사용자 + 시스템, 초). 읽지 못하면 None.
+    Linux는 /proc/<pid>/stat, macOS는 ps의 time(1/100초 단위)에서 읽는다."""
+    stat = f'/proc/{pid}/stat'
+    if os.path.exists(stat):
+        try:
+            with open(stat) as f:
+                fields = f.read().rsplit(')', 1)[1].split()
+        except OSError:
+            return None
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+    out = subprocess.run(['ps', '-o', 'time=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    if not out:
+        return None
+    days, _, clock = out.rpartition('-')
+    seconds = 0.0
+    for part in clock.split(':'):
+        seconds = seconds * 60 + float(part)
+    return seconds + (int(days) * 86400 if days else 0)
+
+
 class Monitor:
-    """k6의 CPU·메모리와 앱 프로세스 생존을 1초마다 본다."""
+    """k6의 CPU·메모리와 앱 프로세스 생존을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
 
     def __init__(self, k6, app, memory_limit_mb):
         self.k6, self.app, self.memory_limit_mb = k6, app, memory_limit_mb
@@ -245,15 +266,22 @@ class Monitor:
         self._thread.join()
 
     def _run(self):
+        last = None
         while not self._stop.wait(1):
             if self.app.poll() is not None:
                 self.app_died = True
-            out = subprocess.run(['ps', '-o', '%cpu=,rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
+            before = time.monotonic()
+            cpu = cpu_seconds(self.k6.pid)
+            now = (before + time.monotonic()) / 2
+            if cpu is not None:
+                if last is not None and now > last[0]:
+                    self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
+                last = (now, cpu)
+            out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
             parts = out.stdout.split()
-            if len(parts) != 2:
+            if len(parts) != 1:
                 continue
-            cpu, rss_kb = float(parts[0]), float(parts[1])
-            self.cpu_max_ratio = max(self.cpu_max_ratio, cpu / 100 / self.cores)
+            rss_kb = float(parts[0])
             self.memory_max_mb = max(self.memory_max_mb, rss_kb / 1024)
             if rss_kb / 1024 > self.memory_limit_mb and not self.memory_exceeded:
                 self.memory_exceeded = True
