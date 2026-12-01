@@ -88,32 +88,41 @@ class LoadTestDatasetConcurrencyTest {
                 ) duplicated
                 """, dataset.showtimeId())).isZero();
         assertThat(count("""
-                SELECT COUNT(*) FROM seat s JOIN orders o ON o.id = s.current_order_id
+                SELECT COUNT(*) FROM order_seat os JOIN orders o ON o.id = os.order_id
+                WHERE o.showtime_id = ?
+                """, dataset.showtimeId())).isEqualTo(succeeded);
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                JOIN order_seat os ON os.seat_id = s.id AND os.order_id = s.current_order_id
                 WHERE s.showtime_id = ? AND s.status = 'HELD'
                 """, dataset.showtimeId())).isEqualTo(succeeded);
     }
 
     private List<Integer> runConcurrently(HoldCall call) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(BUYERS);
-        CountDownLatch ready = new CountDownLatch(BUYERS);
-        CountDownLatch start = new CountDownLatch(1);
-        List<Future<Integer>> futures = new ArrayList<>();
-        for (int i = 0; i < BUYERS; i++) {
-            int index = i;
-            futures.add(executor.submit(() -> {
-                ready.countDown();
-                start.await();
-                return call.hold(index);
-            }));
+        try {
+            CountDownLatch ready = new CountDownLatch(BUYERS);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (int i = 0; i < BUYERS; i++) {
+                int index = i;
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return call.hold(index);
+                }));
+            }
+            ready.await();
+            start.countDown();
+            List<Integer> statuses = new ArrayList<>();
+            for (Future<Integer> future : futures) {
+                statuses.add(future.get(30, TimeUnit.SECONDS));
+            }
+            return statuses;
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
         }
-        ready.await();
-        start.countDown();
-        List<Integer> statuses = new ArrayList<>();
-        for (Future<Integer> future : futures) {
-            statuses.add(future.get(30, TimeUnit.SECONDS));
-        }
-        executor.shutdown();
-        return statuses;
     }
 
     private LoadTestDatasetResponse prepare(Instant salesOpenAt, Instant salesCloseAt) throws Exception {
