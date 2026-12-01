@@ -9,11 +9,14 @@ import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,6 +31,7 @@ public class LoadTestBuyerService {
 
     private final BuyerRepository buyerRepository;
     private final JdbcTemplate jdbcTemplate;
+    private final NamedParameterJdbcTemplate namedJdbcTemplate;
     private final Clock clock;
 
     @Transactional(readOnly = true)
@@ -40,8 +44,13 @@ public class LoadTestBuyerService {
     }
 
     @Transactional
-    public List<String> replaceBuyers(int count) {
-        jdbcTemplate.update("DELETE FROM buyer WHERE type = ?", BuyerType.LOAD_TEST.name());
+    public List<String> replaceBuyers(int count, Collection<Long> keptBuyerIds) {
+        if (keptBuyerIds.isEmpty()) {
+            jdbcTemplate.update("DELETE FROM buyer WHERE type = ?", BuyerType.LOAD_TEST.name());
+        } else {
+            namedJdbcTemplate.update("DELETE FROM buyer WHERE type = :type AND id NOT IN (:kept)",
+                    new MapSqlParameterSource("type", BuyerType.LOAD_TEST.name()).addValue("kept", keptBuyerIds));
+        }
         LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
         List<String> publicIds = new ArrayList<>(count);
         List<Object[]> rows = new ArrayList<>(count);

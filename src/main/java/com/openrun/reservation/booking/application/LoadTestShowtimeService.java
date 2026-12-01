@@ -63,6 +63,15 @@ public class LoadTestShowtimeService {
         jdbcTemplate.update("DELETE FROM performance WHERE id IN (:performanceIds)", performances);
     }
 
+    @Transactional(readOnly = true)
+    public List<Long> buyerIdsWithRecords() {
+        return jdbcTemplate.getJdbcTemplate().queryForList("""
+                SELECT buyer_id FROM orders
+                UNION SELECT buyer_id FROM hold_request
+                UNION SELECT buyer_id FROM showtime_buyer
+                """, Long.class);
+    }
+
     @Transactional
     public LoadTestShowtimes create(LoadTestShowtimeSpec spec) {
         Showtime measurement = createShowtime(MEASUREMENT_TITLE, spec);

@@ -28,7 +28,9 @@ class LoadTestDatasetService {
     public LoadTestDatasetResponse prepare(LoadTestDatasetRequest request) {
         LoadTestShowtimeSpec spec = specOf(request);
         loadTestShowtimeService.deleteAll();
-        List<String> buyerIds = loadTestBuyerService.replaceBuyers(request.buyers());
+        // 측정 공연 밖에 기록(주문·선점 요청·구매자 잠금)이 남은 구매자는 지우지 않아 남은 기록이 없는 구매자를 가리키지 않게 한다
+        List<String> buyerIds = loadTestBuyerService.replaceBuyers(request.buyers(),
+                loadTestShowtimeService.buyerIdsWithRecords());
         LoadTestShowtimes showtimes = loadTestShowtimeService.create(spec);
         return new LoadTestDatasetResponse(showtimes.performanceId(), showtimes.showtimeId(),
                 showtimes.warmupPerformanceId(), showtimes.warmupShowtimeId(), buyerIds);

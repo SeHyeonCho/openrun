@@ -152,6 +152,31 @@ class LoadTestDatasetTest {
         assertThat(count("SELECT COUNT(*) FROM buyer WHERE id = ? AND type = 'KAKAO'", kakaoBuyer)).isEqualTo(1);
     }
 
+    @Test
+    @DisplayName("측정 공연 밖에 주문이 남은 측정용 구매자는 다시 준비해도 지우지 않고, 새 구매자 목록에도 넣지 않는다")
+    void keepsLoadTestBuyerWithOrderOutsideMeasurement() throws Exception {
+        Showtime other = otherShowtime("직접 만든 공연");
+        Long otherSeat = seatRepository.save(Seat.forSale(other, SeatType.RESERVED, "A1")).getId();
+        String body = """
+                {"seatType": "RESERVED", "rows": 1, "columns": 2, "buyers": 2,
+                 "salesOpenAt": "%s", "salesCloseAt": "%s"}
+                """.formatted(SALES_OPEN_AT, SALES_CLOSE_AT);
+        LoadTestDatasetResponse first = prepare(body);
+        String buyerWithOrder = first.buyerIds().getFirst();
+        hold(buyerWithOrder, other.getId(), otherSeat);
+
+        LoadTestDatasetResponse second = prepare(body);
+
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE showtime_id = ?", other.getId())).isEqualTo(1);
+        assertThat(count("""
+                SELECT COUNT(*) FROM orders o JOIN buyer b ON b.id = o.buyer_id
+                WHERE o.showtime_id = ? AND b.public_id = ?
+                """, other.getId(), buyerWithOrder)).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM buyer WHERE public_id = ?", first.buyerIds().get(1))).isZero();
+        assertThat(second.buyerIds()).hasSize(2).doesNotContain(buyerWithOrder);
+        assertThat(count("SELECT COUNT(*) FROM buyer WHERE type = 'LOAD_TEST'")).isEqualTo(3);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "{\"seatType\": \"RESERVED\", \"rows\": 15, \"buyers\": 10}",
