@@ -123,8 +123,9 @@ export function session(data) {
     const buyerId = index < buyerIds.length ? buyerIds[index] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
     const ctx = { data, jar: new http.CookieJar(), buyerId };
     step('arrived');
-    if (!login(ctx)) {
-        step('left_entry_failed');
+    const loggedIn = login(ctx);
+    if (loggedIn !== 'ok') {
+        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'left_entry_failed');
         return;
     }
     const arrivedAt = Date.now();
@@ -137,7 +138,7 @@ export function session(data) {
             : send(ctx, 'entry_availability', 'GET', `/api/showtimes/${showtimeId}/availability`),
     ];
     if (entry.some((result) => !result.ok)) {
-        step('left_entry_failed');
+        step(entry.some((result) => !result.ok && !result.stopped) ? 'left_entry_failed' : 'left_at_measure_end');
         return;
     }
     ctx.snapshot = entry[2].res.json();
@@ -155,6 +156,8 @@ export function session(data) {
         afterHold(ctx, outcome.token);
     } else if (outcome.kind === 'stopped') {
         waitForCancellations(ctx, desired);
+    } else if (outcome.kind === 'measure_end') {
+        step('left_at_measure_end');
     } else {
         step('left_after_failure');
     }
@@ -167,7 +170,7 @@ function holdWithOneRetry(ctx, desired) {
     }
     const reread = rereadSnapshot(ctx, 'reread');
     if (!reread.ok) {
-        return { kind: 'failed' };
+        return { kind: reread.stopped ? 'measure_end' : 'failed' };
     }
     const second = hold(ctx, desired);
     if (second.kind === 'rejected' || second.kind === 'zero') {
@@ -218,8 +221,9 @@ function holdBody(ctx, desired) {
 
 function afterHold(ctx, token) {
     step('hold_success');
-    if (!send(ctx, 'order', 'GET', `/api/orders/${token}`).ok) {
-        step('left_after_failure');
+    const order = send(ctx, 'order', 'GET', `/api/orders/${token}`);
+    if (!order.ok) {
+        step(order.stopped ? 'left_at_measure_end' : 'left_after_failure');
         return;
     }
     if (!sleepUntil(ctx, Date.now() + 30000 + Math.random() * 60000)) {
@@ -228,11 +232,11 @@ function afterHold(ctx, token) {
     }
     const choice = Math.random();
     if (choice < 0.9) {
-        step('confirm');
-        send(ctx, 'confirm', 'POST', `/api/orders/${token}/confirm`);
+        const result = send(ctx, 'confirm', 'POST', `/api/orders/${token}/confirm`);
+        step(result.stopped ? 'left_at_measure_end' : 'confirm');
     } else if (choice < 0.95) {
-        step('cancel');
-        send(ctx, 'cancel', 'POST', `/api/orders/${token}/cancel`);
+        const result = send(ctx, 'cancel', 'POST', `/api/orders/${token}/cancel`);
+        step(result.stopped ? 'left_at_measure_end' : 'cancel');
     } else {
         step('abandon');
     }
@@ -294,9 +298,10 @@ function rereadSnapshot(ctx, kind) {
 function login(ctx) {
     const page = send(ctx, 'login', 'GET', '/api/me');
     if (page.stopped || page.failed) {
-        return false;
+        return page.stopped ? 'stopped' : 'failed';
     }
-    return send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId })).ok;
+    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }));
+    return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
 }
 
 function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
