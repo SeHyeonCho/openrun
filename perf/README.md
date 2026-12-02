@@ -8,6 +8,7 @@
 - Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
+- 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표 최댓값과 대시보드 주소가 남고, 꺼져 있으면 "수집 꺼짐"으로 적고 측정은 그대로 한다
 
 ## 실행
 
@@ -27,5 +28,12 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 2. k6(`perf/k6/hold-session.js`)가 측정 데이터를 준비하고 준비 구간 1분, 러시 W, 소진 뒤 3분 동안 부하를 넣는다. 세션은 준비 구간에 측정용 로그인을 끝내고, 러시에서 정해진 시각에 도착한다
 3. 앱에 종료 신호를 보내 정상 종료(최대 60초)를 기다린다. 앱이 끝난 시각이 집계 시각이다
 4. DB에서 확정 중복과 매진 시간을 세고, 서버 실패·무효를 판정한다(명세 4절)
+
+## 서버 지표 보기
+
+- 대시보드: `http://localhost:3000`의 OpenRun 폴더 → "OpenRun 부하 측정". 로컬에서만 열리고 로그인 없이 본다. 결과 요약의 Grafana 주소를 누르면 그 측정의 준비 구간부터 측정 끝까지가 열린다
+- 패널: 커넥션 풀(사용 중·대기·획득 시간·시간 초과), Tomcat(사용 중 스레드·열린 연결), API별 응답 시간 p95와 상태 코드별 요청 수, JVM(CPU·힙·GC 멈춤), MySQL(실행 중 스레드·행 잠금 대기). 정의는 `perf/metrics/grafana/dashboards/openrun-load.json`에 있다
+- 지표 경로(`/actuator/prometheus`)는 측정 전용 프로필에서만 열린다. 운영 프로필에서는 열리지 않는다
+- Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
 
 판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.

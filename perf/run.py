@@ -24,6 +24,7 @@ import threading
 import time
 import zlib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +32,10 @@ SCRIPT = os.path.join(ROOT, 'perf', 'k6', 'hold-session.js')
 OUT_DIR = os.path.join(ROOT, 'perf', 'out')
 RESULTS_DIR = os.path.join(ROOT, 'docs', 'perf', 'results')
 BASE_URL = 'http://localhost:8080'
+PROMETHEUS_URL = 'http://localhost:9090'
+GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
+WARMUP_SECONDS = 60
+AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
 STRATEGY = 'current'
 STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
@@ -46,6 +51,27 @@ K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
+
+# 러시 구간(W초)의 서버 지표 최댓값. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics)
+APP = 'job="openrun"'
+RUSH_PEAKS = [
+    ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
+    ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
+    ('pool_acquire_ms', '연결 획득에 가장 오래 기다린 시간(ms)',
+     f'max(max_over_time(hikaricp_connections_acquire_seconds_max{{{APP}}}[{{w}}s])) * 1000'),
+    ('pool_timeouts', '연결 획득 시간 초과(건)', f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
+    ('tomcat_busy', 'Tomcat 사용 중 스레드 최대(200개 중)', f'max(max_over_time(tomcat_threads_busy_threads{{{APP}}}[{{w}}s]))'),
+    ('tomcat_connections', 'Tomcat 열린 연결 최대(8,192개 중)',
+     f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
+    ('app_cpu', '앱 프로세스 CPU 최대(%)', f'max(max_over_time(process_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
+    ('system_cpu', '장비 전체 CPU 최대(%)', f'max(max_over_time(system_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
+    ('gc_pause_ms', 'GC 가장 긴 멈춤(ms)', f'max(max_over_time(jvm_gc_pause_seconds_max{{{APP}}}[{{w}}s])) * 1000'),
+    ('mysql_threads_running', 'MySQL 실행 중 스레드 최대',
+     'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waiting', 'MySQL 기다리는 행 잠금 최대',
+     'max(max_over_time(mysql_global_status_innodb_row_lock_current_waits{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건)', 'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
+]
 
 # 부하 측정 명세 1.2절·2.2절의 시나리오 값. b(세션 배수)는 스트레스 부하에서 5/3이다
 PRESETS = {
@@ -207,6 +233,8 @@ def run_once(args, preset, jar, label, n):
             run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
             run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
                                                        run['aggregated_at'])
+        if setup.get('rushStart') and setup.get('rushEnd'):
+            record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
         else:
             run['invalid'].append('k6 요약에 측정 데이터 준비 결과가 없다(측정 데이터 준비 실패)')
     else:
@@ -217,6 +245,42 @@ def run_once(args, preset, jar, label, n):
     with open(os.path.join(run_dir, 'run.json'), 'w') as f:
         json.dump(run, f, ensure_ascii=False, indent=2)
     return run
+
+
+def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
+    run['rush_start'] = local_iso(rush_start_ms)
+    run['rush_end'] = local_iso(rush_end_ms)
+    run['server_peaks'] = rush_peaks(rush_end_ms, rush_seconds)
+    if run['server_peaks'] is not None:
+        start = rush_start_ms - WARMUP_SECONDS * 1000
+        end = rush_end_ms + AFTER_SECONDS * 1000
+        run['dashboard_url'] = f'{GRAFANA_DASHBOARD_URL}?orgId=1&from={start}&to={end}'
+
+
+def rush_peaks(rush_end_ms, rush_seconds):
+    """러시 구간의 서버 지표 최댓값. Prometheus가 꺼져 있거나 앱을 긁지 못했으면 None(지표 수집 꺼짐)이다."""
+    window = max(1, round(rush_seconds))
+    scraped = prometheus_value(f'max(max_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
+    if scraped != 1:
+        return None
+    return {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
+
+
+def prometheus_value(query, at_ms):
+    url = f'{PROMETHEUS_URL}/api/v1/query?' + urllib.parse.urlencode({'query': query, 'time': at_ms / 1000})
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            result = json.load(response)['data']['result']
+    except (OSError, ValueError, KeyError):
+        return None
+    if not result:
+        return None
+    value = float(result[0]['value'][1])
+    return None if value != value else round(value, 1)
+
+
+def local_iso(epoch_ms):
+    return dt.datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec='seconds')
 
 
 def start_app(jar, run_dir):
@@ -579,7 +643,8 @@ def render_markdown(args, preset, label, runs, env):
              f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
              f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
              f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {env["k6"]}', '', '## 반복별 판정', '',
+             f'- k6: {env["k6"]}',
+             f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
     for run in runs:
@@ -619,8 +684,34 @@ def render_markdown(args, preset, label, runs, env):
         for result in ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']:
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
         lines.append(f'\n측정용 로그인 요청(세션마다 2건)은 명세 부하에 없는 측정 도구 요청이라 조회 RPS에 넣지 않았다.')
+    lines += rush_peak_lines(runs)
     lines += ['', '원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.', '']
     return '\n'.join(lines)
+
+
+def metrics_collection_text(runs):
+    collected = [run for run in runs if run.get('server_peaks') is not None]
+    if not collected:
+        return '수집 꺼짐(Prometheus가 꺼져 있었다)'
+    return (f'Prometheus가 1초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
+            '러시 구간 최댓값은 아래 표에 있다')
+
+
+def rush_peak_lines(runs):
+    collected = [run for run in runs if run.get('server_peaks') is not None]
+    if not collected:
+        return []
+    lines = ['', '## 러시 구간 서버 지표 (반복마다 최댓값)', '',
+             '| 지표 | ' + ' | '.join(f'반복 {run["n"]}' for run in collected) + ' |',
+             '|---|' + '---|' * len(collected)]
+    for key, label, _ in RUSH_PEAKS:
+        values = [run['server_peaks'].get(key) for run in collected]
+        lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
+    lines += ['', '| 반복 | 러시 구간 | 대시보드(준비 구간부터 측정 끝까지) |', '|---|---|---|']
+    for run in collected:
+        lines.append(f'| {run["n"]} | {run["rush_start"]} ~ {run["rush_end"]} | [Grafana]({run["dashboard_url"]}) |')
+    lines.append('\nGrafana 주소는 그 측정의 Prometheus 데이터(`perf/out/prometheus/`, 1년 보관)가 있는 장비에서만 열린다.')
+    return lines
 
 
 def sold_out_text(run):
