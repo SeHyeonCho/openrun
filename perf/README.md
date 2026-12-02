@@ -5,6 +5,7 @@
 ## 준비
 
 - k6: `brew install k6`. 결과에 버전을 기록한다
+- Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
 
@@ -22,8 +23,8 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 
 ## 한 번의 순서
 
-1. 앱 jar를 `local,loadtest` 프로필로 띄운다
-2. k6(`perf/k6/hold-session.js`)가 측정 데이터를 준비하고 준비 구간 1분, 러시 W, 소진 뒤 3분 동안 부하를 넣는다
+1. 앱 jar를 `local,loadtest` 프로필로 띄운다. 뒤에 오는 측정 전용 프로필이 `local`의 SQL 로그를 끈다. 요청마다 SQL을 쓰는 비용이 응답 시간에 섞이지 않게 하려는 것이다
+2. k6(`perf/k6/hold-session.js`)가 측정 데이터를 준비하고 준비 구간 1분, 러시 W, 소진 뒤 3분 동안 부하를 넣는다. 세션은 준비 구간에 측정용 로그인을 끝내고, 러시에서 정해진 시각에 도착한다
 3. 앱에 종료 신호를 보내 정상 종료(최대 60초)를 기다린다. 앱이 끝난 시각이 집계 시각이다
 4. DB에서 확정 중복과 매진 시간을 세고, 서버 실패·무효를 판정한다(명세 4절)
 

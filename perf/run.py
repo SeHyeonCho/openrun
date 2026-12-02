@@ -14,6 +14,7 @@ import gzip
 import json
 import os
 import platform
+import re
 import resource
 import signal
 import statistics
@@ -34,7 +35,13 @@ MYSQL_CONTAINER = 'openrun-mysql'
 STRATEGY = 'current'
 STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
 SHUTDOWN_LIMIT_SECONDS = 60
+JAVA_MAJOR = 21
+JVM_OPTIONS = []
+POOL_SIZE = 10
+TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
+MEASURED_GROUPS = ['read', 'hold', 'write']
+SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
@@ -66,6 +73,7 @@ def main():
         preset['buyers_override'] = args.buyers
     if preset['r'] is None or preset['w'] is None:
         sys.exit('경계 탐색은 --r, 민감도는 --r와 --w가 필요하다')
+    require_java()
     require_mysql()
     jar = build_jar()
     label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
@@ -101,6 +109,25 @@ def raise_open_file_limit():
     target = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
     if soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
+def java_command():
+    home = os.environ.get('JAVA_HOME')
+    return os.path.join(home, 'bin', 'java') if home else 'java'
+
+
+def require_java():
+    try:
+        out = subprocess.run([java_command(), '-version'], capture_output=True, text=True).stderr
+    except OSError:
+        out = ''
+    match = re.search(r'version "(\d+)(?:\.(\d+))?', out)
+    major = None
+    if match:
+        major = int(match.group(2)) if match.group(1) == '1' and match.group(2) else int(match.group(1))
+    if major != JAVA_MAJOR:
+        sys.exit(f'앱을 Java {JAVA_MAJOR}로 띄워야 한다(지금 {java_command()}: {major or "확인 못 함"}). '
+                 f'JAVA_HOME을 Java {JAVA_MAJOR}로 두고 다시 실행한다')
 
 
 def require_mysql():
@@ -194,7 +221,9 @@ def run_once(args, preset, jar, label, n):
 
 def start_app(jar, run_dir):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
-    app = subprocess.Popen(['java', '-jar', jar, '--spring.profiles.active=local,loadtest'], cwd=ROOT,
+    app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
+                            f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
+                            f'--server.tomcat.threads.max={TOMCAT_THREADS}'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -304,12 +333,12 @@ class Monitor:
 
 
 def analyse_raw(path):
-    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부)와 k6 쪽 오류를 찾는다."""
+    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다."""
     result = {'server_failures': [], 'invalid': []}
     if not os.path.exists(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
-    requests, connection_refused, client_errors, read_error = [], 0, {}, None
+    requests, connection_refused, connection_closed, client_errors, read_error = [], 0, 0, {}, None
     try:
         with gzip.open(path, 'rt', newline='') as f:
             for row in csv.DictReader(f):
@@ -322,12 +351,16 @@ def analyse_raw(path):
                 error = (row.get('error') or '').lower()
                 if 'connection refused' in error:
                     connection_refused += 1
+                elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
+                    connection_closed += 1
                 elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
                     client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
     except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
         read_error = e
     if connection_refused:
         result['server_failures'].append(f'서버가 연결을 거부했다({connection_refused}건)')
+    if connection_closed:
+        result['server_failures'].append(f'서버가 연결을 끊었다({connection_closed}건, reset·broken pipe·EOF)')
     if client_errors:
         result['invalid'].append(f'k6 쪽 오류: {client_errors}')
     if read_error:
@@ -370,12 +403,24 @@ def judge_invalid(run, summary):
     metrics = summary['metrics']
     dropped = metrics.get('dropped_iterations', {}).get('values', {}).get('count', 0)
     if dropped:
-        run['invalid'].append(f'k6가 정한 속도로 세션을 보내지 못했다(dropped_iterations {dropped})')
+        run['invalid'].append(f'k6가 준비 구간 조회를 정한 속도로 보내지 못했다(dropped_iterations {dropped})')
     if run['k6_cpu_max_ratio'] > K6_CPU_LIMIT:
         run['invalid'].append(f'k6 CPU 사용률 {run["k6_cpu_max_ratio"]:.0%}가 {K6_CPU_LIMIT:.0%}를 넘었다')
     unexpected = metrics.get('unexpected_responses', {}).get('values', {}).get('count', 0)
     if unexpected:
         run['invalid'].append(f'예상 밖 응답 {unexpected}건')
+    login_failed = metrics.get('session_steps{step:login_failed}', {}).get('values', {}).get('count', 0)
+    if login_failed:
+        run['invalid'].append(f'측정용 로그인 {login_failed}건이 실패했다(측정 준비 실패)')
+    late_logins = metrics.get('late_logins', {}).get('values', {}).get('count', 0)
+    if late_logins:
+        run['invalid'].append(f'측정용 로그인 {late_logins}건이 러시 시작 뒤에 끝났다(측정 준비 지연)')
+    arrived = metrics.get('session_steps{step:arrived}', {}).get('values', {}).get('count', 0)
+    if arrived != run['sessions'] - login_failed:
+        run['invalid'].append(f'로그인한 세션 {run["sessions"] - login_failed}개 가운데 {arrived}개가 도착했다(부하 발생기 한계)')
+    late = metrics.get('late_arrivals', {}).get('values', {}).get('count', 0)
+    if late:
+        run['invalid'].append(f'세션 {late}개가 정한 도착 시각보다 1초 넘게 늦게 들어왔다(부하 발생기 한계)')
 
 
 def metrics_of(summary, rush_seconds):
@@ -386,8 +431,8 @@ def metrics_of(summary, rush_seconds):
 
     sent = {f'{phase}_{group}': value(f'sent_requests{{phase:{phase},group:{group}}}')
             for phase in ['rush', 'after'] for group in ['warmup', 'read', 'hold', 'write', 'login']}
-    total_sent = sum(sent.values())
-    failed = value('failed_requests')
+    total_sent = sum(count for key, count in sent.items() if key.split('_', 1)[1] in MEASURED_GROUPS)
+    failed = sum(value(f'failed_requests{{kind:{kind}}}') for kind in KINDS if kind not in ('login', 'warmup'))
     durations = {}
     for kind in KINDS:
         values = metrics.get(f'http_req_duration{{kind:{kind}}}', {}).get('values')
@@ -479,12 +524,24 @@ def environment():
             return ''
         return (result.stdout.strip() or result.stderr.strip())
     mysql_settings = mysql('SELECT VERSION(), @@innodb_lock_wait_timeout, @@innodb_buffer_pool_size')[0]
+    flags = run([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
+    heap = re.search(r'\bMaxHeapSize\s*=\s*(\d+)', flags)
+    docker = run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
     return {
         'cpu': run(['sysctl', '-n', 'machdep.cpu.brand_string']),
         'cores': os.cpu_count(),
+        'performance_cores': run(['sysctl', '-n', 'hw.perflevel0.physicalcpu']),
+        'efficiency_cores': run(['sysctl', '-n', 'hw.perflevel1.physicalcpu']),
+        'k6_and_server_same_machine': True,
+        'jvm_options': JVM_OPTIONS,
+        'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
+        'pool_size': POOL_SIZE,
+        'tomcat_threads': TOMCAT_THREADS,
+        'docker_cpus': docker[0] if len(docker) == 2 else None,
+        'docker_memory_gb': round(int(docker[1]) / 1024 ** 3, 1) if len(docker) == 2 else None,
         'memory_gb': round(int(run(['sysctl', '-n', 'hw.memsize']) or 0) / 1024 ** 3),
-        'os': f'{platform.system()} {platform.mac_ver()[0]}',
-        'java': run(['java', '-version']).splitlines()[0],
+        'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
+        'java': run([java_command(), '-version']).splitlines()[0],
         'k6': run(['k6', 'version']).split(' (')[0],
         'mysql': mysql_settings[0],
         'innodb_lock_wait_timeout': mysql_settings[1],
@@ -507,17 +564,21 @@ def write_results(args, preset, label, runs):
 
 
 def render_markdown(args, preset, label, runs, env):
-    valid = [run for run in runs if run['verdict'] == 'ok']
+    valid = [run for run in runs if run['verdict'] != 'invalid' and run.get('metrics')]
+    core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
+                   if env['performance_cores'] and env['efficiency_cores'] else '')
     lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: `{runs[0]["commit"][:7]}`, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
              '상대 비교에 쓴다', '', '## 환경', '',
-             f'- 장비: {env["cpu"]}, {env["cores"]}코어, 메모리 {env["memory_gb"]}GB, {env["os"]}. k6와 서버가 같은 장비',
-             f'- 앱: {env["java"]}, JVM 옵션 없음, 커넥션 풀·Tomcat 스레드 설정 없음(기본값 10·200)',
-             f'- DB: MySQL {env["mysql"]}(Docker), innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, '
-             f'버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
+             f'- 장비: {env["cpu"]}, {env["cores"]}코어{core_detail}, 메모리 {env["memory_gb"]}GB, {env["os"]}. '
+             'k6와 서버가 같은 장비',
+             f'- 앱: {env["java"]}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {env["max_heap_mb"]}MB), '
+             f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
+             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
+             f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
              f'- k6: {env["k6"]}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
@@ -525,9 +586,9 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
                      f'{run.get("k6_memory_max_mb", 0):.0f}MB | {run.get("shutdown_seconds")}초 |')
-    lines += ['', '## 지표 (판정이 ok인 반복의 중앙값, 괄호는 최솟값~최댓값)', '']
+    lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
-        lines.append('판정이 ok인 반복이 없어 지표를 내지 않는다.')
+        lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
     else:
         def spread(values, digits=1):
             values = [v for v in values if v is not None]
@@ -551,7 +612,7 @@ def render_markdown(args, preset, label, runs, env):
                   f'| 실제 부하: 러시 선점 요청/초 | {spread([x["actual_load"]["rush_hold_per_second"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 조회 RPS | {spread([x["actual_load"]["after_read_rps"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 선점 요청/초 | {spread([x["actual_load"]["after_hold_per_second"] for x in m], 2)} |',
-                  f'| 매진 시간(초) | {spread([run.get("sold_out_seconds") for run in valid])} |',
+                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |',
                   f'| 확정 중복 | {", ".join(str(run.get("confirmed_duplicates")) for run in runs)} (반복마다) |',
                   '| 선점 중첩·1인 한도 초과 | 불변식 점검기 이슈에서 보유 구간으로 다시 센다 |']
         lines += ['', '| 선점 결과 | 건수(중앙값) |', '|---|---|']
@@ -560,6 +621,11 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'\n측정용 로그인 요청(세션마다 2건)은 명세 부하에 없는 측정 도구 요청이라 조회 RPS에 넣지 않았다.')
     lines += ['', '원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.', '']
     return '\n'.join(lines)
+
+
+def sold_out_text(run):
+    seconds = run.get('sold_out_seconds')
+    return '매진 안 됨' if seconds is None else str(seconds)
 
 
 def summary_line(run):

@@ -2,5 +2,15 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 60s
 
+  jpa:
+    properties:
+      hibernate:
+        format_sql: false
+
 server:
   shutdown: graceful
+
+logging:
+  level:
+    org.hibernate.SQL: info
+    org.hibernate.orm.jdbc.bind: info

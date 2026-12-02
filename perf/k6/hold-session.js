@@ -17,6 +17,8 @@ const RUSH_SECONDS = Number(__ENV.RUSH_SECONDS);
 const WARMUP_SECONDS = 60;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
+const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - 10;
+const LATE_ARRIVAL_MS = 1000;
 const REFRESH_MS = 3000;
 const REQUEST_TIMEOUT = '10s';
 const BUYER_NAME = '측정구매자';
@@ -32,13 +34,15 @@ const unexpectedResponses = new Counter('unexpected_responses');
 const holdResults = new Counter('hold_results');
 const sentRequests = new Counter('sent_requests');
 const sessionSteps = new Counter('session_steps');
+const lateArrivals = new Counter('late_arrivals');
+const lateLogins = new Counter('late_logins');
 
-const thresholds = {};
+const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'] };
 for (const kind of KINDS) {
     thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
     thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
 }
-for (const phase of ['rush', 'after']) {
+for (const phase of ['warmup', 'rush', 'after']) {
     for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
         thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
     }
@@ -46,7 +50,7 @@ for (const phase of ['rush', 'after']) {
 for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
     thresholds[`hold_results{result:${result}}`] = ['count>=0'];
 }
-for (const step of ['arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
+for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
     'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
     thresholds[`session_steps{step:${step}}`] = ['count>=0'];
 }
@@ -66,16 +70,13 @@ export const options = {
             maxVUs: 20,
             gracefulStop: '10s',
         },
-        rush: {
-            executor: 'constant-arrival-rate',
+        session: {
+            executor: 'per-vu-iterations',
             exec: 'session',
-            startTime: `${WARMUP_SECONDS}s`,
-            rate: SESSIONS,
-            timeUnit: `${RUSH_SECONDS}s`,
-            duration: `${RUSH_SECONDS}s`,
-            preAllocatedVUs: SESSIONS,
-            maxVUs: SESSIONS,
-            gracefulStop: `${AFTER_SECONDS + GRACEFUL_STOP_SECONDS}s`,
+            vus: SESSIONS,
+            iterations: 1,
+            maxDuration: `${WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
+            gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
         },
     },
 };
@@ -119,15 +120,27 @@ export function warmup(data) {
 
 export function session(data) {
     const index = exec.scenario.iterationInTest;
-    const buyerIds = data.dataset.buyerIds;
-    const buyerId = index < buyerIds.length ? buyerIds[index] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
+    const buyerId = buyerOf(index, data.dataset.buyerIds);
     const ctx = { data, jar: new http.CookieJar(), buyerId };
-    step('arrived');
+    const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
+    sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
     const loggedIn = login(ctx);
+    if (loggedIn !== 'stopped' && Date.now() >= data.rushStart) {
+        lateLogins.add(1);
+    }
     if (loggedIn !== 'ok') {
-        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'left_entry_failed');
+        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
         return;
     }
+    const arrivalAt = data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS;
+    if (!sleepUntil(ctx, arrivalAt)) {
+        step('left_at_measure_end');
+        return;
+    }
+    if (Date.now() - arrivalAt > LATE_ARRIVAL_MS) {
+        lateArrivals.add(1);
+    }
+    step('arrived');
     const arrivedAt = Date.now();
     const showtimeId = data.dataset.showtimeId;
     const entry = [
@@ -161,6 +174,12 @@ export function session(data) {
     } else {
         step('left_after_failure');
     }
+}
+
+function buyerOf(index, buyerIds) {
+    const owner = Math.floor((index * buyerIds.length) / SESSIONS);
+    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * buyerIds.length) / SESSIONS);
+    return firstOfOwner ? buyerIds[owner] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
 }
 
 function holdWithOneRetry(ctx, desired) {
@@ -308,7 +327,8 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
     if (Date.now() >= ctx.data.measureEnd) {
         return { stopped: true, ok: false };
     }
-    const phase = Date.now() < ctx.data.rushEnd ? 'rush' : 'after';
+    const now = Date.now();
+    const phase = now < ctx.data.rushStart ? 'warmup' : now < ctx.data.rushEnd ? 'rush' : 'after';
     sentRequests.add(1, { phase, group: groupOf(kind) });
     const headers = Object.assign({}, extraHeaders);
     if (method !== 'GET') {
