@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 import urllib.error
 import urllib.request
 
@@ -182,7 +183,7 @@ def run_once(args, preset, jar, label, n):
         else:
             run['invalid'].append('k6 요약에 측정 데이터 준비 결과가 없다(측정 데이터 준비 실패)')
     else:
-        run['invalid'].append('k6 요약이 없다(k6가 끝까지 돌지 못했다)')
+        run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
     if run['k6_exit_code'] != 0:
         run['invalid'].append(f'k6가 종료 코드 {run["k6_exit_code"]}로 끝났다')
     run['verdict'] = 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
@@ -309,19 +310,23 @@ def analyse_raw(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
     requests, connection_refused, client_errors = [], 0, {}
-    with gzip.open(path, 'rt', newline='') as f:
-        for row in csv.DictReader(f):
-            if row['metric_name'] != 'http_req_duration' or 'kind=setup' in (row.get('extra_tags') or ''):
-                continue
-            end = float(row['timestamp']) / 1000
-            start = end - float(row['metric_value']) / 1000
-            status = int(row['status'] or 0)
-            requests.append((start, end, status))
-            error = (row.get('error') or '').lower()
-            if 'connection refused' in error:
-                connection_refused += 1
-            elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
-                client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
+    try:
+        with gzip.open(path, 'rt', newline='') as f:
+            for row in csv.DictReader(f):
+                if row['metric_name'] != 'http_req_duration' or 'kind=setup' in (row.get('extra_tags') or ''):
+                    continue
+                end = float(row['timestamp']) / 1000
+                start = end - float(row['metric_value']) / 1000
+                status = int(row['status'] or 0)
+                requests.append((start, end, status))
+                error = (row.get('error') or '').lower()
+                if 'connection refused' in error:
+                    connection_refused += 1
+                elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
+                    client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
+    except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
+        result['invalid'].append(f'k6 원시 기록을 읽지 못해 응답 없음·연결 거부를 판정할 수 없다({type(e).__name__}: {e})')
+        return result
     if connection_refused:
         result['server_failures'].append(f'서버가 연결을 거부했다({connection_refused}건)')
     if client_errors:
@@ -565,8 +570,11 @@ def summary_line(run):
 def load_json(path):
     if not os.path.exists(path):
         return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except ValueError:
+        return None
 
 
 def git_head():
