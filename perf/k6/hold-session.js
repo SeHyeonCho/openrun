@@ -35,8 +35,9 @@ const holdResults = new Counter('hold_results');
 const sentRequests = new Counter('sent_requests');
 const sessionSteps = new Counter('session_steps');
 const lateArrivals = new Counter('late_arrivals');
+const lateLogins = new Counter('late_logins');
 
-const thresholds = { late_arrivals: ['count>=0'] };
+const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'] };
 for (const kind of KINDS) {
     thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
     thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
@@ -124,6 +125,9 @@ export function session(data) {
     const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
     sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
     const loggedIn = login(ctx);
+    if (loggedIn !== 'stopped' && Date.now() >= data.rushStart) {
+        lateLogins.add(1);
+    }
     if (loggedIn !== 'ok') {
         step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
         return;

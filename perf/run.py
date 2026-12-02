@@ -412,6 +412,9 @@ def judge_invalid(run, summary):
     login_failed = metrics.get('session_steps{step:login_failed}', {}).get('values', {}).get('count', 0)
     if login_failed:
         run['invalid'].append(f'측정용 로그인 {login_failed}건이 실패했다(측정 준비 실패)')
+    late_logins = metrics.get('late_logins', {}).get('values', {}).get('count', 0)
+    if late_logins:
+        run['invalid'].append(f'측정용 로그인 {late_logins}건이 러시 시작 뒤에 끝났다(측정 준비 지연)')
     arrived = metrics.get('session_steps{step:arrived}', {}).get('values', {}).get('count', 0)
     if arrived != run['sessions'] - login_failed:
         run['invalid'].append(f'로그인한 세션 {run["sessions"] - login_failed}개 가운데 {arrived}개가 도착했다(부하 발생기 한계)')
