@@ -309,7 +309,7 @@ def analyse_raw(path):
     if not os.path.exists(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
-    requests, connection_refused, client_errors = [], 0, {}
+    requests, connection_refused, client_errors, read_error = [], 0, {}, None
     try:
         with gzip.open(path, 'rt', newline='') as f:
             for row in csv.DictReader(f):
@@ -325,12 +325,15 @@ def analyse_raw(path):
                 elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
                     client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
     except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
-        result['invalid'].append(f'k6 원시 기록을 읽지 못해 응답 없음·연결 거부를 판정할 수 없다({type(e).__name__}: {e})')
-        return result
+        read_error = e
     if connection_refused:
         result['server_failures'].append(f'서버가 연결을 거부했다({connection_refused}건)')
     if client_errors:
         result['invalid'].append(f'k6 쪽 오류: {client_errors}')
+    if read_error:
+        result['invalid'].append(
+            f'k6 원시 기록을 끝까지 읽지 못해 응답 없음을 판정할 수 없다({type(read_error).__name__}: {read_error})')
+        return result
     longest = longest_wait_without_response(requests)
     if longest > NO_RESPONSE_SECONDS:
         result['server_failures'].append(
