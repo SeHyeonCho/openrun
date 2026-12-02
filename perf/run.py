@@ -40,6 +40,7 @@ JVM_OPTIONS = []
 POOL_SIZE = 10
 TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
+SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
@@ -331,12 +332,12 @@ class Monitor:
 
 
 def analyse_raw(path):
-    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부)와 k6 쪽 오류를 찾는다."""
+    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다."""
     result = {'server_failures': [], 'invalid': []}
     if not os.path.exists(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
-    requests, connection_refused, client_errors, read_error = [], 0, {}, None
+    requests, connection_refused, connection_closed, client_errors, read_error = [], 0, 0, {}, None
     try:
         with gzip.open(path, 'rt', newline='') as f:
             for row in csv.DictReader(f):
@@ -349,12 +350,16 @@ def analyse_raw(path):
                 error = (row.get('error') or '').lower()
                 if 'connection refused' in error:
                     connection_refused += 1
+                elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
+                    connection_closed += 1
                 elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
                     client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
     except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
         read_error = e
     if connection_refused:
         result['server_failures'].append(f'서버가 연결을 거부했다({connection_refused}건)')
+    if connection_closed:
+        result['server_failures'].append(f'서버가 연결을 끊었다({connection_closed}건, reset·broken pipe·EOF)')
     if client_errors:
         result['invalid'].append(f'k6 쪽 오류: {client_errors}')
     if read_error:
