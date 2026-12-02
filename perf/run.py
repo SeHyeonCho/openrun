@@ -558,7 +558,7 @@ def render_markdown(args, preset, label, runs, env):
              f'- 장비: {env["cpu"]}, {env["cores"]}코어{core_detail}, 메모리 {env["memory_gb"]}GB, {env["os"]}. '
              'k6와 서버가 같은 장비',
              f'- 앱: {env["java"]}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {env["max_heap_mb"]}MB), '
-             f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}',
+             f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
              f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
              f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
              f'- k6: {env["k6"]}', '', '## 반복별 판정', '',
