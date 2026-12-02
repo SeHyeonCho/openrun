@@ -164,9 +164,10 @@ def require_mysql():
 
 
 def require_port_free():
-    out = subprocess.run(['lsof', '-ti', 'tcp:8080', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
-    if out:
-        sys.exit(f'8080 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
+    for port in [8080, 8081]:
+        out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
+        if out:
+            sys.exit(f'{port} 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
 
 
 def build_jar():

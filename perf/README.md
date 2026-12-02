@@ -7,7 +7,7 @@
 - k6: `brew install k6`. 결과에 버전을 기록한다
 - Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
-- 8080 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
+- 8080(앱)과 8081(관리 포트, 서버 지표) 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
 - 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표 최댓값과 대시보드 주소가 남고, 꺼져 있으면 "수집 꺼짐"으로 적고 측정은 그대로 한다
 
 ## 실행
@@ -33,7 +33,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 
 - 대시보드: `http://localhost:3000`의 OpenRun 폴더 → "OpenRun 부하 측정". 로컬에서만 열리고 로그인 없이 본다. 결과 요약의 Grafana 주소를 누르면 그 측정의 준비 구간부터 측정 끝까지가 열린다
 - 패널: 커넥션 풀(사용 중·대기·획득 시간·시간 초과), Tomcat(사용 중 스레드·열린 연결), API별 응답 시간 p95와 상태 코드별 요청 수, JVM(CPU·힙·GC 멈춤), MySQL(실행 중 스레드·행 잠금 대기). 정의는 `perf/metrics/grafana/dashboards/openrun-load.json`에 있다
-- 지표 경로(`/actuator/prometheus`)는 측정 전용 프로필에서만 열린다. 운영 프로필에서는 열리지 않는다
+- 지표 경로(`/actuator/prometheus`)는 측정 전용 프로필에서만, 손님 요청이 오는 8080이 아니라 관리 포트 8081에서 열린다. 스트레스 부하에서 8080의 연결 자리(8,192개)가 가득 차도 지표를 계속 긁기 위해서다. 운영 프로필에서는 열리지 않는다
 - Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
 
 판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.

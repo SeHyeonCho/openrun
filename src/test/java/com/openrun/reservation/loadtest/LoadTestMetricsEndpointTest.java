@@ -13,12 +13,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.test.context.ActiveProfiles;
 
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "management.server.port=0")
 @Import(TestcontainersConfiguration.class)
 @ActiveProfiles("loadtest")
 class LoadTestMetricsEndpointTest {
@@ -28,22 +29,27 @@ class LoadTestMetricsEndpointTest {
     @LocalServerPort
     private int port;
 
+    @LocalManagementPort
+    private int managementPort;
+
     @Test
-    @DisplayName("측정 전용 프로필은 Tomcat 지표에 필요한 MBean 레지스트리를 켠다")
-    void enablesTomcatMBeanRegistry() {
+    @DisplayName("측정 전용 프로필은 Tomcat 지표에 필요한 MBean 레지스트리를 켜고 지표를 관리 포트 8081로 내보낸다")
+    void enablesTomcatMBeanRegistryAndManagementPort() {
         YamlPropertiesFactoryBean yaml = new YamlPropertiesFactoryBean();
         yaml.setResources(new ClassPathResource("application-loadtest.yml"));
 
-        assertThat(yaml.getObject()).containsEntry("server.tomcat.mbeanregistry.enabled", true);
+        assertThat(yaml.getObject())
+                .containsEntry("server.tomcat.mbeanregistry.enabled", true)
+                .containsEntry("management.server.port", 8081);
     }
 
     @Test
     @DisplayName("측정 전용 프로필은 커넥션 풀·Tomcat·요청 응답 시간·JVM 지표를 Prometheus 형식으로 내보낸다")
     void exposesServerResourceMetrics() throws IOException, InterruptedException {
-        get("/api/me");
+        get(port, "/api/me");
         System.gc();
 
-        HttpResponse<String> response = get("/actuator/prometheus");
+        HttpResponse<String> response = get(managementPort, "/actuator/prometheus");
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).contains(
@@ -57,8 +63,14 @@ class LoadTestMetricsEndpointTest {
                 "jvm_gc_pause_seconds");
     }
 
-    private HttpResponse<String> get(String path) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).GET().build();
+    @Test
+    @DisplayName("측정 전용 프로필은 지표를 손님이 쓰는 메인 포트로 내보내지 않는다")
+    void doesNotExposeMetricsOnMainPort() throws IOException, InterruptedException {
+        assertThat(get(port, "/actuator/prometheus").statusCode()).isEqualTo(404);
+    }
+
+    private HttpResponse<String> get(int targetPort, String path) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + targetPort + path)).GET().build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
     }
 }
