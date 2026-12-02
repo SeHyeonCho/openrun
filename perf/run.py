@@ -402,12 +402,21 @@ def judge_invalid(run, summary):
     metrics = summary['metrics']
     dropped = metrics.get('dropped_iterations', {}).get('values', {}).get('count', 0)
     if dropped:
-        run['invalid'].append(f'k6가 정한 속도로 세션을 보내지 못했다(dropped_iterations {dropped})')
+        run['invalid'].append(f'k6가 준비 구간 조회를 정한 속도로 보내지 못했다(dropped_iterations {dropped})')
     if run['k6_cpu_max_ratio'] > K6_CPU_LIMIT:
         run['invalid'].append(f'k6 CPU 사용률 {run["k6_cpu_max_ratio"]:.0%}가 {K6_CPU_LIMIT:.0%}를 넘었다')
     unexpected = metrics.get('unexpected_responses', {}).get('values', {}).get('count', 0)
     if unexpected:
         run['invalid'].append(f'예상 밖 응답 {unexpected}건')
+    login_failed = metrics.get('session_steps{step:login_failed}', {}).get('values', {}).get('count', 0)
+    if login_failed:
+        run['invalid'].append(f'측정용 로그인 {login_failed}건이 실패했다(측정 준비 실패)')
+    arrived = metrics.get('session_steps{step:arrived}', {}).get('values', {}).get('count', 0)
+    if arrived != run['sessions'] - login_failed:
+        run['invalid'].append(f'로그인한 세션 {run["sessions"] - login_failed}개 가운데 {arrived}개가 도착했다(부하 발생기 한계)')
+    late = metrics.get('late_arrivals', {}).get('values', {}).get('count', 0)
+    if late:
+        run['invalid'].append(f'세션 {late}개가 정한 도착 시각보다 1초 넘게 늦게 들어왔다(부하 발생기 한계)')
 
 
 def metrics_of(summary, rush_seconds):

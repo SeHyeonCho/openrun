@@ -18,6 +18,7 @@ const WARMUP_SECONDS = 60;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
 const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - 10;
+const LATE_ARRIVAL_MS = 1000;
 const REFRESH_MS = 3000;
 const REQUEST_TIMEOUT = '10s';
 const BUYER_NAME = '측정구매자';
@@ -33,8 +34,9 @@ const unexpectedResponses = new Counter('unexpected_responses');
 const holdResults = new Counter('hold_results');
 const sentRequests = new Counter('sent_requests');
 const sessionSteps = new Counter('session_steps');
+const lateArrivals = new Counter('late_arrivals');
 
-const thresholds = {};
+const thresholds = { late_arrivals: ['count>=0'] };
 for (const kind of KINDS) {
     thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
     thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
@@ -126,9 +128,13 @@ export function session(data) {
         step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
         return;
     }
-    if (!sleepUntil(ctx, data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS)) {
+    const arrivalAt = data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS;
+    if (!sleepUntil(ctx, arrivalAt)) {
         step('left_at_measure_end');
         return;
+    }
+    if (Date.now() - arrivalAt > LATE_ARRIVAL_MS) {
+        lateArrivals.add(1);
     }
     step('arrived');
     const arrivedAt = Date.now();
