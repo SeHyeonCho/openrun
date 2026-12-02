@@ -14,6 +14,7 @@ import gzip
 import json
 import os
 import platform
+import re
 import resource
 import signal
 import statistics
@@ -34,6 +35,7 @@ MYSQL_CONTAINER = 'openrun-mysql'
 STRATEGY = 'current'
 STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
 SHUTDOWN_LIMIT_SECONDS = 60
+JAVA_MAJOR = 21
 NO_RESPONSE_SECONDS = 30
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
@@ -66,6 +68,7 @@ def main():
         preset['buyers_override'] = args.buyers
     if preset['r'] is None or preset['w'] is None:
         sys.exit('경계 탐색은 --r, 민감도는 --r와 --w가 필요하다')
+    require_java()
     require_mysql()
     jar = build_jar()
     label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
@@ -101,6 +104,25 @@ def raise_open_file_limit():
     target = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
     if soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
+def java_command():
+    home = os.environ.get('JAVA_HOME')
+    return os.path.join(home, 'bin', 'java') if home else 'java'
+
+
+def require_java():
+    try:
+        out = subprocess.run([java_command(), '-version'], capture_output=True, text=True).stderr
+    except OSError:
+        out = ''
+    match = re.search(r'version "(\d+)(?:\.(\d+))?', out)
+    major = None
+    if match:
+        major = int(match.group(2)) if match.group(1) == '1' and match.group(2) else int(match.group(1))
+    if major != JAVA_MAJOR:
+        sys.exit(f'앱을 Java {JAVA_MAJOR}로 띄워야 한다(지금 {java_command()}: {major or "확인 못 함"}). '
+                 f'JAVA_HOME을 Java {JAVA_MAJOR}로 두고 다시 실행한다')
 
 
 def require_mysql():
@@ -194,7 +216,7 @@ def run_once(args, preset, jar, label, n):
 
 def start_app(jar, run_dir):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
-    app = subprocess.Popen(['java', '-jar', jar, '--spring.profiles.active=local,loadtest'], cwd=ROOT,
+    app = subprocess.Popen([java_command(), '-jar', jar, '--spring.profiles.active=local,loadtest'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -484,7 +506,7 @@ def environment():
         'cores': os.cpu_count(),
         'memory_gb': round(int(run(['sysctl', '-n', 'hw.memsize']) or 0) / 1024 ** 3),
         'os': f'{platform.system()} {platform.mac_ver()[0]}',
-        'java': run(['java', '-version']).splitlines()[0],
+        'java': run([java_command(), '-version']).splitlines()[0],
         'k6': run(['k6', 'version']).split(' (')[0],
         'mysql': mysql_settings[0],
         'innodb_lock_wait_timeout': mysql_settings[1],

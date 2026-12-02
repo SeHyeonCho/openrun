@@ -5,6 +5,7 @@
 ## 준비
 
 - k6: `brew install k6`. 결과에 버전을 기록한다
+- Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
 
