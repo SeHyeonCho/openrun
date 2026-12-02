@@ -1,0 +1,414 @@
+// 부하 측정 명세(docs/perf/load-test.md) 2.3절의 구간과 2.4절의 한 세션 흐름을 따르는 k6 스크립트.
+// perf/run.py가 앱을 띄운 뒤 환경변수로 시나리오 값을 넘겨 실행한다.
+import http from 'k6/http';
+import { sleep } from 'k6';
+import exec from 'k6/execution';
+import { Counter } from 'k6/metrics';
+
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const SEAT_TYPE = __ENV.SEAT_TYPE;
+const ROWS = Number(__ENV.ROWS || 0);
+const COLUMNS = Number(__ENV.COLUMNS || 0);
+const SEATS = Number(__ENV.SEATS || 0);
+const BUYERS = Number(__ENV.BUYERS);
+const SESSIONS = Number(__ENV.SESSIONS);
+const RUSH_SECONDS = Number(__ENV.RUSH_SECONDS);
+
+const WARMUP_SECONDS = 60;
+const AFTER_SECONDS = 180;
+const GRACEFUL_STOP_SECONDS = 30;
+const REFRESH_MS = 3000;
+const REQUEST_TIMEOUT = '10s';
+const BUYER_NAME = '측정구매자';
+
+const KINDS = ['login', 'warmup', 'entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh',
+    'hold', 'reread', 'order', 'confirm', 'cancel', 'poll'];
+const READ_KINDS = new Set(['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh',
+    'reread', 'order', 'poll']);
+const HOLD_REJECTIONS = new Set(['SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED']);
+
+const failedRequests = new Counter('failed_requests');
+const unexpectedResponses = new Counter('unexpected_responses');
+const holdResults = new Counter('hold_results');
+const sentRequests = new Counter('sent_requests');
+const sessionSteps = new Counter('session_steps');
+
+const thresholds = {};
+for (const kind of KINDS) {
+    thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
+    thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
+}
+for (const phase of ['rush', 'after']) {
+    for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
+        thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
+    }
+}
+for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
+    thresholds[`hold_results{result:${result}}`] = ['count>=0'];
+}
+for (const step of ['arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
+    'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
+    thresholds[`session_steps{step:${step}}`] = ['count>=0'];
+}
+
+export const options = {
+    setupTimeout: '180s',
+    summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
+    thresholds,
+    scenarios: {
+        warmup: {
+            executor: 'constant-arrival-rate',
+            exec: 'warmup',
+            rate: 1,
+            timeUnit: '1s',
+            duration: `${WARMUP_SECONDS}s`,
+            preAllocatedVUs: 5,
+            maxVUs: 20,
+            gracefulStop: '10s',
+        },
+        rush: {
+            executor: 'constant-arrival-rate',
+            exec: 'session',
+            startTime: `${WARMUP_SECONDS}s`,
+            rate: SESSIONS,
+            timeUnit: `${RUSH_SECONDS}s`,
+            duration: `${RUSH_SECONDS}s`,
+            preAllocatedVUs: SESSIONS,
+            maxVUs: SESSIONS,
+            gracefulStop: `${AFTER_SECONDS + GRACEFUL_STOP_SECONDS}s`,
+        },
+    },
+};
+
+export function setup() {
+    const jar = new http.CookieJar();
+    http.get(`${BASE_URL}/api/me`, { jar, tags: { kind: 'setup' } });
+    const setupStartedAt = Date.now();
+    const salesOpenAt = new Date(setupStartedAt + (WARMUP_SECONDS - 1) * 1000);
+    const salesCloseAt = new Date(setupStartedAt + 60 * 60 * 1000);
+    const request = { seatType: SEAT_TYPE, buyers: BUYERS, salesOpenAt, salesCloseAt };
+    if (SEAT_TYPE === 'RESERVED') {
+        request.rows = ROWS;
+        request.columns = COLUMNS;
+    } else {
+        request.seats = SEATS;
+    }
+    const res = http.post(`${BASE_URL}/api/loadtest/dataset`, JSON.stringify(request), {
+        jar,
+        timeout: '120s',
+        headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar) },
+        tags: { kind: 'setup' },
+    });
+    if (res.status !== 200) {
+        exec.test.abort(`측정 데이터 준비 실패: ${res.status} ${res.body}`);
+    }
+    const dataset = res.json();
+    const startedAt = Date.now();
+    return {
+        dataset,
+        salesOpenAt: salesOpenAt.toISOString(),
+        rushStart: startedAt + WARMUP_SECONDS * 1000,
+        rushEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS) * 1000,
+        measureEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS) * 1000,
+    };
+}
+
+export function warmup(data) {
+    send({ data, jar: new http.CookieJar() }, 'warmup', 'GET', `/api/performances/${data.dataset.warmupPerformanceId}`);
+}
+
+export function session(data) {
+    const index = exec.scenario.iterationInTest;
+    const buyerIds = data.dataset.buyerIds;
+    const buyerId = index < buyerIds.length ? buyerIds[index] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
+    const ctx = { data, jar: new http.CookieJar(), buyerId };
+    step('arrived');
+    const loggedIn = login(ctx);
+    if (loggedIn !== 'ok') {
+        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'left_entry_failed');
+        return;
+    }
+    const arrivedAt = Date.now();
+    const showtimeId = data.dataset.showtimeId;
+    const entry = [
+        send(ctx, 'entry_me', 'GET', '/api/me'),
+        send(ctx, 'entry_performance', 'GET', `/api/performances/${data.dataset.performanceId}`),
+        SEAT_TYPE === 'RESERVED'
+            ? send(ctx, 'entry_seats', 'GET', `/api/showtimes/${showtimeId}/seats`)
+            : send(ctx, 'entry_availability', 'GET', `/api/showtimes/${showtimeId}/availability`),
+    ];
+    if (entry.some((result) => !result.ok)) {
+        step(entry.some((result) => !result.ok && !result.stopped) ? 'left_entry_failed' : 'left_at_measure_end');
+        return;
+    }
+    ctx.snapshot = entry[2].res.json();
+    ctx.nextRefresh = arrivedAt + REFRESH_MS;
+    const desired = Math.random() < 0.59 ? 1 : 2;
+
+    if (Math.random() >= 0.9) {
+        refreshUntil(ctx, data.rushEnd);
+        step('no_hold');
+        return;
+    }
+    refreshUntil(ctx, arrivedAt + 1000 + Math.random() * 2000);
+    const outcome = holdWithOneRetry(ctx, desired);
+    if (outcome.kind === 'success') {
+        afterHold(ctx, outcome.token);
+    } else if (outcome.kind === 'stopped') {
+        waitForCancellations(ctx, desired);
+    } else if (outcome.kind === 'measure_end') {
+        step('left_at_measure_end');
+    } else {
+        step('left_after_failure');
+    }
+}
+
+function holdWithOneRetry(ctx, desired) {
+    const first = hold(ctx, desired);
+    if (first.kind !== 'rejected' || first.code !== 'SEAT_NOT_AVAILABLE') {
+        return first.kind === 'rejected' || first.kind === 'zero' ? { kind: 'stopped' } : first;
+    }
+    const reread = rereadSnapshot(ctx, 'reread');
+    if (!reread.ok) {
+        return { kind: reread.stopped ? 'measure_end' : 'failed' };
+    }
+    const second = hold(ctx, desired);
+    if (second.kind === 'rejected' || second.kind === 'zero') {
+        return { kind: 'stopped' };
+    }
+    return second;
+}
+
+function hold(ctx, desired) {
+    const body = holdBody(ctx, desired);
+    if (body === null) {
+        return { kind: 'zero' };
+    }
+    const result = send(ctx, 'hold', 'POST', '/api/orders', JSON.stringify(body), {
+        'Idempotency-Key': crypto.randomUUID(),
+        'Expected-Buyer-Id': ctx.buyerId,
+    });
+    if (result.stopped) {
+        return { kind: 'measure_end' };
+    }
+    if (result.failed || result.unexpected) {
+        return { kind: 'failed' };
+    }
+    if (result.res.status === 201) {
+        return { kind: 'success', token: result.res.json('token') };
+    }
+    return { kind: 'rejected', code: result.code };
+}
+
+function holdBody(ctx, desired) {
+    const showtimeId = ctx.data.dataset.showtimeId;
+    if (SEAT_TYPE === 'RESERVED') {
+        const available = ctx.snapshot.seats.filter((seat) => seat.status === 'AVAILABLE');
+        const count = Math.min(desired, available.length);
+        if (count === 0) {
+            return null;
+        }
+        return { showtimeId, seatIds: pick(available, count).map((seat) => seat.seatId), buyerName: BUYER_NAME };
+    }
+    const snapshot = ctx.snapshot;
+    const purchasable = Math.min(snapshot.remaining, snapshot.maxSeatsPerBuyer - snapshot.ownedCount);
+    const count = Math.min(desired, purchasable);
+    if (count <= 0) {
+        return null;
+    }
+    return { showtimeId, quantity: count, buyerName: BUYER_NAME };
+}
+
+function afterHold(ctx, token) {
+    step('hold_success');
+    const order = send(ctx, 'order', 'GET', `/api/orders/${token}`);
+    if (!order.ok) {
+        step(order.stopped ? 'left_at_measure_end' : 'left_after_failure');
+        return;
+    }
+    if (!sleepUntil(ctx, Date.now() + 30000 + Math.random() * 60000)) {
+        step('left_at_measure_end');
+        return;
+    }
+    const choice = Math.random();
+    if (choice < 0.9) {
+        const result = send(ctx, 'confirm', 'POST', `/api/orders/${token}/confirm`);
+        step(result.stopped ? 'left_at_measure_end' : 'confirm');
+    } else if (choice < 0.95) {
+        const result = send(ctx, 'cancel', 'POST', `/api/orders/${token}/cancel`);
+        step(result.stopped ? 'left_at_measure_end' : 'cancel');
+    } else {
+        step('abandon');
+    }
+}
+
+function waitForCancellations(ctx, desired) {
+    step('stopped');
+    if (Math.random() >= 0.3) {
+        return;
+    }
+    step('waiting');
+    if (!sleepUntil(ctx, ctx.data.rushEnd)) {
+        step('left_at_measure_end');
+        return;
+    }
+    let nextPoll = Date.now();
+    while (sleepUntil(ctx, nextPoll)) {
+        nextPoll += REFRESH_MS;
+        const poll = rereadSnapshot(ctx, 'poll');
+        if (poll.stopped) {
+            break;
+        }
+        if (!poll.ok || holdBody(ctx, desired) === null) {
+            continue;
+        }
+        const outcome = hold(ctx, desired);
+        if (outcome.kind === 'success') {
+            afterHold(ctx, outcome.token);
+            return;
+        }
+        if (outcome.kind === 'failed') {
+            step('left_after_failure');
+            return;
+        }
+    }
+    step('left_waiting');
+}
+
+function refreshUntil(ctx, until) {
+    while (ctx.nextRefresh <= until && Date.now() < ctx.data.measureEnd) {
+        sleepUntil(ctx, ctx.nextRefresh);
+        ctx.nextRefresh += REFRESH_MS;
+        send(ctx, 'refresh', 'GET', `/api/performances/${ctx.data.dataset.performanceId}`);
+    }
+    sleepUntil(ctx, until);
+}
+
+function rereadSnapshot(ctx, kind) {
+    const showtimeId = ctx.data.dataset.showtimeId;
+    const result = SEAT_TYPE === 'RESERVED'
+        ? send(ctx, kind, 'GET', `/api/showtimes/${showtimeId}/seats`)
+        : send(ctx, kind, 'GET', `/api/showtimes/${showtimeId}/availability`);
+    if (result.ok) {
+        ctx.snapshot = result.res.json();
+    }
+    return result;
+}
+
+function login(ctx) {
+    const page = send(ctx, 'login', 'GET', '/api/me');
+    if (page.stopped || page.failed) {
+        return page.stopped ? 'stopped' : 'failed';
+    }
+    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }));
+    return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
+}
+
+function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
+    if (Date.now() >= ctx.data.measureEnd) {
+        return { stopped: true, ok: false };
+    }
+    const phase = Date.now() < ctx.data.rushEnd ? 'rush' : 'after';
+    sentRequests.add(1, { phase, group: groupOf(kind) });
+    const headers = Object.assign({}, extraHeaders);
+    if (method !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+        headers['X-XSRF-TOKEN'] = xsrfToken(ctx.jar);
+    }
+    const res = http.request(method, `${BASE_URL}${path}`, body, {
+        jar: ctx.jar,
+        headers,
+        timeout: REQUEST_TIMEOUT,
+        tags: { kind },
+        responseCallback: http.expectedStatuses({ min: 200, max: 499 }),
+    });
+    const failed = res.status === 0 || res.status >= 500;
+    const code = problemCode(res);
+    const unexpected = !failed && !isExpected(kind, res.status, code);
+    if (failed) {
+        failedRequests.add(1, { kind });
+    }
+    if (unexpected) {
+        unexpectedResponses.add(1, { kind, status: String(res.status), code: code || '' });
+    }
+    if (kind === 'hold') {
+        holdResults.add(1, { result: failed ? 'failed' : unexpected ? 'unexpected' : res.status === 201 ? '201' : code });
+    }
+    return { res, code, failed, unexpected, ok: !failed && !unexpected && res.status < 300 };
+}
+
+function isExpected(kind, status, code) {
+    if (kind === 'hold') {
+        return status === 201 || (status === 409 && HOLD_REJECTIONS.has(code));
+    }
+    if (kind === 'confirm' || kind === 'cancel') {
+        return (status >= 200 && status < 300) || (status === 409 && code === 'ORDER_EXPIRED');
+    }
+    if (kind === 'login' && status === 401) {
+        return true;
+    }
+    if (kind === 'entry_me') {
+        return status === 200;
+    }
+    return status >= 200 && status < 300;
+}
+
+function groupOf(kind) {
+    if (kind === 'warmup') {
+        return 'warmup';
+    }
+    if (kind === 'hold') {
+        return 'hold';
+    }
+    if (kind === 'login') {
+        return 'login';
+    }
+    return READ_KINDS.has(kind) ? 'read' : 'write';
+}
+
+function problemCode(res) {
+    if (res.status < 400 || !res.body) {
+        return null;
+    }
+    try {
+        return JSON.parse(res.body).code || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function xsrfToken(jar) {
+    const cookies = jar.cookiesForURL(BASE_URL)['XSRF-TOKEN'];
+    return cookies && cookies.length > 0 ? cookies[cookies.length - 1] : '';
+}
+
+function sleepUntil(ctx, at) {
+    const until = Math.min(at, ctx.data.measureEnd);
+    const wait = until - Date.now();
+    if (wait > 0) {
+        sleep(wait / 1000);
+    }
+    return Date.now() < ctx.data.measureEnd;
+}
+
+function pick(items, count) {
+    const pool = items.slice();
+    const picked = [];
+    for (let i = 0; i < count; i++) {
+        picked.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+    }
+    return picked;
+}
+
+function step(name) {
+    sessionSteps.add(1, { step: name });
+}
+
+export function handleSummary(data) {
+    const out = {};
+    if (__ENV.SUMMARY_PATH) {
+        out[__ENV.SUMMARY_PATH] = JSON.stringify(data, null, 2);
+    }
+    out.stdout = `측정 끝: ${JSON.stringify(data.setup_data ? data.setup_data.dataset.showtimeId : null)} 회차\n`;
+    return out;
+}
