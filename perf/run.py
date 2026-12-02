@@ -36,6 +36,9 @@ STRATEGY = 'current'
 STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
 SHUTDOWN_LIMIT_SECONDS = 60
 JAVA_MAJOR = 21
+JVM_OPTIONS = []
+POOL_SIZE = 10
+TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
@@ -216,7 +219,9 @@ def run_once(args, preset, jar, label, n):
 
 def start_app(jar, run_dir):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
-    app = subprocess.Popen([java_command(), '-jar', jar, '--spring.profiles.active=local,loadtest'], cwd=ROOT,
+    app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
+                            f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
+                            f'--server.tomcat.threads.max={TOMCAT_THREADS}'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -501,11 +506,23 @@ def environment():
             return ''
         return (result.stdout.strip() or result.stderr.strip())
     mysql_settings = mysql('SELECT VERSION(), @@innodb_lock_wait_timeout, @@innodb_buffer_pool_size')[0]
+    flags = run([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
+    heap = re.search(r'\bMaxHeapSize\s*=\s*(\d+)', flags)
+    docker = run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
     return {
         'cpu': run(['sysctl', '-n', 'machdep.cpu.brand_string']),
         'cores': os.cpu_count(),
+        'performance_cores': run(['sysctl', '-n', 'hw.perflevel0.physicalcpu']),
+        'efficiency_cores': run(['sysctl', '-n', 'hw.perflevel1.physicalcpu']),
+        'k6_and_server_same_machine': True,
+        'jvm_options': JVM_OPTIONS,
+        'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
+        'pool_size': POOL_SIZE,
+        'tomcat_threads': TOMCAT_THREADS,
+        'docker_cpus': docker[0] if len(docker) == 2 else None,
+        'docker_memory_gb': round(int(docker[1]) / 1024 ** 3, 1) if len(docker) == 2 else None,
         'memory_gb': round(int(run(['sysctl', '-n', 'hw.memsize']) or 0) / 1024 ** 3),
-        'os': f'{platform.system()} {platform.mac_ver()[0]}',
+        'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
         'java': run([java_command(), '-version']).splitlines()[0],
         'k6': run(['k6', 'version']).split(' (')[0],
         'mysql': mysql_settings[0],
@@ -530,16 +547,20 @@ def write_results(args, preset, label, runs):
 
 def render_markdown(args, preset, label, runs, env):
     valid = [run for run in runs if run['verdict'] == 'ok']
+    core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
+                   if env['performance_cores'] and env['efficiency_cores'] else '')
     lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: `{runs[0]["commit"][:7]}`, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
              '상대 비교에 쓴다', '', '## 환경', '',
-             f'- 장비: {env["cpu"]}, {env["cores"]}코어, 메모리 {env["memory_gb"]}GB, {env["os"]}. k6와 서버가 같은 장비',
-             f'- 앱: {env["java"]}, JVM 옵션 없음, 커넥션 풀·Tomcat 스레드 설정 없음(기본값 10·200)',
-             f'- DB: MySQL {env["mysql"]}(Docker), innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, '
-             f'버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
+             f'- 장비: {env["cpu"]}, {env["cores"]}코어{core_detail}, 메모리 {env["memory_gb"]}GB, {env["os"]}. '
+             'k6와 서버가 같은 장비',
+             f'- 앱: {env["java"]}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {env["max_heap_mb"]}MB), '
+             f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}',
+             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
+             f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
              f'- k6: {env["k6"]}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
