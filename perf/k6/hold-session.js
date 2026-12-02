@@ -117,8 +117,7 @@ export function warmup(data) {
 
 export function session(data) {
     const index = exec.scenario.iterationInTest;
-    const buyerIds = data.dataset.buyerIds;
-    const buyerId = index < buyerIds.length ? buyerIds[index] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
+    const buyerId = buyerOf(index, data.dataset.buyerIds);
     const ctx = { data, jar: new http.CookieJar(), buyerId };
     const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
     sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
@@ -165,6 +164,12 @@ export function session(data) {
     } else {
         step('left_after_failure');
     }
+}
+
+function buyerOf(index, buyerIds) {
+    const owner = Math.floor((index * buyerIds.length) / SESSIONS);
+    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * buyerIds.length) / SESSIONS);
+    return firstOfOwner ? buyerIds[owner] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
 }
 
 function holdWithOneRetry(ctx, desired) {
