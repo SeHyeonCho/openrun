@@ -551,7 +551,7 @@ def write_results(args, preset, label, runs):
 
 
 def render_markdown(args, preset, label, runs, env):
-    valid = [run for run in runs if run['verdict'] == 'ok']
+    valid = [run for run in runs if run['verdict'] != 'invalid' and run.get('metrics')]
     core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
                    if env['performance_cores'] and env['efficiency_cores'] else '')
     lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
@@ -573,9 +573,9 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
                      f'{run.get("k6_memory_max_mb", 0):.0f}MB | {run.get("shutdown_seconds")}초 |')
-    lines += ['', '## 지표 (판정이 ok인 반복의 중앙값, 괄호는 최솟값~최댓값)', '']
+    lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
-        lines.append('판정이 ok인 반복이 없어 지표를 내지 않는다.')
+        lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
     else:
         def spread(values, digits=1):
             values = [v for v in values if v is not None]
@@ -599,7 +599,7 @@ def render_markdown(args, preset, label, runs, env):
                   f'| 실제 부하: 러시 선점 요청/초 | {spread([x["actual_load"]["rush_hold_per_second"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 조회 RPS | {spread([x["actual_load"]["after_read_rps"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 선점 요청/초 | {spread([x["actual_load"]["after_hold_per_second"] for x in m], 2)} |',
-                  f'| 매진 시간(초) | {spread([run.get("sold_out_seconds") for run in valid])} |',
+                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |',
                   f'| 확정 중복 | {", ".join(str(run.get("confirmed_duplicates")) for run in runs)} (반복마다) |',
                   '| 선점 중첩·1인 한도 초과 | 불변식 점검기 이슈에서 보유 구간으로 다시 센다 |']
         lines += ['', '| 선점 결과 | 건수(중앙값) |', '|---|---|']
@@ -608,6 +608,11 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'\n측정용 로그인 요청(세션마다 2건)은 명세 부하에 없는 측정 도구 요청이라 조회 RPS에 넣지 않았다.')
     lines += ['', '원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.', '']
     return '\n'.join(lines)
+
+
+def sold_out_text(run):
+    seconds = run.get('sold_out_seconds')
+    return '매진 안 됨' if seconds is None else str(seconds)
 
 
 def summary_line(run):
