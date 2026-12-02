@@ -17,6 +17,7 @@ const RUSH_SECONDS = Number(__ENV.RUSH_SECONDS);
 const WARMUP_SECONDS = 60;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
+const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - 10;
 const REFRESH_MS = 3000;
 const REQUEST_TIMEOUT = '10s';
 const BUYER_NAME = '측정구매자';
@@ -46,7 +47,7 @@ for (const phase of ['rush', 'after']) {
 for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
     thresholds[`hold_results{result:${result}}`] = ['count>=0'];
 }
-for (const step of ['arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
+for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
     'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
     thresholds[`session_steps{step:${step}}`] = ['count>=0'];
 }
@@ -66,16 +67,13 @@ export const options = {
             maxVUs: 20,
             gracefulStop: '10s',
         },
-        rush: {
-            executor: 'constant-arrival-rate',
+        session: {
+            executor: 'per-vu-iterations',
             exec: 'session',
-            startTime: `${WARMUP_SECONDS}s`,
-            rate: SESSIONS,
-            timeUnit: `${RUSH_SECONDS}s`,
-            duration: `${RUSH_SECONDS}s`,
-            preAllocatedVUs: SESSIONS,
-            maxVUs: SESSIONS,
-            gracefulStop: `${AFTER_SECONDS + GRACEFUL_STOP_SECONDS}s`,
+            vus: SESSIONS,
+            iterations: 1,
+            maxDuration: `${WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
+            gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
         },
     },
 };
@@ -122,12 +120,18 @@ export function session(data) {
     const buyerIds = data.dataset.buyerIds;
     const buyerId = index < buyerIds.length ? buyerIds[index] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
     const ctx = { data, jar: new http.CookieJar(), buyerId };
-    step('arrived');
+    const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
+    sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
     const loggedIn = login(ctx);
     if (loggedIn !== 'ok') {
-        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'left_entry_failed');
+        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
         return;
     }
+    if (!sleepUntil(ctx, data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS)) {
+        step('left_at_measure_end');
+        return;
+    }
+    step('arrived');
     const arrivedAt = Date.now();
     const showtimeId = data.dataset.showtimeId;
     const entry = [
