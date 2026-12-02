@@ -41,7 +41,7 @@ for (const kind of KINDS) {
     thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
     thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
 }
-for (const phase of ['rush', 'after']) {
+for (const phase of ['warmup', 'rush', 'after']) {
     for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
         thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
     }
@@ -323,7 +323,8 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
     if (Date.now() >= ctx.data.measureEnd) {
         return { stopped: true, ok: false };
     }
-    const phase = Date.now() < ctx.data.rushEnd ? 'rush' : 'after';
+    const now = Date.now();
+    const phase = now < ctx.data.rushStart ? 'warmup' : now < ctx.data.rushEnd ? 'rush' : 'after';
     sentRequests.add(1, { phase, group: groupOf(kind) });
     const headers = Object.assign({}, extraHeaders);
     if (method !== 'GET') {

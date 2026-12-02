@@ -40,6 +40,7 @@ JVM_OPTIONS = []
 POOL_SIZE = 10
 TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
+MEASURED_GROUPS = ['read', 'hold', 'write']
 SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
@@ -427,8 +428,8 @@ def metrics_of(summary, rush_seconds):
 
     sent = {f'{phase}_{group}': value(f'sent_requests{{phase:{phase},group:{group}}}')
             for phase in ['rush', 'after'] for group in ['warmup', 'read', 'hold', 'write', 'login']}
-    total_sent = sum(sent.values())
-    failed = value('failed_requests')
+    total_sent = sum(count for key, count in sent.items() if key.split('_', 1)[1] in MEASURED_GROUPS)
+    failed = sum(value(f'failed_requests{{kind:{kind}}}') for kind in KINDS if kind not in ('login', 'warmup'))
     durations = {}
     for kind in KINDS:
         values = metrics.get(f'http_req_duration{{kind:{kind}}}', {}).get('values')
