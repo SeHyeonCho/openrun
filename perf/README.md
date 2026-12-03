@@ -7,7 +7,9 @@
 - k6: `brew install k6`. 결과에 버전을 기록한다
 - Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
-- 8080 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
+- 8080(앱)과 8081(관리 포트, 서버 지표) 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
+- 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표와 대시보드 주소가 남는다. 재지 못하면 측정은 그대로 하고 이유(Prometheus에 연결하지 못함, 앱 지표를 긁지 못함, 지표를 조회하지 못함)를 적는다. 러시 동안 수집 성공이 기대 횟수의 90%보다 적으면 그 반복을 부분 수집으로 표시한다
+- Linux에서 서버 지표를 처음 켤 때: Prometheus는 `nobody`(UID 65534)로 돈다. 저장 폴더가 없는 채로 띄우면 Docker가 root 소유로 만들어 Prometheus가 쓰지 못하므로, 먼저 `mkdir -p perf/out/prometheus && sudo chown 65534:65534 perf/out/prometheus`로 Prometheus 사용자 소유로 만들어 둔다. 누구나 쓸 수 있게(`chmod 0777`) 열면 다른 사용자가 측정 기록을 지우거나 바꿀 수 있어 쓰지 않는다. macOS Docker Desktop에서는 필요 없다
 
 ## 실행
 
@@ -17,7 +19,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 
 - `--scenario`: `baseline`(기준 부하), `stress`(스트레스 부하), `boundary`(경계 탐색의 한 단계, `--r` 필요), `sensitivity`(민감도의 한 조합, `--r`·`--w` 필요)
 - `--seat-type`: `RESERVED`(지정석) 또는 `GENERAL`(자유석)
-- `--record`: 결과 요약과 k6 요약 JSON을 `docs/perf/results/`에 남긴다. 빼면 `perf/out/`에만 남는다
+- `--record`: 결과 요약을 `docs/perf/results/`에 남긴다. k6 요약 JSON과 원시 기록은 `--record`와 관계없이 `perf/out/<측정 ID>/`에만 남고 커밋하지 않는다
 - `--k6-memory-limit-mb`(기본 3072): k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다. 장비가 스왑에 빠지면 측정 전체가 흔들린다
 - 흐름 확인용 작은 값: `--rows 1 --columns 4 --buyers 5 --w 10`(자유석은 `--seats 4`)
 
@@ -28,4 +30,12 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 3. 앱에 종료 신호를 보내 정상 종료(최대 60초)를 기다린다. 앱이 끝난 시각이 집계 시각이다
 4. DB에서 확정 중복과 매진 시간을 세고, 서버 실패·무효를 판정한다(명세 4절)
 
-판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.
+## 서버 지표 보기
+
+- 대시보드: `http://localhost:3000`의 OpenRun 폴더 → "OpenRun 부하 측정". 로컬에서만 열리고 로그인 없이 본다. 결과 요약의 Grafana 주소를 누르면 그 측정의 준비 구간부터 측정 끝까지가 열린다
+- 패널: 커넥션 풀(사용 중·대기·획득 시간·시간 초과), Tomcat(사용 중 스레드·열린 연결), API별 응답 시간 p95와 상태 코드별 요청 수, JVM(CPU·힙·GC 멈춤), MySQL(실행 중 스레드·행 잠금 대기). 정의는 `perf/metrics/grafana/dashboards/openrun-load.json`에 있다
+- 지표 경로(`/actuator/prometheus`)는 측정 전용 프로필에서만, 손님 요청이 오는 8080이 아니라 관리 포트 8081에서 열린다. 스트레스 부하에서 8080의 연결 자리(8,192개)가 가득 차도 지표를 계속 긁기 위해서다. 운영 프로필에서는 열리지 않는다
+- 관리 포트는 같은 네트워크의 다른 장비가 지표를 보지 못하게 `127.0.0.1`에만 연다. macOS Docker Desktop은 `host.docker.internal`로 호스트 루프백에 닿는다. Linux는 Docker 안에서 호스트 루프백에 닿지 않으므로 `python3 perf/run.py ... --management-address 172.17.0.1`처럼 Docker 브리지 주소(`docker network inspect bridge`의 Gateway)로 연다
+- Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
+
+판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 판정과 서버 지표 기록은 `python3 -m unittest discover -s perf -p 'test_*.py'`로 확인한다(앱·k6·MySQL·Prometheus 없이 돈다. CI `build`에서도 돈다). 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.

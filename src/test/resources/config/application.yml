@@ -1,2 +1,6 @@
 KAKAO_CLIENT_ID: test-kakao-client-id
 KAKAO_CLIENT_SECRET: test-kakao-client-secret
+server:
+  tomcat:
+    mbeanregistry:
+      enabled: true

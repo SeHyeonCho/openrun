@@ -11,7 +11,9 @@ import csv
 import datetime as dt
 import glob
 import gzip
+import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -24,6 +26,7 @@ import threading
 import time
 import zlib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +34,10 @@ SCRIPT = os.path.join(ROOT, 'perf', 'k6', 'hold-session.js')
 OUT_DIR = os.path.join(ROOT, 'perf', 'out')
 RESULTS_DIR = os.path.join(ROOT, 'docs', 'perf', 'results')
 BASE_URL = 'http://localhost:8080'
+PROMETHEUS_URL = 'http://localhost:9090'
+GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
+WARMUP_SECONDS = 60
+AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
 STRATEGY = 'current'
 STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
@@ -46,6 +53,35 @@ K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
+
+# 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
+# 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
+APP = 'job="openrun"'
+SCRAPE_SECONDS = 1  # perf/metrics/prometheus.yml의 scrape_interval
+FULL_COVERAGE = 0.9
+# 지표 수집은 선택 기능이라 어떤 이유로 실패해도 측정과 판정 저장을 멈추지 않는다. 응답 크기와 조회 시간에 상한을 둔다
+MAX_PROMETHEUS_RESPONSE_BYTES = 1_000_000
+COLLECTION_DEADLINE_SECONDS = 60
+COLLECTION_GRACE_SECONDS = 5
+RUSH_PEAKS = [
+    ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
+    ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
+    ('pool_acquire_p99_ms', '연결 획득 시간 p99(ms)',
+     f'histogram_quantile(0.99, sum by (le) (increase(hikaricp_connections_acquire_seconds_bucket{{{APP}}}[{{w}}s]))) * 1000'),
+    ('pool_timeouts', '연결 획득 시간 초과(건)', f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
+    ('tomcat_busy', 'Tomcat 사용 중 스레드 최대(200개 중)', f'max(max_over_time(tomcat_threads_busy_threads{{{APP}}}[{{w}}s]))'),
+    ('tomcat_connections', 'Tomcat 열린 연결 최대(8,192개 중)',
+     f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
+    ('app_cpu', '앱 프로세스 CPU 최대(%)', f'max(max_over_time(process_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
+    ('system_cpu', '장비 전체 CPU 최대(%)', f'max(max_over_time(system_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
+    ('gc_pause_total_ms', 'GC 멈춤 합계(ms)', f'sum(increase(jvm_gc_pause_seconds_sum{{{APP}}}[{{w}}s])) * 1000'),
+    ('mysql_threads_running', 'MySQL 실행 중 스레드 최대',
+     'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waiting', 'MySQL 기다리는 행 잠금 최대',
+     'max(max_over_time(mysql_global_status_innodb_row_lock_current_waits{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건)', 'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
+]
+APP_PEAK_KEYS = [key for key, _, query in RUSH_PEAKS if APP in query]
 
 # 부하 측정 명세 1.2절·2.2절의 시나리오 값. b(세션 배수)는 스트레스 부하에서 5/3이다
 PRESETS = {
@@ -99,6 +135,8 @@ def parse_args():
     parser.add_argument('--buyers', type=int, help='작은 값으로 흐름을 확인할 때만 쓴다')
     parser.add_argument('--label', help='결과 파일 이름에 쓸 시나리오 이름')
     parser.add_argument('--record', action='store_true', help='docs/perf/results/에 결과를 남긴다')
+    parser.add_argument('--management-address', default='127.0.0.1',
+                        help='서버 지표를 내보내는 관리 포트 8081을 열 주소. Linux에서는 Docker 브리지 주소(예: 172.17.0.1)')
     parser.add_argument('--k6-memory-limit-mb', type=int, default=3072,
                         help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(노트북이 스왑에 빠지지 않게)')
     return parser.parse_args()
@@ -138,9 +176,10 @@ def require_mysql():
 
 
 def require_port_free():
-    out = subprocess.run(['lsof', '-ti', 'tcp:8080', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
-    if out:
-        sys.exit(f'8080 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
+    for port in [8080, 8081]:
+        out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
+        if out:
+            sys.exit(f'{port} 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
 
 
 def build_jar():
@@ -162,7 +201,7 @@ def run_once(args, preset, jar, label, n):
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
     require_port_free()
-    app = start_app(jar, run_dir)
+    app = start_app(jar, run_dir, args.management_address)
     try:
         k6_cmd = ['k6', 'run', '--quiet',
                   '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={args.seat_type}',
@@ -198,32 +237,141 @@ def run_once(args, preset, jar, label, n):
     raw = analyse_raw(os.path.join(run_dir, 'raw.csv.gz'))
     run['server_failures'] += raw['server_failures']
     run['invalid'] += raw['invalid']
-    if summary:
-        judge_invalid(run, summary)
-        setup = summary.get('setup_data') or {}
-        showtime_id = setup.get('dataset', {}).get('showtimeId')
-        if showtime_id:
-            run['showtime_id'] = showtime_id
-            run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
-            run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
-                                                       run['aggregated_at'])
-        else:
-            run['invalid'].append('k6 요약에 측정 데이터 준비 결과가 없다(측정 데이터 준비 실패)')
-    else:
-        run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
+    judge_summary(run, summary, preset)
     if run['k6_exit_code'] != 0:
         run['invalid'].append(f'k6가 종료 코드 {run["k6_exit_code"]}로 끝났다')
-    run['verdict'] = 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
+    run['verdict'] = final_verdict(run)
     with open(os.path.join(run_dir, 'run.json'), 'w') as f:
         json.dump(run, f, ensure_ascii=False, indent=2)
     return run
 
 
-def start_app(jar, run_dir):
+def judge_summary(run, summary, preset):
+    """k6 요약으로 무효를 판정하고 확정 중복·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
+    러시 시각은 따로 본다. 어느 하나라도 없으면 측정 준비가 명세대로 되지 않은 것이라 무효다."""
+    if not summary:
+        run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
+        return
+    judge_invalid(run, summary)
+    setup = summary.get('setup_data') or {}
+    showtime_id = (setup.get('dataset') or {}).get('showtimeId')
+    has_rush = bool(setup.get('rushStart') and setup.get('rushEnd'))
+    if showtime_id:
+        run['showtime_id'] = showtime_id
+        run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
+        if has_rush:
+            run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
+                                                       run['aggregated_at'])
+    else:
+        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 확정 중복을 세지 못했다(측정 데이터 준비 실패)')
+    if has_rush:
+        record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
+    else:
+        run['invalid'].append('k6 요약에 러시 시각이 없다(측정 데이터 준비 실패)')
+
+
+def final_verdict(run):
+    return 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
+
+
+def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
+    run['rush_start'] = local_iso(rush_start_ms)
+    run['rush_end'] = local_iso(rush_end_ms)
+    run['server_peaks'], missing = collect_rush_peaks(rush_end_ms, rush_seconds)
+    if missing:
+        run['server_peaks_missing'] = missing
+    if run['server_peaks'] is not None:
+        start = rush_start_ms - WARMUP_SECONDS * 1000
+        end = rush_end_ms + AFTER_SECONDS * 1000
+        run['dashboard_url'] = f'{GRAFANA_DASHBOARD_URL}?orgId=1&from={start}&to={end}'
+
+
+def collect_rush_peaks(rush_end_ms, rush_seconds):
+    """rush_peaks를 따로 돌려, 무슨 일이 있어도 마감에 여유를 더한 시간 안에 돌아온다."""
+    outcome = {}
+
+    def target():
+        try:
+            outcome['value'] = rush_peaks(rush_end_ms, rush_seconds)
+        except Exception as e:
+            outcome['value'] = (None, f'러시 구간 지표를 재다 예외가 났다({type(e).__name__})')
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(COLLECTION_DEADLINE_SECONDS + COLLECTION_GRACE_SECONDS)
+    if 'value' not in outcome:
+        return None, (f'러시 구간 지표 조회가 {COLLECTION_DEADLINE_SECONDS + COLLECTION_GRACE_SECONDS}초 안에 '
+                      '끝나지 않아 기다리지 않았다')
+    return outcome['value']
+
+
+def rush_peaks(rush_end_ms, rush_seconds):
+    """러시 구간의 서버 지표와, 재지 못했으면 그 이유. 둘 중 하나는 None이다."""
+    deadline = time.monotonic() + COLLECTION_DEADLINE_SECONDS
+    late = f'러시 구간 지표 조회가 {COLLECTION_DEADLINE_SECONDS}초 안에 끝나지 않았다'
+    if not prometheus_ready():
+        return None, 'Prometheus에 연결하지 못했다'
+    window = max(1, round(rush_seconds))
+    expected = max(1, round(window / SCRAPE_SECONDS))
+    scraped = prometheus_value(f'sum(sum_over_time(up{{{APP}}}[{window}s]))', rush_end_ms, deadline)
+    if time.monotonic() > deadline:
+        return None, late
+    if scraped is None:
+        return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패 또는 앱 수집 기록 없음)'
+    if scraped == 0:
+        return None, f'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다(성공 0/{expected})'
+    peaks = {}
+    for key, _, query in RUSH_PEAKS:
+        if time.monotonic() > deadline:
+            return None, late
+        peaks[key] = prometheus_value(query.replace('{w}', str(window)), rush_end_ms, deadline)
+    if all(peaks[key] is None for key in APP_PEAK_KEYS):
+        return None, '러시 구간 앱 지표를 하나도 조회하지 못했다(Prometheus 응답 실패 또는 앱 지표 기록 없음)'
+    peaks['scrape_success'] = int(min(scraped, expected))
+    peaks['scrape_expected'] = expected
+    return peaks, None
+
+
+def prometheus_ready():
+    try:
+        with urllib.request.urlopen(f'{PROMETHEUS_URL}/-/ready', timeout=5) as response:
+            return response.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def prometheus_value(query, at_ms, deadline=None):
+    """쿼리 하나의 값. 응답이 상한(크기, 마감 시각)을 넘거나 숫자로 읽을 수 없으면 None(조회 실패)이다."""
+    url = f'{PROMETHEUS_URL}/api/v1/query?' + urllib.parse.urlencode({'query': query, 'time': at_ms / 1000})
+    try:
+        body = b''
+        with urllib.request.urlopen(url, timeout=5) as response:
+            while True:
+                chunk = response.read1(64 * 1024)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > MAX_PROMETHEUS_RESPONSE_BYTES or (deadline is not None and time.monotonic() > deadline):
+                    return None
+        result = json.loads(body)['data']['result']
+        if not result:
+            return None
+        value = float(result[0]['value'][1])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, OverflowError):
+        return None
+    return round(value, 1) if math.isfinite(value) else None
+
+
+def local_iso(epoch_ms):
+    return dt.datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec='seconds')
+
+
+def start_app(jar, run_dir, management_address):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
     app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
                             f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
-                            f'--server.tomcat.threads.max={TOMCAT_THREADS}'], cwd=ROOT,
+                            f'--server.tomcat.threads.max={TOMCAT_THREADS}',
+                            f'--management.server.address={management_address}'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -553,11 +701,6 @@ def write_results(args, preset, label, runs):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
     base = f'{date}-{label}-{args.seat_type.lower()}-{STRATEGY}'
-    for run in runs:
-        source = os.path.join(OUT_DIR, run['id'], 'summary.json')
-        if os.path.exists(source):
-            with open(source) as f, open(os.path.join(RESULTS_DIR, f'{base}-run{run["n"]}.json'), 'w') as out:
-                out.write(f.read())
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
         f.write(render_markdown(args, preset, label, runs, environment()))
     print(f'결과: docs/perf/results/{base}.md')
@@ -579,7 +722,8 @@ def render_markdown(args, preset, label, runs, env):
              f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
              f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
              f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {env["k6"]}', '', '## 반복별 판정', '',
+             f'- k6: {env["k6"]}',
+             f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
     for run in runs:
@@ -619,8 +763,80 @@ def render_markdown(args, preset, label, runs, env):
         for result in ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']:
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
         lines.append(f'\n측정용 로그인 요청(세션마다 2건)은 명세 부하에 없는 측정 도구 요청이라 조회 RPS에 넣지 않았다.')
-    lines += ['', '원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.', '']
+    lines += rush_peak_lines(runs)
+    lines += ['', RAW_RESULTS_NOTE, ''] + [f'- 반복 {run["n"]}: `perf/out/{run["id"]}/`' for run in runs] + ['']
     return '\n'.join(lines)
+
+
+RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
+                    '커밋하지 않는다.')
+
+
+def scrape_coverage(peaks):
+    """러시 동안 앱 지표 수집에 성공한 횟수와 기대 횟수. 기록이 없는 예전 결과는 None이다."""
+    if peaks.get('scrape_expected') is None:
+        return None
+    return peaks['scrape_success'], peaks['scrape_expected']
+
+
+def partial_collection(peaks):
+    coverage = scrape_coverage(peaks)
+    return coverage is not None and coverage[0] < FULL_COVERAGE * coverage[1]
+
+
+def metrics_collection_text(runs):
+    collected = [run for run in runs if run.get('server_peaks') is not None]
+    missing = '; '.join(f'반복 {run["n"]}: {run.get("server_peaks_missing", "재지 않음")}'
+                        for run in runs if run.get('server_peaks') is None)
+    if not collected:
+        return f'수집하지 못함({missing})'
+    text = (f'Prometheus가 {SCRAPE_SECONDS}초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
+            '러시 구간 값은 아래 표에 있다')
+    partial = [run for run in collected if partial_collection(run['server_peaks'])]
+    if partial:
+        text += ('. 러시 동안 수집 성공이 기대 횟수의 '
+                 f'{FULL_COVERAGE:.0%}보다 적어 일부 샘플로 센 반복(부분 수집): '
+                 + ', '.join(f'반복 {run["n"]}' for run in partial))
+    return f'{text}. 수집하지 못한 반복: {missing}' if missing else text
+
+
+def rush_peak_lines(runs):
+    lines = ['', '## 러시 구간', '', '| 반복 | 러시 구간 | 서버 지표 | 대시보드(준비 구간부터 측정 끝까지) |',
+             '|---|---|---|---|']
+    for run in runs:
+        rush = f'{run["rush_start"]} ~ {run["rush_end"]}' if run.get('rush_start') else '-(k6 요약에 러시 시각이 없다)'
+        lines.append(f'| {run["n"]} | {rush} | {collection_status(run)} | '
+                     + (f'[Grafana]({run["dashboard_url"]})' if run.get('dashboard_url') else '-') + ' |')
+    if any(run.get('dashboard_url') for run in runs):
+        lines.append('\nGrafana 주소는 그 측정의 Prometheus 데이터(`perf/out/prometheus/`, 1년 보관)가 있는 장비에서만 열린다.')
+    collected = [run for run in runs if run.get('server_peaks') is not None]
+    if not collected:
+        return lines
+
+    def column(run):
+        return f'반복 {run["n"]}(부분 수집)' if partial_collection(run['server_peaks']) else f'반복 {run["n"]}'
+
+    def coverage_cell(run):
+        coverage = scrape_coverage(run['server_peaks'])
+        return '-' if coverage is None else f'{coverage[0]}/{coverage[1]}'
+
+    lines += ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 수집된 샘플로 센다)', '',
+              '| 지표 | ' + ' | '.join(column(run) for run in collected) + ' |',
+              '|---|' + '---|' * len(collected),
+              '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
+    for key, label, _ in RUSH_PEAKS:
+        values = [run['server_peaks'].get(key) for run in collected]
+        lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
+    return lines
+
+
+def collection_status(run):
+    if run.get('server_peaks') is None:
+        return f'재지 못함: {run.get("server_peaks_missing", "러시 시각이 없어 재지 않았다")}'
+    coverage = scrape_coverage(run['server_peaks'])
+    if partial_collection(run['server_peaks']):
+        return f'부분 수집({coverage[0]}/{coverage[1]})'
+    return '수집' if coverage is None else f'수집({coverage[0]}/{coverage[1]})'
 
 
 def sold_out_text(run):
