@@ -1,0 +1,228 @@
+"""perf/run.py의 판정과 서버 지표 기록을 확인한다. 앱·k6·MySQL·Prometheus 없이 돈다.
+
+실행: python3 -m unittest discover -s perf -p 'test_*.py'
+"""
+import http.client
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import run  # noqa: E402
+
+PRESET = {'seats': 300, 'w': 60}
+FULL_SETUP = {'dataset': {'showtimeId': 1}, 'rushStart': 1_000, 'rushEnd': 61_000}
+
+
+def new_run(server_failures=()):
+    return {'sessions': 6, 'k6_cpu_max_ratio': 0.1, 'invalid': [], 'server_failures': list(server_failures),
+            'aggregated_at': '2026-12-03T00:00:00+00:00'}
+
+
+def summary_with(setup):
+    return {'metrics': {'session_steps{step:arrived}': {'values': {'count': 6}}}, 'setup_data': setup}
+
+
+class JudgeSummaryTest(unittest.TestCase):
+    """k6 요약으로 무효를 판정하고 확정 중복을 센다(부하 측정 명세 4절)."""
+
+    def setUp(self):
+        patches = [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
+                   mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
+                   mock.patch.object(run, 'record_rush_window',
+                                     side_effect=lambda r, *a: r.__setitem__('rush_start', 'recorded'))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def judge(self, summary, server_failures=()):
+        result = new_run(server_failures)
+        run.judge_summary(result, summary, PRESET)
+        return result, run.final_verdict(result)
+
+    def test_ok_when_dataset_and_rush_exist(self):
+        """측정 데이터와 러시 시각이 모두 있으면 확정 중복을 세고 ok다"""
+        result, verdict = self.judge(summary_with(FULL_SETUP))
+        self.assertEqual('ok', verdict)
+        self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertEqual('recorded', result['rush_start'])
+
+    def test_invalid_without_showtime_even_with_rush(self):
+        """공연 ID가 없으면 러시 시각이 있어도 확정 중복을 세지 못해 무효다"""
+        result, verdict = self.judge(summary_with({'dataset': {}, 'rushStart': 1_000, 'rushEnd': 61_000}))
+        self.assertEqual('invalid', verdict)
+        self.assertNotIn('confirmed_duplicates', result)
+        self.assertEqual('recorded', result['rush_start'])
+
+    def test_server_failure_wins_over_missing_showtime(self):
+        """공연 ID가 없어도 서버 실패가 있으면 서버 실패로 판정한다"""
+        _, verdict = self.judge(summary_with({'rushStart': 1_000, 'rushEnd': 61_000}), ['서버가 연결을 끊었다'])
+        self.assertEqual('server_failure', verdict)
+
+    def test_invalid_without_rush_times(self):
+        """공연 ID는 있어도 러시 시각이 없으면 무효다"""
+        result, verdict = self.judge(summary_with({'dataset': {'showtimeId': 1}}))
+        self.assertEqual('invalid', verdict)
+        self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertNotIn('rush_start', result)
+
+    def test_invalid_when_setup_data_is_null(self):
+        """측정 데이터 준비가 실패해 setup_data가 null이면 무효 사유가 둘 남는다"""
+        result, verdict = self.judge(summary_with(None))
+        self.assertEqual('invalid', verdict)
+        self.assertEqual(2, len(result['invalid']))
+
+    def test_invalid_without_summary(self):
+        """k6 요약이 없으면 무효다"""
+        _, verdict = self.judge(None)
+        self.assertEqual('invalid', verdict)
+
+
+def fake_prometheus(up, app=2.0, mysql=0.0):
+    def value(query, at_ms):
+        if 'sum_over_time(up' in query:
+            return up
+        return mysql if 'job="mysql"' in query else app
+    return value
+
+
+class RushPeaksTest(unittest.TestCase):
+    """러시 구간 서버 지표는 러시 안에서 수집된 샘플로 세고, 재지 못하면 이유를 남긴다."""
+
+    def peaks(self, prometheus, ready=True):
+        with mock.patch.object(run, 'prometheus_ready', return_value=ready), \
+                mock.patch.object(run, 'prometheus_value', side_effect=prometheus):
+            return run.rush_peaks(61_000, 10)
+
+    def test_prometheus_unreachable(self):
+        """Prometheus에 연결하지 못하면 값 없이 이유만 남긴다"""
+        peaks, missing = self.peaks(fake_prometheus(10.0), ready=False)
+        self.assertIsNone(peaks)
+        self.assertIn('Prometheus에 연결하지 못했다', missing)
+
+    def test_scrape_count_query_failed(self):
+        """수집 횟수를 조회하지 못하면 앱 수집 실패와 구분해 조회 실패로 남긴다"""
+        peaks, missing = self.peaks(fake_prometheus(None))
+        self.assertIsNone(peaks)
+        self.assertIn('조회하지 못했다', missing)
+
+    def test_never_scraped(self):
+        """러시 동안 한 번도 긁지 못하면 앱 수집 실패로 남긴다"""
+        peaks, missing = self.peaks(fake_prometheus(0.0))
+        self.assertIsNone(peaks)
+        self.assertIn('한 번도 긁지 못했다', missing)
+
+    def test_partial_and_full_collection(self):
+        """수집 성공이 기대 횟수의 90%보다 적을 때만 부분 수집이고, 기대보다 많으면 기대 횟수로 자른다"""
+        for scraped, expected_success, partial in [(5.0, 5, True), (8.0, 8, True), (9.0, 9, False),
+                                                   (10.0, 10, False), (11.0, 10, False)]:
+            with self.subTest(scraped=scraped):
+                peaks, missing = self.peaks(fake_prometheus(scraped))
+                self.assertIsNone(missing)
+                self.assertEqual((expected_success, 10), run.scrape_coverage(peaks))
+                self.assertEqual(partial, run.partial_collection(peaks))
+
+    def test_app_metrics_all_failed_despite_mysql_values(self):
+        """앱 지표가 모두 비면 MySQL 값이 있어도 수집하지 못한 반복이다"""
+        peaks, missing = self.peaks(fake_prometheus(10.0, app=None, mysql=0.0))
+        self.assertIsNone(peaks)
+        self.assertIn('앱 지표를 하나도 조회하지 못했다', missing)
+
+    def test_zero_values_are_measurements(self):
+        """0은 실패가 아니라 측정값이다"""
+        peaks, missing = self.peaks(fake_prometheus(10.0, app=0.0, mysql=0.0))
+        self.assertIsNone(missing)
+        self.assertEqual(0.0, peaks['pool_pending'])
+
+
+class FakeResponse:
+    def __init__(self, body=None, error=None):
+        self.body, self.error = body, error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, *args):
+        if self.error:
+            raise self.error
+        return self.body
+
+
+def query_body(result):
+    return json.dumps({'data': {'result': result}}).encode()
+
+
+class PrometheusValueTest(unittest.TestCase):
+    """Prometheus 응답이 끊기거나 이상해도 예외 없이 조회 실패(None)로 넘어간다."""
+
+    def value(self, response):
+        with mock.patch.object(run.urllib.request, 'urlopen', return_value=response):
+            return run.prometheus_value('q', 0)
+
+    def test_unusable_responses_become_none(self):
+        """끊긴 응답, 빈 결과, null·빈·문자 값, 무한대와 NaN은 None이다"""
+        cases = {
+            'IncompleteRead': FakeResponse(error=http.client.IncompleteRead(b'{"da')),
+            '빈 결과': FakeResponse(query_body([])),
+            '결과가 객체': FakeResponse(query_body({'x': 1})),
+            'value가 null': FakeResponse(query_body([{'value': None}])),
+            'value가 비었음': FakeResponse(query_body([{'value': []}])),
+            '값이 문자': FakeResponse(query_body([{'value': [1, 'abc']}])),
+            '+Inf': FakeResponse(query_body([{'value': [1, '+Inf']}])),
+            '-Inf': FakeResponse(query_body([{'value': [1, '-Inf']}])),
+            'NaN': FakeResponse(query_body([{'value': [1, 'NaN']}])),
+        }
+        for name, response in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.value(response))
+
+    def test_finite_numbers_are_kept(self):
+        """0과 유한한 숫자는 소수 첫째 자리로 남긴다"""
+        self.assertEqual(0.0, self.value(FakeResponse(query_body([{'value': [1, '0']}]))))
+        self.assertEqual(3.1, self.value(FakeResponse(query_body([{'value': [1, '3.14']}]))))
+
+    def test_connection_reset_while_checking_ready(self):
+        """준비 상태 확인 중 연결이 끊기면 연결 실패로 본다"""
+        with mock.patch.object(run.urllib.request, 'urlopen', side_effect=http.client.RemoteDisconnected('x')):
+            self.assertFalse(run.prometheus_ready())
+
+
+class RushLinesTest(unittest.TestCase):
+    """결과 요약은 지표를 재지 못한 반복도 러시 시각과 이유를 남긴다."""
+
+    def peaks(self, success):
+        values = {key: 1.0 for key, _, _ in run.RUSH_PEAKS}
+        return dict(values, scrape_success=success, scrape_expected=10)
+
+    def test_rush_times_listed_for_every_run(self):
+        """수집, 부분 수집, 연결 실패, 러시 시각 없음이 섞여도 모든 반복이 러시 표에 나온다"""
+        runs = [{'n': 1, 'rush_start': 'a', 'rush_end': 'b', 'server_peaks': self.peaks(10), 'dashboard_url': 'u1'},
+                {'n': 2, 'rush_start': 'c', 'rush_end': 'd', 'server_peaks': self.peaks(5), 'dashboard_url': 'u2'},
+                {'n': 3, 'rush_start': 'e', 'rush_end': 'f', 'server_peaks': None,
+                 'server_peaks_missing': 'Prometheus에 연결하지 못했다'},
+                {'n': 4, 'server_peaks': None}]
+        text = '\n'.join(run.rush_peak_lines(runs))
+        self.assertIn('| 1 | a ~ b | 수집(10/10) |', text)
+        self.assertIn('| 2 | c ~ d | 부분 수집(5/10) |', text)
+        self.assertIn('| 3 | e ~ f | 재지 못함: Prometheus에 연결하지 못했다 |', text)
+        self.assertIn('| 4 | -(k6 요약에 러시 시각이 없다) |', text)
+        self.assertIn('반복 2(부분 수집)', text)
+        self.assertIn('부분 수집): 반복 2', run.metrics_collection_text(runs))
+
+    def test_rush_table_kept_when_no_run_collected(self):
+        """모든 반복이 수집에 실패해도 러시 시각 표는 남고 지표 표만 빠진다"""
+        runs = [{'n': 1, 'rush_start': 'a', 'rush_end': 'b', 'server_peaks': None,
+                 'server_peaks_missing': 'Prometheus에 연결하지 못했다'}]
+        text = '\n'.join(run.rush_peak_lines(runs))
+        self.assertIn('| 1 | a ~ b | 재지 못함', text)
+        self.assertNotIn('## 러시 구간 서버 지표', text)
+        self.assertTrue(run.metrics_collection_text(runs).startswith('수집하지 못함'))
+
+
+if __name__ == '__main__':
+    unittest.main()
