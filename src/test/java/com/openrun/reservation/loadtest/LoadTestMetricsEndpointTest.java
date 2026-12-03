@@ -8,6 +8,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
@@ -50,7 +51,7 @@ class LoadTestMetricsEndpointTest {
         get(port, "/api/me");
         System.gc();
 
-        HttpResponse<String> response = get(managementPort, "/actuator/prometheus");
+        HttpResponse<String> response = scrapeUntilGcPauseRecorded();
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).contains(
@@ -68,6 +69,16 @@ class LoadTestMetricsEndpointTest {
     @DisplayName("측정 전용 프로필은 지표를 손님이 쓰는 메인 포트로 내보내지 않는다")
     void doesNotExposeMetricsOnMainPort() throws IOException, InterruptedException {
         assertThat(get(port, "/actuator/prometheus").statusCode()).isEqualTo(404);
+    }
+
+    private HttpResponse<String> scrapeUntilGcPauseRecorded() throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        HttpResponse<String> response = get(managementPort, "/actuator/prometheus");
+        while (!response.body().contains("jvm_gc_pause_seconds") && System.nanoTime() < deadline) {
+            Thread.sleep(100);
+            response = get(managementPort, "/actuator/prometheus");
+        }
+        return response;
     }
 
     private HttpResponse<String> get(int targetPort, String path) throws IOException, InterruptedException {
