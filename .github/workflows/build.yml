@@ -35,6 +35,9 @@ jobs:
       - name: 빌드와 테스트
         run: ./gradlew build
 
+      - name: 측정 도구 테스트
+        run: python3 -m unittest discover -s perf -p 'test_*.py'
+
       - name: Node 24 설치
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
