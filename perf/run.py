@@ -13,6 +13,7 @@ import glob
 import gzip
 import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -318,7 +319,7 @@ def prometheus_value(query, at_ms):
         value = float(result[0]['value'][1])
     except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError):
         return None
-    return None if value != value else round(value, 1)
+    return round(value, 1) if math.isfinite(value) else None
 
 
 def local_iso(epoch_ms):
