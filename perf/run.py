@@ -317,7 +317,7 @@ def prometheus_value(query, at_ms):
         if not result:
             return None
         value = float(result[0]['value'][1])
-    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, OverflowError):
         return None
     return round(value, 1) if math.isfinite(value) else None
 

@@ -165,7 +165,7 @@ class PrometheusValueTest(unittest.TestCase):
             return run.prometheus_value('q', 0)
 
     def test_unusable_responses_become_none(self):
-        """끊긴 응답, 빈 결과, null·빈·문자 값, 무한대와 NaN은 None이다"""
+        """끊긴 응답, 빈 결과, null·빈·문자 값, 무한대와 NaN, float로 바꿀 수 없는 아주 큰 정수는 None이다"""
         cases = {
             'IncompleteRead': FakeResponse(error=http.client.IncompleteRead(b'{"da')),
             '빈 결과': FakeResponse(query_body([])),
@@ -176,6 +176,7 @@ class PrometheusValueTest(unittest.TestCase):
             '+Inf': FakeResponse(query_body([{'value': [1, '+Inf']}])),
             '-Inf': FakeResponse(query_body([{'value': [1, '-Inf']}])),
             'NaN': FakeResponse(query_body([{'value': [1, 'NaN']}])),
+            '아주 큰 정수': FakeResponse(json.dumps({'data': {'result': [{'value': [1, 10 ** 400]}]}}).encode()),
         }
         for name, response in cases.items():
             with self.subTest(name):
