@@ -269,9 +269,14 @@ def rush_peaks(rush_end_ms, rush_seconds):
         return None, 'Prometheus에 연결하지 못했다'
     window = max(1, round(rush_seconds))
     scraped = prometheus_value(f'max(max_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
+    if scraped is None:
+        return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패 또는 앱 수집 기록 없음)'
     if scraped != 1:
         return None, 'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다'
-    return {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}, None
+    peaks = {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
+    if all(value is None for value in peaks.values()):
+        return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패)'
+    return peaks, None
 
 
 def prometheus_ready():
