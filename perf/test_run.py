@@ -81,7 +81,7 @@ class JudgeSummaryTest(unittest.TestCase):
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):
-    def value(query, at_ms):
+    def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:
             return up
         return mysql if 'job="mysql"' in query else app
@@ -130,6 +130,25 @@ class RushPeaksTest(unittest.TestCase):
         self.assertIsNone(peaks)
         self.assertIn('앱 지표를 하나도 조회하지 못했다', missing)
 
+    def test_deadline_exceeded(self):
+        """지표 조회가 마감 시각을 넘기면 남은 조회를 그만두고 시간 초과를 이유로 남긴다"""
+        clock = iter([0.0, 1.0, 1.0] + [run.COLLECTION_DEADLINE_SECONDS + 1.0] * 50)
+        with mock.patch.object(run.time, 'monotonic', side_effect=lambda: next(clock)):
+            peaks, missing = self.peaks(fake_prometheus(10.0))
+        self.assertIsNone(peaks)
+        self.assertIn('초 안에 끝나지 않았다', missing)
+
+    def test_unexpected_exception_does_not_stop_measurement(self):
+        """지표를 재다 예상하지 못한 예외가 나도 러시 시각은 남고 예외 이름을 이유로 남긴다"""
+        result = {'n': 1}
+        with mock.patch.object(run, 'prometheus_ready', return_value=True), \
+                mock.patch.object(run, 'prometheus_value', side_effect=RecursionError):
+            run.record_rush_window(result, 1_000, 11_000, 10)
+        self.assertIsNone(result['server_peaks'])
+        self.assertIn('RecursionError', result['server_peaks_missing'])
+        self.assertIn('rush_start', result)
+        self.assertNotIn('dashboard_url', result)
+
     def test_zero_values_are_measurements(self):
         """0은 실패가 아니라 측정값이다"""
         peaks, missing = self.peaks(fake_prometheus(10.0, app=0.0, mysql=0.0))
@@ -138,7 +157,7 @@ class RushPeaksTest(unittest.TestCase):
 
 
 class FakeResponse:
-    def __init__(self, body=None, error=None):
+    def __init__(self, body=b'', error=None):
         self.body, self.error = body, error
 
     def __enter__(self):
@@ -147,10 +166,11 @@ class FakeResponse:
     def __exit__(self, *args):
         return False
 
-    def read(self, *args):
+    def read(self, size=-1):
         if self.error:
             raise self.error
-        return self.body
+        chunk, self.body = (self.body, b'') if size < 0 else (self.body[:size], self.body[size:])
+        return chunk
 
 
 def query_body(result):
@@ -165,7 +185,7 @@ class PrometheusValueTest(unittest.TestCase):
             return run.prometheus_value('q', 0)
 
     def test_unusable_responses_become_none(self):
-        """끊긴 응답, 빈 결과, null·빈·문자 값, 무한대와 NaN, float로 바꿀 수 없는 아주 큰 정수는 None이다"""
+        """끊긴 응답, 빈 결과, null·빈·문자 값, 무한대와 NaN, float로 바꿀 수 없는 아주 큰 정수, 1MB를 넘는 응답은 None이다"""
         cases = {
             'IncompleteRead': FakeResponse(error=http.client.IncompleteRead(b'{"da')),
             '빈 결과': FakeResponse(query_body([])),
@@ -177,6 +197,7 @@ class PrometheusValueTest(unittest.TestCase):
             '-Inf': FakeResponse(query_body([{'value': [1, '-Inf']}])),
             'NaN': FakeResponse(query_body([{'value': [1, 'NaN']}])),
             '아주 큰 정수': FakeResponse(json.dumps({'data': {'result': [{'value': [1, 10 ** 400]}]}}).encode()),
+            '1MB를 넘는 응답': FakeResponse(b' ' * (run.MAX_PROMETHEUS_RESPONSE_BYTES + 1) + query_body([{'value': [1, '1']}])),
         }
         for name, response in cases.items():
             with self.subTest(name):

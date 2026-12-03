@@ -59,6 +59,9 @@ KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 APP = 'job="openrun"'
 SCRAPE_SECONDS = 1  # perf/metrics/prometheus.yml의 scrape_interval
 FULL_COVERAGE = 0.9
+# 지표 수집은 선택 기능이라 어떤 이유로 실패해도 측정과 판정 저장을 멈추지 않는다. 응답 크기와 조회 시간에 상한을 둔다
+MAX_PROMETHEUS_RESPONSE_BYTES = 1_000_000
+COLLECTION_DEADLINE_SECONDS = 60
 RUSH_PEAKS = [
     ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
@@ -273,7 +276,10 @@ def final_verdict(run):
 def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
     run['rush_start'] = local_iso(rush_start_ms)
     run['rush_end'] = local_iso(rush_end_ms)
-    run['server_peaks'], missing = rush_peaks(rush_end_ms, rush_seconds)
+    try:
+        run['server_peaks'], missing = rush_peaks(rush_end_ms, rush_seconds)
+    except Exception as e:
+        run['server_peaks'], missing = None, f'러시 구간 지표를 재다 예외가 났다({type(e).__name__})'
     if missing:
         run['server_peaks_missing'] = missing
     if run['server_peaks'] is not None:
@@ -284,16 +290,24 @@ def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
 
 def rush_peaks(rush_end_ms, rush_seconds):
     """러시 구간의 서버 지표와, 재지 못했으면 그 이유. 둘 중 하나는 None이다."""
+    deadline = time.monotonic() + COLLECTION_DEADLINE_SECONDS
+    late = f'러시 구간 지표 조회가 {COLLECTION_DEADLINE_SECONDS}초 안에 끝나지 않았다'
     if not prometheus_ready():
         return None, 'Prometheus에 연결하지 못했다'
     window = max(1, round(rush_seconds))
     expected = max(1, round(window / SCRAPE_SECONDS))
-    scraped = prometheus_value(f'sum(sum_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
+    scraped = prometheus_value(f'sum(sum_over_time(up{{{APP}}}[{window}s]))', rush_end_ms, deadline)
+    if time.monotonic() > deadline:
+        return None, late
     if scraped is None:
         return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패 또는 앱 수집 기록 없음)'
     if scraped == 0:
         return None, f'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다(성공 0/{expected})'
-    peaks = {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
+    peaks = {}
+    for key, _, query in RUSH_PEAKS:
+        if time.monotonic() > deadline:
+            return None, late
+        peaks[key] = prometheus_value(query.replace('{w}', str(window)), rush_end_ms, deadline)
     if all(peaks[key] is None for key in APP_PEAK_KEYS):
         return None, '러시 구간 앱 지표를 하나도 조회하지 못했다(Prometheus 응답 실패 또는 앱 지표 기록 없음)'
     peaks['scrape_success'] = int(min(scraped, expected))
@@ -309,11 +323,20 @@ def prometheus_ready():
         return False
 
 
-def prometheus_value(query, at_ms):
+def prometheus_value(query, at_ms, deadline=None):
+    """쿼리 하나의 값. 응답이 상한(크기, 마감 시각)을 넘거나 숫자로 읽을 수 없으면 None(조회 실패)이다."""
     url = f'{PROMETHEUS_URL}/api/v1/query?' + urllib.parse.urlencode({'query': query, 'time': at_ms / 1000})
     try:
+        body = b''
         with urllib.request.urlopen(url, timeout=5) as response:
-            result = json.load(response)['data']['result']
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > MAX_PROMETHEUS_RESPONSE_BYTES or (deadline is not None and time.monotonic() > deadline):
+                    return None
+        result = json.loads(body)['data']['result']
         if not result:
             return None
         value = float(result[0]['value'][1])
