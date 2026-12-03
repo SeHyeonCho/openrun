@@ -33,14 +33,15 @@ class LoadTestMetricsEndpointTest {
     private int managementPort;
 
     @Test
-    @DisplayName("측정 전용 프로필은 Tomcat 지표에 필요한 MBean 레지스트리를 켜고 지표를 관리 포트 8081로 내보낸다")
+    @DisplayName("측정 전용 프로필은 Tomcat 지표에 필요한 MBean 레지스트리를 켜고 지표를 루프백의 관리 포트 8081로 내보낸다")
     void enablesTomcatMBeanRegistryAndManagementPort() {
         YamlPropertiesFactoryBean yaml = new YamlPropertiesFactoryBean();
         yaml.setResources(new ClassPathResource("application-loadtest.yml"));
 
         assertThat(yaml.getObject())
                 .containsEntry("server.tomcat.mbeanregistry.enabled", true)
-                .containsEntry("management.server.port", 8081);
+                .containsEntry("management.server.port", 8081)
+                .containsEntry("management.server.address", "127.0.0.1");
     }
 
     @Test

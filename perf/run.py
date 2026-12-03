@@ -126,6 +126,8 @@ def parse_args():
     parser.add_argument('--buyers', type=int, help='작은 값으로 흐름을 확인할 때만 쓴다')
     parser.add_argument('--label', help='결과 파일 이름에 쓸 시나리오 이름')
     parser.add_argument('--record', action='store_true', help='docs/perf/results/에 결과를 남긴다')
+    parser.add_argument('--management-address', default='127.0.0.1',
+                        help='서버 지표를 내보내는 관리 포트 8081을 열 주소. Linux에서는 Docker 브리지 주소(예: 172.17.0.1)')
     parser.add_argument('--k6-memory-limit-mb', type=int, default=3072,
                         help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(노트북이 스왑에 빠지지 않게)')
     return parser.parse_args()
@@ -190,7 +192,7 @@ def run_once(args, preset, jar, label, n):
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
     require_port_free()
-    app = start_app(jar, run_dir)
+    app = start_app(jar, run_dir, args.management_address)
     try:
         k6_cmd = ['k6', 'run', '--quiet',
                   '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={args.seat_type}',
@@ -297,11 +299,12 @@ def local_iso(epoch_ms):
     return dt.datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec='seconds')
 
 
-def start_app(jar, run_dir):
+def start_app(jar, run_dir, management_address):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
     app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
                             f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
-                            f'--server.tomcat.threads.max={TOMCAT_THREADS}'], cwd=ROOT,
+                            f'--server.tomcat.threads.max={TOMCAT_THREADS}',
+                            f'--management.server.address={management_address}'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 120
     while time.time() < deadline:

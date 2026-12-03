@@ -34,6 +34,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 - 대시보드: `http://localhost:3000`의 OpenRun 폴더 → "OpenRun 부하 측정". 로컬에서만 열리고 로그인 없이 본다. 결과 요약의 Grafana 주소를 누르면 그 측정의 준비 구간부터 측정 끝까지가 열린다
 - 패널: 커넥션 풀(사용 중·대기·획득 시간·시간 초과), Tomcat(사용 중 스레드·열린 연결), API별 응답 시간 p95와 상태 코드별 요청 수, JVM(CPU·힙·GC 멈춤), MySQL(실행 중 스레드·행 잠금 대기). 정의는 `perf/metrics/grafana/dashboards/openrun-load.json`에 있다
 - 지표 경로(`/actuator/prometheus`)는 측정 전용 프로필에서만, 손님 요청이 오는 8080이 아니라 관리 포트 8081에서 열린다. 스트레스 부하에서 8080의 연결 자리(8,192개)가 가득 차도 지표를 계속 긁기 위해서다. 운영 프로필에서는 열리지 않는다
+- 관리 포트는 같은 네트워크의 다른 장비가 지표를 보지 못하게 `127.0.0.1`에만 연다. macOS Docker Desktop은 `host.docker.internal`로 호스트 루프백에 닿는다. Linux는 Docker 안에서 호스트 루프백에 닿지 않으므로 `python3 perf/run.py ... --management-address 172.17.0.1`처럼 Docker 브리지 주소(`docker network inspect bridge`의 Gateway)로 연다
 - Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
 
 판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.
