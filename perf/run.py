@@ -745,9 +745,18 @@ def metrics_collection_text(runs):
 
 
 def rush_peak_lines(runs):
+    lines = ['', '## 러시 구간', '', '| 반복 | 러시 구간 | 서버 지표 | 대시보드(준비 구간부터 측정 끝까지) |',
+             '|---|---|---|---|']
+    for run in runs:
+        rush = f'{run["rush_start"]} ~ {run["rush_end"]}' if run.get('rush_start') else '-(k6 요약에 러시 시각이 없다)'
+        lines.append(f'| {run["n"]} | {rush} | {collection_status(run)} | '
+                     + (f'[Grafana]({run["dashboard_url"]})' if run.get('dashboard_url') else '-') + ' |')
+    if any(run.get('dashboard_url') for run in runs):
+        lines.append('\nGrafana 주소는 그 측정의 Prometheus 데이터(`perf/out/prometheus/`, 1년 보관)가 있는 장비에서만 열린다.')
     collected = [run for run in runs if run.get('server_peaks') is not None]
     if not collected:
-        return []
+        return lines
+
     def column(run):
         return f'반복 {run["n"]}(부분 수집)' if partial_collection(run['server_peaks']) else f'반복 {run["n"]}'
 
@@ -755,18 +764,23 @@ def rush_peak_lines(runs):
         coverage = scrape_coverage(run['server_peaks'])
         return '-' if coverage is None else f'{coverage[0]}/{coverage[1]}'
 
-    lines = ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 수집된 샘플로 센다)', '',
-             '| 지표 | ' + ' | '.join(column(run) for run in collected) + ' |',
-             '|---|' + '---|' * len(collected),
-             '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
+    lines += ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 수집된 샘플로 센다)', '',
+              '| 지표 | ' + ' | '.join(column(run) for run in collected) + ' |',
+              '|---|' + '---|' * len(collected),
+              '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
     for key, label, _ in RUSH_PEAKS:
         values = [run['server_peaks'].get(key) for run in collected]
         lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
-    lines += ['', '| 반복 | 러시 구간 | 대시보드(준비 구간부터 측정 끝까지) |', '|---|---|---|']
-    for run in collected:
-        lines.append(f'| {run["n"]} | {run["rush_start"]} ~ {run["rush_end"]} | [Grafana]({run["dashboard_url"]}) |')
-    lines.append('\nGrafana 주소는 그 측정의 Prometheus 데이터(`perf/out/prometheus/`, 1년 보관)가 있는 장비에서만 열린다.')
     return lines
+
+
+def collection_status(run):
+    if run.get('server_peaks') is None:
+        return f'재지 못함: {run.get("server_peaks_missing", "러시 시각이 없어 재지 않았다")}'
+    coverage = scrape_coverage(run['server_peaks'])
+    if partial_collection(run['server_peaks']):
+        return f'부분 수집({coverage[0]}/{coverage[1]})'
+    return '수집' if coverage is None else f'수집({coverage[0]}/{coverage[1]})'
 
 
 def sold_out_text(run):
