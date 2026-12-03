@@ -55,6 +55,8 @@ KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 # 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
 # 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
 APP = 'job="openrun"'
+SCRAPE_SECONDS = 1  # perf/metrics/prometheus.yml의 scrape_interval
+FULL_COVERAGE = 0.9
 RUSH_PEAKS = [
     ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
@@ -268,14 +270,17 @@ def rush_peaks(rush_end_ms, rush_seconds):
     if not prometheus_ready():
         return None, 'Prometheus에 연결하지 못했다'
     window = max(1, round(rush_seconds))
-    scraped = prometheus_value(f'max(max_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
+    expected = max(1, round(window / SCRAPE_SECONDS))
+    scraped = prometheus_value(f'sum(sum_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
     if scraped is None:
         return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패 또는 앱 수집 기록 없음)'
-    if scraped != 1:
-        return None, 'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다'
+    if scraped == 0:
+        return None, f'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다(성공 0/{expected})'
     peaks = {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
     if all(value is None for value in peaks.values()):
         return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패)'
+    peaks['scrape_success'] = int(min(scraped, expected))
+    peaks['scrape_expected'] = expected
     return peaks, None
 
 
@@ -710,14 +715,31 @@ RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, �
                     '커밋하지 않는다.')
 
 
+def scrape_coverage(peaks):
+    """러시 동안 앱 지표 수집에 성공한 횟수와 기대 횟수. 기록이 없는 예전 결과는 None이다."""
+    if peaks.get('scrape_expected') is None:
+        return None
+    return peaks['scrape_success'], peaks['scrape_expected']
+
+
+def partial_collection(peaks):
+    coverage = scrape_coverage(peaks)
+    return coverage is not None and coverage[0] < FULL_COVERAGE * coverage[1]
+
+
 def metrics_collection_text(runs):
     collected = [run for run in runs if run.get('server_peaks') is not None]
     missing = '; '.join(f'반복 {run["n"]}: {run.get("server_peaks_missing", "재지 않음")}'
                         for run in runs if run.get('server_peaks') is None)
     if not collected:
         return f'수집하지 못함({missing})'
-    text = (f'Prometheus가 1초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
+    text = (f'Prometheus가 {SCRAPE_SECONDS}초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
             '러시 구간 값은 아래 표에 있다')
+    partial = [run for run in collected if partial_collection(run['server_peaks'])]
+    if partial:
+        text += ('. 러시 동안 수집 성공이 기대 횟수의 '
+                 f'{FULL_COVERAGE:.0%}보다 적어 일부 샘플로 센 반복(부분 수집): '
+                 + ', '.join(f'반복 {run["n"]}' for run in partial))
     return f'{text}. 수집하지 못한 반복: {missing}' if missing else text
 
 
@@ -725,9 +747,17 @@ def rush_peak_lines(runs):
     collected = [run for run in runs if run.get('server_peaks') is not None]
     if not collected:
         return []
-    lines = ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 센다)', '',
-             '| 지표 | ' + ' | '.join(f'반복 {run["n"]}' for run in collected) + ' |',
-             '|---|' + '---|' * len(collected)]
+    def column(run):
+        return f'반복 {run["n"]}(부분 수집)' if partial_collection(run['server_peaks']) else f'반복 {run["n"]}'
+
+    def coverage_cell(run):
+        coverage = scrape_coverage(run['server_peaks'])
+        return '-' if coverage is None else f'{coverage[0]}/{coverage[1]}'
+
+    lines = ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 수집된 샘플로 센다)', '',
+             '| 지표 | ' + ' | '.join(column(run) for run in collected) + ' |',
+             '|---|' + '---|' * len(collected),
+             '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
     for key, label, _ in RUSH_PEAKS:
         values = [run['server_peaks'].get(key) for run in collected]
         lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
