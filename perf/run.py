@@ -11,6 +11,7 @@ import csv
 import datetime as dt
 import glob
 import gzip
+import http.client
 import json
 import os
 import platform
@@ -289,7 +290,7 @@ def prometheus_ready():
     try:
         with urllib.request.urlopen(f'{PROMETHEUS_URL}/-/ready', timeout=5) as response:
             return response.status == 200
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return False
 
 
@@ -298,11 +299,11 @@ def prometheus_value(query, at_ms):
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             result = json.load(response)['data']['result']
-    except (OSError, ValueError, KeyError):
+        if not result:
+            return None
+        value = float(result[0]['value'][1])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError):
         return None
-    if not result:
-        return None
-    value = float(result[0]['value'][1])
     return None if value != value else round(value, 1)
 
 
