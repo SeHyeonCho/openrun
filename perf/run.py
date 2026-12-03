@@ -75,6 +75,7 @@ RUSH_PEAKS = [
      'max(max_over_time(mysql_global_status_innodb_row_lock_current_waits{job="mysql"}[{w}s]))'),
     ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건)', 'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
 ]
+APP_PEAK_KEYS = [key for key, _, query in RUSH_PEAKS if APP in query]
 
 # 부하 측정 명세 1.2절·2.2절의 시나리오 값. b(세션 배수)는 스트레스 부하에서 5/3이다
 PRESETS = {
@@ -277,8 +278,8 @@ def rush_peaks(rush_end_ms, rush_seconds):
     if scraped == 0:
         return None, f'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다(성공 0/{expected})'
     peaks = {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
-    if all(value is None for value in peaks.values()):
-        return None, '러시 구간 지표를 조회하지 못했다(Prometheus 응답 실패)'
+    if all(peaks[key] is None for key in APP_PEAK_KEYS):
+        return None, '러시 구간 앱 지표를 하나도 조회하지 못했다(Prometheus 응답 실패 또는 앱 지표 기록 없음)'
     peaks['scrape_success'] = int(min(scraped, expected))
     peaks['scrape_expected'] = expected
     return peaks, None
