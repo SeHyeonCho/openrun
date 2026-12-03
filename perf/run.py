@@ -62,6 +62,7 @@ FULL_COVERAGE = 0.9
 # 지표 수집은 선택 기능이라 어떤 이유로 실패해도 측정과 판정 저장을 멈추지 않는다. 응답 크기와 조회 시간에 상한을 둔다
 MAX_PROMETHEUS_RESPONSE_BYTES = 1_000_000
 COLLECTION_DEADLINE_SECONDS = 60
+COLLECTION_GRACE_SECONDS = 5
 RUSH_PEAKS = [
     ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
@@ -276,16 +277,32 @@ def final_verdict(run):
 def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
     run['rush_start'] = local_iso(rush_start_ms)
     run['rush_end'] = local_iso(rush_end_ms)
-    try:
-        run['server_peaks'], missing = rush_peaks(rush_end_ms, rush_seconds)
-    except Exception as e:
-        run['server_peaks'], missing = None, f'러시 구간 지표를 재다 예외가 났다({type(e).__name__})'
+    run['server_peaks'], missing = collect_rush_peaks(rush_end_ms, rush_seconds)
     if missing:
         run['server_peaks_missing'] = missing
     if run['server_peaks'] is not None:
         start = rush_start_ms - WARMUP_SECONDS * 1000
         end = rush_end_ms + AFTER_SECONDS * 1000
         run['dashboard_url'] = f'{GRAFANA_DASHBOARD_URL}?orgId=1&from={start}&to={end}'
+
+
+def collect_rush_peaks(rush_end_ms, rush_seconds):
+    """rush_peaks를 따로 돌려, 무슨 일이 있어도 마감에 여유를 더한 시간 안에 돌아온다."""
+    outcome = {}
+
+    def target():
+        try:
+            outcome['value'] = rush_peaks(rush_end_ms, rush_seconds)
+        except Exception as e:
+            outcome['value'] = (None, f'러시 구간 지표를 재다 예외가 났다({type(e).__name__})')
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(COLLECTION_DEADLINE_SECONDS + COLLECTION_GRACE_SECONDS)
+    if 'value' not in outcome:
+        return None, (f'러시 구간 지표 조회가 {COLLECTION_DEADLINE_SECONDS + COLLECTION_GRACE_SECONDS}초 안에 '
+                      '끝나지 않아 기다리지 않았다')
+    return outcome['value']
 
 
 def rush_peaks(rush_end_ms, rush_seconds):
@@ -330,7 +347,7 @@ def prometheus_value(query, at_ms, deadline=None):
         body = b''
         with urllib.request.urlopen(url, timeout=5) as response:
             while True:
-                chunk = response.read(64 * 1024)
+                chunk = response.read1(64 * 1024)
                 if not chunk:
                     break
                 body += chunk

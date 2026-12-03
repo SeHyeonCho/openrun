@@ -149,6 +149,20 @@ class RushPeaksTest(unittest.TestCase):
         self.assertIn('rush_start', result)
         self.assertNotIn('dashboard_url', result)
 
+    def test_stuck_collection_is_abandoned(self):
+        """지표 조회가 멈춰 있어도 마감에 여유를 더한 시간 안에 이유를 남기고 측정으로 돌아온다"""
+        import threading
+        release = threading.Event()
+        result = {'n': 1}
+        with mock.patch.object(run, 'COLLECTION_DEADLINE_SECONDS', 0.1), \
+                mock.patch.object(run, 'COLLECTION_GRACE_SECONDS', 0.1), \
+                mock.patch.object(run, 'rush_peaks', side_effect=lambda *a: release.wait(5)):
+            run.record_rush_window(result, 1_000, 11_000, 10)
+        release.set()
+        self.assertIsNone(result['server_peaks'])
+        self.assertIn('기다리지 않았다', result['server_peaks_missing'])
+        self.assertIn('rush_start', result)
+
     def test_zero_values_are_measurements(self):
         """0은 실패가 아니라 측정값이다"""
         peaks, missing = self.peaks(fake_prometheus(10.0, app=0.0, mysql=0.0))
@@ -170,6 +184,25 @@ class FakeResponse:
         if self.error:
             raise self.error
         chunk, self.body = (self.body, b'') if size < 0 else (self.body[:size], self.body[size:])
+        return chunk
+
+    read1 = read
+
+
+class TricklingResponse(FakeResponse):
+    """한 번 읽을 때마다 1바이트만 주고 시간이 흐르는 응답"""
+
+    def __init__(self, clock):
+        super().__init__(b'{' * 1000)
+        self.clock = clock
+
+    def read1(self, size=-1):
+        self.clock['now'] += 4.0
+        return super().read(1)
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        self.clock['now'] += 4.0 * len(chunk)
         return chunk
 
 
@@ -202,6 +235,15 @@ class PrometheusValueTest(unittest.TestCase):
         for name, response in cases.items():
             with self.subTest(name):
                 self.assertIsNone(self.value(response))
+
+    def test_trickling_response_stops_at_deadline(self):
+        """조금씩 흘려보내는 응답도 한 번 읽을 때마다 마감을 확인해 마감 뒤 곧 조회 실패가 된다"""
+        clock = {'now': 0.0}
+        response = TricklingResponse(clock)
+        with mock.patch.object(run.urllib.request, 'urlopen', return_value=response), \
+                mock.patch.object(run.time, 'monotonic', side_effect=lambda: clock['now']):
+            self.assertIsNone(run.prometheus_value('q', 0, deadline=10.0))
+        self.assertLessEqual(clock['now'], 14.0)
 
     def test_finite_numbers_are_kept(self):
         """0과 유한한 숫자는 소수 첫째 자리로 남긴다"""
