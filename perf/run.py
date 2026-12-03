@@ -232,27 +232,41 @@ def run_once(args, preset, jar, label, n):
     raw = analyse_raw(os.path.join(run_dir, 'raw.csv.gz'))
     run['server_failures'] += raw['server_failures']
     run['invalid'] += raw['invalid']
-    if summary:
-        judge_invalid(run, summary)
-        setup = summary.get('setup_data') or {}
-        showtime_id = setup.get('dataset', {}).get('showtimeId')
-        if showtime_id:
-            run['showtime_id'] = showtime_id
-            run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
-            run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
-                                                       run['aggregated_at'])
-        if setup.get('rushStart') and setup.get('rushEnd'):
-            record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
-        else:
-            run['invalid'].append('k6 요약에 측정 데이터 준비 결과가 없다(측정 데이터 준비 실패)')
-    else:
-        run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
+    judge_summary(run, summary, preset)
     if run['k6_exit_code'] != 0:
         run['invalid'].append(f'k6가 종료 코드 {run["k6_exit_code"]}로 끝났다')
-    run['verdict'] = 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
+    run['verdict'] = final_verdict(run)
     with open(os.path.join(run_dir, 'run.json'), 'w') as f:
         json.dump(run, f, ensure_ascii=False, indent=2)
     return run
+
+
+def judge_summary(run, summary, preset):
+    """k6 요약으로 무효를 판정하고 확정 중복·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
+    러시 시각은 따로 본다. 어느 하나라도 없으면 측정 준비가 명세대로 되지 않은 것이라 무효다."""
+    if not summary:
+        run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
+        return
+    judge_invalid(run, summary)
+    setup = summary.get('setup_data') or {}
+    showtime_id = (setup.get('dataset') or {}).get('showtimeId')
+    has_rush = bool(setup.get('rushStart') and setup.get('rushEnd'))
+    if showtime_id:
+        run['showtime_id'] = showtime_id
+        run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
+        if has_rush:
+            run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
+                                                       run['aggregated_at'])
+    else:
+        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 확정 중복을 세지 못했다(측정 데이터 준비 실패)')
+    if has_rush:
+        record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
+    else:
+        run['invalid'].append('k6 요약에 러시 시각이 없다(측정 데이터 준비 실패)')
+
+
+def final_verdict(run):
+    return 'server_failure' if run['server_failures'] else 'invalid' if run['invalid'] else 'ok'
 
 
 def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
