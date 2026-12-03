@@ -8,7 +8,7 @@
 - Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080(앱)과 8081(관리 포트, 서버 지표) 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
-- 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표 최댓값과 대시보드 주소가 남고, 꺼져 있으면 "수집 꺼짐"으로 적고 측정은 그대로 한다
+- 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표와 대시보드 주소가 남는다. 재지 못하면 측정은 그대로 하고 이유(Prometheus에 연결하지 못함, 앱 지표를 긁지 못함)를 적는다
 
 ## 실행
 

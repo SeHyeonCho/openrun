@@ -252,7 +252,9 @@ def run_once(args, preset, jar, label, n):
 def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
     run['rush_start'] = local_iso(rush_start_ms)
     run['rush_end'] = local_iso(rush_end_ms)
-    run['server_peaks'] = rush_peaks(rush_end_ms, rush_seconds)
+    run['server_peaks'], missing = rush_peaks(rush_end_ms, rush_seconds)
+    if missing:
+        run['server_peaks_missing'] = missing
     if run['server_peaks'] is not None:
         start = rush_start_ms - WARMUP_SECONDS * 1000
         end = rush_end_ms + AFTER_SECONDS * 1000
@@ -260,12 +262,22 @@ def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
 
 
 def rush_peaks(rush_end_ms, rush_seconds):
-    """러시 구간의 서버 지표 최댓값. Prometheus가 꺼져 있거나 앱을 긁지 못했으면 None(지표 수집 꺼짐)이다."""
+    """러시 구간의 서버 지표와, 재지 못했으면 그 이유. 둘 중 하나는 None이다."""
+    if not prometheus_ready():
+        return None, 'Prometheus에 연결하지 못했다'
     window = max(1, round(rush_seconds))
     scraped = prometheus_value(f'max(max_over_time(up{{{APP}}}[{window}s]))', rush_end_ms)
     if scraped != 1:
-        return None
-    return {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}
+        return None, 'Prometheus는 켜져 있었지만 러시 동안 앱 지표를 한 번도 긁지 못했다'
+    return {key: prometheus_value(query.replace('{w}', str(window)), rush_end_ms) for key, _, query in RUSH_PEAKS}, None
+
+
+def prometheus_ready():
+    try:
+        with urllib.request.urlopen(f'{PROMETHEUS_URL}/-/ready', timeout=5) as response:
+            return response.status == 200
+    except OSError:
+        return False
 
 
 def prometheus_value(query, at_ms):
@@ -692,10 +704,13 @@ RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, �
 
 def metrics_collection_text(runs):
     collected = [run for run in runs if run.get('server_peaks') is not None]
+    missing = '; '.join(f'반복 {run["n"]}: {run.get("server_peaks_missing", "재지 않음")}'
+                        for run in runs if run.get('server_peaks') is None)
     if not collected:
-        return '수집 꺼짐(Prometheus가 꺼져 있었다)'
-    return (f'Prometheus가 1초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
+        return f'수집하지 못함({missing})'
+    text = (f'Prometheus가 1초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
             '러시 구간 값은 아래 표에 있다')
+    return f'{text}. 수집하지 못한 반복: {missing}' if missing else text
 
 
 def rush_peak_lines(runs):
