@@ -9,7 +9,7 @@
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080(앱)과 8081(관리 포트, 서버 지표) 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다
 - 서버 지표(선택): `docker compose --profile metrics up -d`로 MySQL과 함께 Prometheus, MySQL 지표 수집기, Grafana를 띄운다. 켜져 있으면 결과에 러시 구간의 서버 지표와 대시보드 주소가 남는다. 재지 못하면 측정은 그대로 하고 이유(Prometheus에 연결하지 못함, 앱 지표를 긁지 못함, 지표를 조회하지 못함)를 적는다. 러시 동안 수집 성공이 기대 횟수의 90%보다 적으면 그 반복을 부분 수집으로 표시한다
-- Linux에서 서버 지표를 처음 켤 때: Prometheus는 `nobody`(UID 65534)로 돈다. 저장 폴더가 없는 채로 띄우면 Docker가 root 소유로 만들어 Prometheus가 쓰지 못하므로, 먼저 `mkdir -p perf/out/prometheus && chmod 0777 perf/out/prometheus`로 만들어 둔다. macOS Docker Desktop에서는 필요 없다
+- Linux에서 서버 지표를 처음 켤 때: Prometheus는 `nobody`(UID 65534)로 돈다. 저장 폴더가 없는 채로 띄우면 Docker가 root 소유로 만들어 Prometheus가 쓰지 못하므로, 먼저 `mkdir -p perf/out/prometheus && sudo chown 65534:65534 perf/out/prometheus`로 Prometheus 사용자 소유로 만들어 둔다. 누구나 쓸 수 있게(`chmod 0777`) 열면 다른 사용자가 측정 기록을 지우거나 바꿀 수 있어 쓰지 않는다. macOS Docker Desktop에서는 필요 없다
 
 ## 실행
 
