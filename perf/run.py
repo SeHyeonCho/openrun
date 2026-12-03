@@ -52,20 +52,21 @@ REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availabi
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 
-# 러시 구간(W초)의 서버 지표 최댓값. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics)
+# 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
+# 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
 APP = 'job="openrun"'
 RUSH_PEAKS = [
     ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
-    ('pool_acquire_ms', '연결 획득에 가장 오래 기다린 시간(ms)',
-     f'max(max_over_time(hikaricp_connections_acquire_seconds_max{{{APP}}}[{{w}}s])) * 1000'),
+    ('pool_acquire_p99_ms', '연결 획득 시간 p99(ms)',
+     f'histogram_quantile(0.99, sum by (le) (increase(hikaricp_connections_acquire_seconds_bucket{{{APP}}}[{{w}}s]))) * 1000'),
     ('pool_timeouts', '연결 획득 시간 초과(건)', f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
     ('tomcat_busy', 'Tomcat 사용 중 스레드 최대(200개 중)', f'max(max_over_time(tomcat_threads_busy_threads{{{APP}}}[{{w}}s]))'),
     ('tomcat_connections', 'Tomcat 열린 연결 최대(8,192개 중)',
      f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
     ('app_cpu', '앱 프로세스 CPU 최대(%)', f'max(max_over_time(process_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
     ('system_cpu', '장비 전체 CPU 최대(%)', f'max(max_over_time(system_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
-    ('gc_pause_ms', 'GC 가장 긴 멈춤(ms)', f'max(max_over_time(jvm_gc_pause_seconds_max{{{APP}}}[{{w}}s])) * 1000'),
+    ('gc_pause_total_ms', 'GC 멈춤 합계(ms)', f'sum(increase(jvm_gc_pause_seconds_sum{{{APP}}}[{{w}}s])) * 1000'),
     ('mysql_threads_running', 'MySQL 실행 중 스레드 최대',
      'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
     ('mysql_lock_waiting', 'MySQL 기다리는 행 잠금 최대',
@@ -694,14 +695,14 @@ def metrics_collection_text(runs):
     if not collected:
         return '수집 꺼짐(Prometheus가 꺼져 있었다)'
     return (f'Prometheus가 1초마다 수집(perf/metrics), {len(collected)}/{len(runs)}번 반복에서 수집. '
-            '러시 구간 최댓값은 아래 표에 있다')
+            '러시 구간 값은 아래 표에 있다')
 
 
 def rush_peak_lines(runs):
     collected = [run for run in runs if run.get('server_peaks') is not None]
     if not collected:
         return []
-    lines = ['', '## 러시 구간 서버 지표 (반복마다 최댓값)', '',
+    lines = ['', '## 러시 구간 서버 지표 (반복마다. 최대·합계·p99 모두 러시 W초 안에서 센다)', '',
              '| 지표 | ' + ' | '.join(f'반복 {run["n"]}' for run in collected) + ' |',
              '|---|' + '---|' * len(collected)]
     for key, label, _ in RUSH_PEAKS:

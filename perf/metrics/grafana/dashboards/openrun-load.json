@@ -178,7 +178,7 @@
           },
           "refId": "B",
           "expr": "hikaricp_connections_acquire_seconds_max{job=\"openrun\"}",
-          "legendFormat": "가장 오래 기다림"
+          "legendFormat": "가장 오래 기다림(최근 몇 분 안의 최댓값)"
         }
       ]
     },
@@ -716,7 +716,7 @@
           },
           "refId": "B",
           "expr": "max(jvm_gc_pause_seconds_max{job=\"openrun\"})",
-          "legendFormat": "가장 긴 멈춤"
+          "legendFormat": "가장 긴 멈춤(최근 몇 분 안의 최댓값)"
         }
       ]
     },
