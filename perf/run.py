@@ -618,11 +618,6 @@ def write_results(args, preset, label, runs):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
     base = f'{date}-{label}-{args.seat_type.lower()}-{STRATEGY}'
-    for run in runs:
-        source = os.path.join(OUT_DIR, run['id'], 'summary.json')
-        if os.path.exists(source):
-            with open(source) as f, open(os.path.join(RESULTS_DIR, f'{base}-run{run["n"]}.json'), 'w') as out:
-                out.write(f.read())
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
         f.write(render_markdown(args, preset, label, runs, environment()))
     print(f'결과: docs/perf/results/{base}.md')
@@ -686,8 +681,12 @@ def render_markdown(args, preset, label, runs, env):
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
         lines.append(f'\n측정용 로그인 요청(세션마다 2건)은 명세 부하에 없는 측정 도구 요청이라 조회 RPS에 넣지 않았다.')
     lines += rush_peak_lines(runs)
-    lines += ['', '원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.', '']
+    lines += ['', RAW_RESULTS_NOTE, ''] + [f'- 반복 {run["n"]}: `perf/out/{run["id"]}/`' for run in runs] + ['']
     return '\n'.join(lines)
+
+
+RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
+                    '커밋하지 않는다.')
 
 
 def metrics_collection_text(runs):

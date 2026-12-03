@@ -84,4 +84,8 @@
 
 Grafana 주소는 그 측정의 Prometheus 데이터(`perf/out/prometheus/`, 1년 보관)가 있는 장비에서만 열린다.
 
-원시 결과: 같은 폴더의 `-runN.json`(k6 요약). 요청별 원시 기록은 커밋하지 않는다.
+원시 결과(k6 요약 `summary.json`, 요청별 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 커밋하지 않는다.
+
+- 반복 1: `perf/out/20261203-070726-stress-r10-w10-metrics-general-1/`
+- 반복 2: `perf/out/20261203-071156-stress-r10-w10-metrics-general-2/`
+- 반복 3: `perf/out/20261203-071628-stress-r10-w10-metrics-general-3/`

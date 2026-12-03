@@ -18,7 +18,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 
 - `--scenario`: `baseline`(기준 부하), `stress`(스트레스 부하), `boundary`(경계 탐색의 한 단계, `--r` 필요), `sensitivity`(민감도의 한 조합, `--r`·`--w` 필요)
 - `--seat-type`: `RESERVED`(지정석) 또는 `GENERAL`(자유석)
-- `--record`: 결과 요약과 k6 요약 JSON을 `docs/perf/results/`에 남긴다. 빼면 `perf/out/`에만 남는다
+- `--record`: 결과 요약을 `docs/perf/results/`에 남긴다. k6 요약 JSON과 원시 기록은 `--record`와 관계없이 `perf/out/<측정 ID>/`에만 남고 커밋하지 않는다
 - `--k6-memory-limit-mb`(기본 3072): k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다. 장비가 스왑에 빠지면 측정 전체가 흔들린다
 - 흐름 확인용 작은 값: `--rows 1 --columns 4 --buyers 5 --w 10`(자유석은 `--seats 4`)
 
