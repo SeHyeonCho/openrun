@@ -15,3 +15,37 @@ updates:
       - SeHyeonCho
     commit-message:
       prefix: chore
+
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      gradle-security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+    labels:
+      - '🔧 Chore'
+    assignees:
+      - SeHyeonCho
+    commit-message:
+      prefix: chore
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+    labels:
+      - '🔧 Chore'
+    assignees:
+      - SeHyeonCho
+    commit-message:
+      prefix: chore
