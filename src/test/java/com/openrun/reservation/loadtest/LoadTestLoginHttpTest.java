@@ -25,6 +25,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -35,6 +36,9 @@ import org.springframework.test.context.ActiveProfiles;
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
 @ActiveProfiles("loadtest")
 class LoadTestLoginHttpTest {
+
+    @Value("${openrun.loadtest.token}")
+    private String loadTestToken;
 
     private final HttpClient client = HttpClient.newHttpClient();
 
@@ -73,6 +77,7 @@ class LoadTestLoginHttpTest {
         String before = cookie(page, "XSRF-TOKEN");
 
         HttpResponse<String> login = send(HttpRequest.newBuilder(uri("/api/loadtest/login"))
+                .header("X-Loadtest-Token", loadTestToken)
                 .header("Cookie", "XSRF-TOKEN=" + before)
                 .header("X-XSRF-TOKEN", before)
                 .header("Content-Type", "application/json")

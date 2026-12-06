@@ -22,6 +22,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
@@ -38,6 +39,9 @@ import org.springframework.transaction.annotation.Transactional;
 @ActiveProfiles("loadtest")
 @Transactional
 class LoadTestLoginTest {
+
+    @Value("${openrun.loadtest.token}")
+    private String loadTestToken;
 
     @Autowired
     private MockMvc mockMvc;
@@ -96,7 +100,7 @@ class LoadTestLoginTest {
     @DisplayName("없는 구매자이거나 구매자를 지정하지 않으면 로그인하지 않는다")
     void rejectsUnknownOrMissingBuyer() throws Exception {
         login("b_unknown").andExpect(status().isNotFound());
-        mockMvc.perform(post("/api/loadtest/login").with(csrf())
+        mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isBadRequest());
     }
@@ -106,7 +110,7 @@ class LoadTestLoginTest {
     void requiresCsrfToken() throws Exception {
         Buyer buyer = buyerRepository.saveAndFlush(Buyer.registerForLoadTest("측정구매자1"));
 
-        mockMvc.perform(post("/api/loadtest/login")
+        mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"buyerId": "%s"}
@@ -115,7 +119,7 @@ class LoadTestLoginTest {
     }
 
     private ResultActions login(String buyerId) throws Exception {
-        return mockMvc.perform(post("/api/loadtest/login").with(csrf())
+        return mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken).with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                         {"buyerId": "%s"}

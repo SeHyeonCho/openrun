@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
@@ -45,6 +46,9 @@ import tools.jackson.databind.json.JsonMapper;
 @AutoConfigureMockMvc
 @ActiveProfiles("loadtest")
 class LoadTestDatasetTest {
+
+    @Value("${openrun.loadtest.token}")
+    private String loadTestToken;
 
     private static final Instant SALES_OPEN_AT = Instant.now().truncatedTo(ChronoUnit.SECONDS).minus(Duration.ofMinutes(1));
     private static final Instant SALES_CLOSE_AT = SALES_OPEN_AT.plus(Duration.ofHours(1));
@@ -259,12 +263,12 @@ class LoadTestDatasetTest {
     }
 
     private ResultActions request(String body) throws Exception {
-        return mockMvc.perform(post("/api/loadtest/dataset").with(csrf())
+        return mockMvc.perform(post("/api/loadtest/dataset").header("X-Loadtest-Token", loadTestToken).with(csrf())
                 .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     private void hold(String buyerId, Long showtimeId, Long seatId) throws Exception {
-        MockHttpSession session = (MockHttpSession) mockMvc.perform(post("/api/loadtest/login").with(csrf())
+        MockHttpSession session = (MockHttpSession) mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"buyerId\": \"%s\"}".formatted(buyerId)))
                 .andExpect(status().isOk())
