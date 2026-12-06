@@ -502,6 +502,62 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 
+class NoResponseTest(unittest.TestCase):
+    """서버 실패로 보는 "30초 동안 응답 없음"(부하 측정 명세 4절)은 보낸 요청이 남아 있는 동안만 센다."""
+
+    def test_responses_keep_wait_short(self):
+        """요청이 계속 남아 있어도 응답이 이어지면 가장 긴 기다림은 응답 사이 간격이다"""
+        requests = [(0, 5, 200), (1, 12, 200), (4, 20, 200)]
+        self.assertEqual(8, run.longest_wait_without_response(requests))
+
+    def test_idle_time_without_requests_is_not_counted(self):
+        """보낸 요청이 없는 시간(확정 전 기다림)은 세지 않는다"""
+        requests = [(0, 1, 200), (100, 101, 200)]
+        self.assertEqual(1, run.longest_wait_without_response(requests))
+
+    def test_timed_out_requests_do_not_reset_wait(self):
+        """응답 없이 끝난 요청(상태 0)은 기다림을 끊지 않아, 그동안 응답이 없으면 계속 늘어난다"""
+        requests = [(0, 10, 0), (5, 15, 0), (12, 40, 200)]
+        self.assertEqual(40, run.longest_wait_without_response(requests))
+        self.assertGreater(run.longest_wait_without_response(requests), run.NO_RESPONSE_SECONDS)
+
+    def test_no_requests(self):
+        """요청이 없으면 0초다"""
+        self.assertEqual(0, run.longest_wait_without_response([]))
+
+
+RUSH_START_MS = int(run.parse_time('2026-12-07 10:00:00').timestamp() * 1000)
+
+
+class SoldOutTest(unittest.TestCase):
+    """매진 시간(부하 측정 명세 5.1절)은 보유 구간으로 셌을 때 잡혀 있는 좌석이 처음 S석이 된 시각이다."""
+
+    def sold_out(self, rows, seats=3):
+        with mock.patch.object(run, 'mysql', return_value=rows):
+            return run.sold_out_seconds(1, seats, RUSH_START_MS, '2026-12-07T10:10:00+00:00')
+
+    def test_sold_out_when_held_seats_reach_total(self):
+        """확정 2석과 선점 1석이 함께 잡혀 있게 된 시각이 매진이다"""
+        rows = [['CONFIRMED', '2026-12-07 10:00:05', '2026-12-07 10:00:30', '2026-12-07 10:02:05', '2'],
+                ['HELD', '2026-12-07 10:00:10.5', '2026-12-07 10:00:10.5', '2026-12-07 10:02:10.5', '1']]
+        self.assertEqual(10.5, self.sold_out(rows))
+
+    def test_expired_and_cancelled_seats_are_released(self):
+        """만료(기한)와 취소(updated_at)로 풀린 좌석은 그 뒤에 세지 않아 매진이 늦어진다"""
+        rows = [['EXPIRED', '2026-12-07 10:00:01', '2026-12-07 10:05:00', '2026-12-07 10:02:01', '1'],
+                ['CANCELLED', '2026-12-07 10:00:02', '2026-12-07 10:00:20', '2026-12-07 10:02:02', '1'],
+                ['CONFIRMED', '2026-12-07 10:00:30', '2026-12-07 10:00:40', '2026-12-07 10:02:30', '1'],
+                ['CONFIRMED', '2026-12-07 10:02:01', '2026-12-07 10:02:10', '2026-12-07 10:04:01', '1'],
+                ['CONFIRMED', '2026-12-07 10:03:00', '2026-12-07 10:03:10', '2026-12-07 10:05:00', '1']]
+        self.assertEqual(180.0, self.sold_out(rows))
+
+    def test_not_sold_out(self):
+        """끝까지 S석에 닿지 않으면 None(매진 안 됨)이다"""
+        rows = [['CONFIRMED', '2026-12-07 10:00:05', '2026-12-07 10:00:30', '2026-12-07 10:02:05', '2']]
+        self.assertIsNone(self.sold_out(rows))
+        self.assertEqual('매진 안 됨', run.sold_out_text({'sold_out_seconds': None}))
+
+
 CPUINFO_X86 = 'processor\t: 0\nmodel name\t: AMD EPYC 7B13\nflags\t\t: fpu\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B13\n'
 CPUINFO_ARM = 'processor\t: 0\nBogoMIPS\t: 50.00\nCPU part\t: 0xd0c\n'
 
