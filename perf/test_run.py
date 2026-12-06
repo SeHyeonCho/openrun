@@ -558,6 +558,96 @@ class SoldOutTest(unittest.TestCase):
         self.assertEqual('매진 안 됨', run.sold_out_text({'sold_out_seconds': None}))
 
 
+def counter(count):
+    return {'values': {'count': count}}
+
+
+def k6_summary(hold_5xx, hold_no_response, hold_sent=100, poll_sent=50, hold_p99=105.0):
+    metrics = {
+        'sent_requests{phase:rush,kind:hold}': counter(hold_sent - 10),
+        'sent_requests{phase:after,kind:hold}': counter(10),
+        'sent_requests{phase:rush,kind:poll}': counter(poll_sent),
+        'sent_requests{phase:rush,group:hold}': counter(hold_sent - 10),
+        'sent_requests{phase:after,group:hold}': counter(10),
+        'sent_requests{phase:rush,group:read}': counter(poll_sent),
+        'failed_requests{kind:hold}': counter(hold_5xx + hold_no_response),
+        'failed_requests{kind:hold,reason:5xx}': counter(hold_5xx),
+        'failed_requests{kind:hold,reason:no_response}': counter(hold_no_response),
+        'http_req_duration{kind:hold}': {'values': {'count': hold_sent, 'med': 40.0, 'p(95)': 82.0,
+                                                    'p(99)': hold_p99, 'max': hold_p99 + 1}},
+    }
+    return {'metrics': metrics}
+
+
+class FailureByKindTest(unittest.TestCase):
+    """결과 요약은 5xx와 응답 없음을 전체와 요청 종류마다 따로 적는다(부하 측정 명세 5.1절)."""
+
+    def test_metrics_split_5xx_and_no_response_per_kind(self):
+        """k6 요약의 reason 태그로 요청 종류마다 5xx와 응답 없음을 나누고, 보낸 요청은 러시와 소진 뒤를 합친다"""
+        metrics = run.metrics_of(k6_summary(hold_5xx=2, hold_no_response=3), 60)
+        self.assertEqual({'sent': 100, '5xx': 2, 'no_response': 3}, metrics['requests_by_kind']['hold'])
+        self.assertEqual({'sent': 50, '5xx': 0, 'no_response': 0}, metrics['requests_by_kind']['poll'])
+        self.assertEqual(5, metrics['failed'])
+
+    def test_failure_table_rows(self):
+        """전체 줄과 보낸 요청이 있는 종류만 표에 나오고, 비율은 그 종류의 보낸 요청으로 나눈다"""
+        metrics = [run.metrics_of(k6_summary(hold_5xx=2, hold_no_response=3), 60)]
+        text = '\n'.join(run.failure_lines(metrics))
+        self.assertIn('| 전체 | 150 (150~150) | 2 (2~2) | 1.333 (1.333~1.333)% | 3 (3~3) | 2.0 (2.0~2.0)% |', text)
+        self.assertIn('| hold | 100 (100~100) | 2 (2~2) | 2.0 (2.0~2.0)% | 3 (3~3) | 3.0 (3.0~3.0)% |', text)
+        self.assertIn('| poll | 50 (50~50) | 0 (0~0) | 0.0 (0.0~0.0)% |', text)
+        self.assertNotIn('| confirm |', text)
+
+    def test_old_summary_without_reason_tags(self):
+        """reason 태그가 없던 예전 요약에는 종류별 표를 내지 않는다"""
+        self.assertEqual([], run.failure_lines([{}]))
+
+
+class ClippedPercentileTest(unittest.TestCase):
+    """요청 제한 시간(10초)에 걸린 백분위는 서버 응답 시간과 구분해 적는다."""
+
+    def render(self, hold_p99):
+        args = mock.Mock(seat_type='RESERVED')
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
+                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
+        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+        metrics = run.metrics_of(k6_summary(hold_5xx=0, hold_no_response=0, hold_p99=hold_p99), 60)
+        runs = [{'n': 1, 'verdict': 'ok', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
+                 'aggregated_at': 'e', 'server_failures': [], 'invalid': [], 'id': 'r1', 'metrics': metrics}]
+        return run.render_markdown(args, preset, 'baseline', runs, env)
+
+    def test_timeout_percentile_marked(self):
+        """제한 시간 이상인 백분위는 "10초 이상"으로 적고 그 뜻을 표 아래에 밝힌다"""
+        text = self.render(10_003.8)
+        self.assertIn('| hold | 100 (100~100) | 40.0 (40.0~40.0) | 82.0 (82.0~82.0) | 10초 이상 (10초 이상~10초 이상) |', text)
+        self.assertIn(run.TIMEOUT_NOTE, text)
+
+    def test_normal_percentile_kept(self):
+        """제한 시간보다 짧으면 숫자 그대로 적고 설명을 붙이지 않는다"""
+        text = self.render(9_999.9)
+        self.assertIn('9999.9 (9999.9~9999.9) |', text)
+        self.assertNotIn(run.TIMEOUT_NOTE, text)
+
+
+class PeakTextTest(unittest.TestCase):
+    """서버 지표 표의 건수는 increase 외삽으로 소수가 나와 반올림하고, 다른 값은 그대로 적는다."""
+
+    def test_counts_rounded(self):
+        """새 행 잠금 대기 4.4건은 4로, 1.6건은 2로 적고 라벨에 근삿값이라고 밝힌다"""
+        self.assertEqual('4', run.peak_text('mysql_lock_waits', 4.4))
+        self.assertEqual('2', run.peak_text('pool_timeouts', 1.6))
+        labels = {key: label for key, label, _ in run.RUSH_PEAKS}
+        self.assertIn('근삿값', labels['mysql_lock_waits'])
+        self.assertIn('근삿값', labels['pool_timeouts'])
+
+    def test_other_values_kept(self):
+        """건수가 아닌 값(p99, CPU)은 반올림하지 않는다"""
+        self.assertEqual('0.97', run.peak_text('pool_acquire_p99_ms', 0.97))
+        self.assertEqual('-', run.peak_text('app_cpu', None))
+
+
 CPUINFO_X86 = 'processor\t: 0\nmodel name\t: AMD EPYC 7B13\nflags\t\t: fpu\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B13\n'
 CPUINFO_ARM = 'processor\t: 0\nBogoMIPS\t: 50.00\nCPU part\t: 0xd0c\n'
 

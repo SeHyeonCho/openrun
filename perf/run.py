@@ -53,12 +53,14 @@ JVM_OPTIONS = []
 POOL_SIZE = 10
 TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
+REQUEST_TIMEOUT_MS = 10_000  # perf/k6/hold-session.js의 REQUEST_TIMEOUT
 MEASURED_GROUPS = ['read', 'hold', 'write']
 SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
+MEASURED_KINDS = REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 
 # 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
 # 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
@@ -74,7 +76,8 @@ RUSH_PEAKS = [
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
     ('pool_acquire_p99_ms', '연결 획득 시간 p99(ms)',
      f'histogram_quantile(0.99, sum by (le) (increase(hikaricp_connections_acquire_seconds_bucket{{{APP}}}[{{w}}s]))) * 1000'),
-    ('pool_timeouts', '연결 획득 시간 초과(건)', f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
+    ('pool_timeouts', '연결 획득 시간 초과(건, 근삿값)',
+     f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
     ('tomcat_busy', 'Tomcat 사용 중 스레드 최대(200개 중)', f'max(max_over_time(tomcat_threads_busy_threads{{{APP}}}[{{w}}s]))'),
     ('tomcat_connections', 'Tomcat 열린 연결 최대(8,192개 중)',
      f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
@@ -85,8 +88,11 @@ RUSH_PEAKS = [
      'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
     ('mysql_lock_waiting', 'MySQL 기다리는 행 잠금 최대',
      'max(max_over_time(mysql_global_status_innodb_row_lock_current_waits{job="mysql"}[{w}s]))'),
-    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건)', 'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건, 근삿값)',
+     'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
 ]
+# increase는 구간 끝까지 늘려 계산해 정수 카운터도 소수가 나온다. 건수는 반올림해 적고 근삿값이라고 밝힌다
+COUNT_PEAK_KEYS = {'pool_timeouts', 'mysql_lock_waits'}
 APP_PEAK_KEYS = [key for key, _, query in RUSH_PEAKS if APP in query]
 
 # 부하 측정 명세 1.2절·2.2절의 시나리오 값. b(세션 배수)는 스트레스 부하에서 5/3이다
@@ -779,6 +785,11 @@ def metrics_of(summary, rush_seconds):
             durations[kind] = {k: round(values[k], 1) for k in ['count', 'med', 'p(95)', 'p(99)', 'max']}
     failures_by_kind = {kind: value(f'failed_requests{{kind:{kind}}}') for kind in KINDS
                         if value(f'failed_requests{{kind:{kind}}}')}
+    requests_by_kind = {kind: {'sent': sum(value(f'sent_requests{{phase:{phase},kind:{kind}}}')
+                                           for phase in ['rush', 'after']),
+                               '5xx': value(f'failed_requests{{kind:{kind},reason:5xx}}'),
+                               'no_response': value(f'failed_requests{{kind:{kind},reason:no_response}}')}
+                        for kind in MEASURED_KINDS}
     return {
         'durations_ms': durations,
         'sent': sent,
@@ -786,6 +797,7 @@ def metrics_of(summary, rush_seconds):
         'failed': failed,
         'failure_ratio': failed / total_sent if total_sent else 0,
         'failures_by_kind': failures_by_kind,
+        'requests_by_kind': requests_by_kind,
         'unexpected': value('unexpected_responses'),
         'hold_results': {result: value(f'hold_results{{result:{result}}}') for result in
                          ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']},
@@ -1030,21 +1042,21 @@ def render_markdown(args, preset, label, runs, env):
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
     else:
-        def spread(values, digits=1):
-            values = [v for v in values if v is not None]
-            if not values:
-                return '-'
-            return f'{round(statistics.median(values), digits)} ({round(min(values), digits)}~{round(max(values), digits)})'
-
         lines += ['| 요청 종류 | 건수 | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|']
+        clipped = False
         for kind in KINDS:
             stats = [run['metrics']['durations_ms'].get(kind) for run in valid]
             if not any(stats):
                 continue
             stats = [s for s in stats if s]
-            lines.append(f'| {kind} | {spread([s["count"] for s in stats], 0)} | {spread([s["med"] for s in stats])} | '
-                         f'{spread([s["p(95)"] for s in stats])} | {spread([s["p(99)"] for s in stats])} |')
+            percentiles = [[s[key] for s in stats] for key in ['med', 'p(95)', 'p(99)']]
+            clipped = clipped or any(v >= REQUEST_TIMEOUT_MS for values in percentiles for v in values)
+            lines.append(f'| {kind} | {spread([s["count"] for s in stats], 0)} | '
+                         + ' | '.join(spread(values, fmt=duration_text) for values in percentiles) + ' |')
+        if clipped:
+            lines.append(f'\n{TIMEOUT_NOTE}')
         m = [run['metrics'] for run in valid]
+        lines += failure_lines(m)
         lines += ['', '| 지표 | 값 |', '|---|---|',
                   f'| 실패 비율(5xx + 응답 없음) | {spread([x["failure_ratio"] * 100 for x in m], 3)}% |',
                   f'| 예상 밖 응답 | {spread([x["unexpected"] for x in m], 0)} |',
@@ -1124,7 +1136,7 @@ def rush_peak_lines(runs):
               '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
     for key, label, _ in RUSH_PEAKS:
         values = [run['server_peaks'].get(key) for run in collected]
-        lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
+        lines.append(f'| {label} | ' + ' | '.join(peak_text(key, v) for v in values) + ' |')
     return lines
 
 
@@ -1163,6 +1175,54 @@ def shutdown_text(run):
         return '-'
     seconds = run['shutdown_seconds']
     return f'{SHUTDOWN_LIMIT_SECONDS}초 넘음' if seconds is None else f'{seconds}초'
+
+
+def spread(values, digits=1, fmt=None):
+    """중앙값 (최솟값~최댓값). fmt를 주면 세 값을 그것으로 적는다."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return '-'
+    fmt = fmt or (lambda v: str(round(v, digits)))
+    return f'{fmt(statistics.median(values))} ({fmt(min(values))}~{fmt(max(values))})'
+
+
+TIMEOUT_NOTE = (f'"{REQUEST_TIMEOUT_MS // 1000}초 이상"은 k6 요청 제한 시간({REQUEST_TIMEOUT_MS // 1000}초)에 걸린 값이다. '
+                '서버가 그만큼 걸려 답한 것이 아니라 그 안에 답하지 못한 요청이 그 백분위까지 찼다는 뜻이다')
+
+
+def duration_text(ms):
+    return f'{REQUEST_TIMEOUT_MS // 1000}초 이상' if ms >= REQUEST_TIMEOUT_MS else str(round(ms, 1))
+
+
+def failure_lines(metrics):
+    """부하 측정 명세 5.1절의 5xx 비율과 응답 없음 비율, 전체와 요청 종류마다(무효가 아닌 반복의 중앙값)."""
+    def ratio(failed, sent):
+        return failed / sent * 100 if sent else None
+
+    def row(label, per_run):
+        sent = [r['sent'] for r in per_run]
+        return (f'| {label} | {spread(sent, 0)} | {spread([r["5xx"] for r in per_run], 0)} | '
+                f'{spread([ratio(r["5xx"], r["sent"]) for r in per_run], 3)}% | '
+                f'{spread([r["no_response"] for r in per_run], 0)} | '
+                f'{spread([ratio(r["no_response"], r["sent"]) for r in per_run], 3)}% |')
+
+    by_kind = [x.get('requests_by_kind') or {} for x in metrics]
+    if not any(by_kind):
+        return []
+    lines = ['', '| 요청 종류 | 보낸 요청 | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |', '|---|---|---|---|---|---|']
+    totals = [{key: sum(r[key] for r in kinds.values()) for key in ['sent', '5xx', 'no_response']} for kinds in by_kind]
+    lines.append(row('전체', totals))
+    for kind in MEASURED_KINDS:
+        per_run = [kinds.get(kind, {'sent': 0, '5xx': 0, 'no_response': 0}) for kinds in by_kind]
+        if any(r['sent'] for r in per_run):
+            lines.append(row(kind, per_run))
+    return lines
+
+
+def peak_text(key, value):
+    if value is None:
+        return '-'
+    return str(round(value)) if key in COUNT_PEAK_KEYS else f'{value:g}'
 
 
 def sold_out_text(run):
