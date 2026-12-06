@@ -1025,7 +1025,7 @@ def render_markdown(args, preset, label, runs, env):
     for run in runs:
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
-                     f'{run.get("k6_memory_max_mb", 0):.0f}MB | {run.get("shutdown_seconds")}초 |')
+                     f'{run.get("k6_memory_max_mb", 0):.0f}MB | {shutdown_text(run)} |')
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
@@ -1156,6 +1156,13 @@ def invariant_verdict(runs):
     if uncounted:
         return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + ')'
     return f'지킴(무효가 아닌 {len(judged)}번 모두 0건)'
+
+
+def shutdown_text(run):
+    if 'shutdown_seconds' not in run:
+        return '-'
+    seconds = run['shutdown_seconds']
+    return f'{SHUTDOWN_LIMIT_SECONDS}초 넘음' if seconds is None else f'{seconds}초'
 
 
 def sold_out_text(run):

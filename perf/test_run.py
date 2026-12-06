@@ -557,7 +557,13 @@ class EnvironmentTest(unittest.TestCase):
                      'started_at': 's', 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1'}]
             text = run.render_markdown(args, preset, 'baseline', runs, env)
             self.assertIn('- 장비: 확인 못 함, ', text)
-            self.assertNotIn('None', text.replace('| None초 |', ''))
+            self.assertNotIn('None', text)
+
+    def test_shutdown_over_limit_is_written_out(self):
+        """정상 종료가 제한 시간을 넘은 반복은 None이 아니라 넘었다고 적는다"""
+        self.assertEqual('60초 넘음', run.shutdown_text({'shutdown_seconds': None}))
+        self.assertEqual('3.2초', run.shutdown_text({'shutdown_seconds': 3.2}))
+        self.assertEqual('-', run.shutdown_text({}))
 
     def test_sysctl_not_called_off_macos(self):
         """macOS가 아니면 sysctl을 부르지 않는다"""
