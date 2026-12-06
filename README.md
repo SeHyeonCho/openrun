@@ -34,7 +34,7 @@ OpenRun이 지키려는 것은 입금 대기부터 환불까지 좌석과 돈의
 - 판매 시작 전과 판매 마감 뒤의 선점은 거부한다
 - 주문 링크로 주문 화면과 QR을 열고, 예매확인에서 내 주문을 모아 본다
 
-근거는 동시성 테스트다. 여러 구매자가 같은 좌석이나 남은 자유석을 동시에 선점할 때, 취소나 기한 만료와 다른 구매자의 선점이 겹칠 때, 판매 마감 직전에 자유석 선점이 몰릴 때 모두 한 좌석은 한 주문에만 잡혔다(초과 판매 0건). 같은 구매자가 동시에 선점해도 1인 최대 좌석 수를 넘지 않았고, 같은 선점 요청이 동시에 와도 주문은 하나만 생겼다. 처리량과 응답 시간은 아직 재지 않았고, 전략 비교 단계(P1)에서 아래 목표 수치로 부하 테스트를 해서 적는다.
+근거는 동시성 테스트다. 여러 구매자가 같은 좌석이나 남은 자유석을 동시에 선점할 때, 취소나 기한 만료와 다른 구매자의 선점이 겹칠 때, 판매 마감 직전에 자유석 선점이 몰릴 때 모두 한 좌석은 한 주문에만 잡혔다(초과 판매 0건). 같은 구매자가 동시에 선점해도 1인 최대 좌석 수를 넘지 않았고, 같은 선점 요청이 동시에 와도 주문은 하나만 생겼다. 전략 비교 단계(P1)에서 지금 방식(지정석은 좌석 ID 순 `FOR UPDATE`, 자유석은 `FOR UPDATE SKIP LOCKED`)부터 아래 목표 수치로 부하를 쟀다. 기준 부하에서는 3번 모두 응답 시간과 실패 비율 판정 기준을 지켰고 확정 중복(초과 판매)은 0건이었다. 스트레스 부하에서는 3번 모두 서버 실패였다. 서버 지표로 본 먼저 찬 자원(Tomcat 연결 수와 스레드, 커넥션 풀)과 반복마다의 차이는 [부하 측정 명세](docs/perf/load-test.md) 6.1절에 있다. 노트북 한 대에서 k6와 서버를 함께 돌린 합성 부하라, 실제 서버 성능이 아니라 좌석 잠금 전략끼리 비교하는 기준점이다. 수치는 [측정 결과](docs/perf/results/)와 명세 6절에 있고, README에는 P1을 닫을 때 옮긴다.
 
 ## 📏 목표 수치
 
@@ -58,6 +58,7 @@ OpenRun이 지키려는 것은 입금 대기부터 환불까지 좌석과 돈의
 - DB: MySQL 8.4, Flyway
 - 구매자 화면: TypeScript, React, Vite, React Query. 서버 없이도 MSW 목 API로 띄운다
 - 테스트: JUnit, Testcontainers(MySQL), Vitest
+- 부하 측정과 서버 지표: k6, Prometheus, Grafana(액추에이터·Micrometer, MySQL은 mysqld-exporter)
 - 빌드와 로컬 인프라: Gradle, Docker Compose
 
 ## 🚀 로컬 실행
@@ -81,7 +82,7 @@ VITE_API_MOCK=false npm run dev   # http://localhost:5173, 위 서버에 붙는�
 - `.env`는 필수다. 없으면 앱이 시작 단계에서 실패한다.
 - 카카오 앱 키는 Kakao Developers에서 앱을 만들고 카카오 로그인을 켠 뒤 받는다. 동의 항목은 닉네임만 쓰고, Redirect URI에 `http://localhost:8080/login/oauth2/code/kakao`를 등록한다. 구매자 화면 개발 서버(`frontend/`)를 거쳐 로그인하려면 `http://localhost:5173/login/oauth2/code/kakao`도 등록한다. 키가 비어 있으면 앱이 시작 단계에서 실패한다.
 - IDE에서 실행하려면 실행 구성의 Active profiles에 `local`을 지정한다. (또는 VM 옵션 `-Dspring.profiles.active=local`) 로컬 프로필은 판매 기간 안이고 살 수 있는 좌석이 남은 회차가 없으면 시작할 때 샘플 공연과 회차를 만든다. 부하 측정용 공연은 세지 않는다.
-- 부하 측정은 `./gradlew bootRun --args='--spring.profiles.active=local,loadtest'`로 띄운다. 측정 전용 프로필(`loadtest`)은 측정용 로그인과 측정 데이터 준비 API를 켜고, 운영 프로필과 함께 켜면 앱이 시작되지 않는다. 측정 방법은 [부하 측정 명세](docs/perf/load-test.md)에 있다.
+- 부하 측정은 `python3 perf/run.py`가 앱을 측정 전용 프로필(`loadtest`)로 직접 띄워 잰다. 이 프로필은 측정용 로그인과 측정 데이터 준비 API를 켜고, 운영 프로필과 함께 켜면 앱이 시작되지 않는다. 실행 방법은 [perf/README.md](perf/README.md), 측정 방법은 [부하 측정 명세](docs/perf/load-test.md)에 있다.
 - DB는 Docker로 띄우고, 애플리케이션은 Docker 밖에서 실행한다.
 - 구매자 화면은 `npm run dev`만 쓰면 서버 없이 목 API로 뜬다. Node 버전과 목 API 시나리오는 [frontend/README.md](frontend/README.md)에 있다.
 - 테스트: `./gradlew test`는 Testcontainers로 MySQL을 띄우므로 Docker만 켜져 있으면 되고 `.env`는 필요 없다. 화면 테스트는 `frontend/`에서 `npm test`.
@@ -93,6 +94,9 @@ VITE_API_MOCK=false npm run dev   # http://localhost:5173, 위 서버에 붙는�
 - [제품 요구사항](docs/product/prd.md): 누구를 위해 무엇을 만드는지, 기능이 어느 단계에 들어가는지
 - [좌석 예매 흐름 기능 명세](docs/spec/booking-flow.md): 선점, 확정, 취소, 만료, 판매 기간 규칙
 - [좌석 예매 API 명세](docs/spec/booking-api.md): 구매자 화면과 서버 사이의 계약
+- [부하 측정 명세](docs/perf/load-test.md): 부하 모형, 시나리오, 판정 기준, 측정 전 예측과 결과
+  - [측정 결과](docs/perf/results/): 측정마다 남긴 결과 요약(환경, 판정, 지표, 서버 지표)
+  - [측정 실행 방법](perf/README.md): 측정 도구와 서버 지표 대시보드를 쓰는 법
 - 결정 기록(ADR): 고른 방식과 이유, 버린 대안을 함께 적는다
   - [0001. 구매자 로그인 방식](docs/adr/0001-구매자-로그인-방식.md)
   - [0002. 자유석 재고와 입장번호 배정](docs/adr/0002-자유석-재고와-입장번호-배정.md)
