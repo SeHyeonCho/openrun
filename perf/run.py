@@ -162,6 +162,7 @@ def main():
         sys.exit('경계 탐색은 --r, 민감도는 --r와 --w가 필요하다')
     require_java()
     require_mysql()
+    env = environment() if args.record else None
     jar = build_jar()
     label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
     runs = []
@@ -169,7 +170,7 @@ def main():
         print(f'== {label} {args.seat_type} {n}/{args.repeat}', flush=True)
         runs.append(run_once(args, preset, jar, label, n))
     if args.record:
-        write_results(args, preset, label, runs)
+        write_results(args, preset, label, runs, env)
     print(json.dumps([summary_line(run) for run in runs], ensure_ascii=False, indent=2))
 
 
@@ -902,45 +903,100 @@ def parse_time(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
+UNKNOWN = '확인 못 함'
+
+
+def command_output(command):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except OSError:
+        return ''
+    return result.stdout.strip() or result.stderr.strip()
+
+
+def sysctl_value(key):
+    """macOS sysctl 값. macOS가 아니거나 읽지 못하면 None."""
+    if platform.system() != 'Darwin':
+        return None
+    try:
+        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True)
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def cpu_model():
+    """macOS는 sysctl, Linux는 /proc/cpuinfo의 model name(Arm은 Hardware·Model)에서 읽는다."""
+    if platform.system() == 'Darwin':
+        return sysctl_value('machdep.cpu.brand_string')
+    try:
+        with open('/proc/cpuinfo') as f:
+            found = {}
+            for line in f:
+                key, _, value = line.partition(':')
+                if value.strip():
+                    found.setdefault(key.strip(), value.strip())
+    except OSError:
+        return None
+    return found.get('model name') or found.get('Hardware') or found.get('Model')
+
+
+def memory_gb():
+    try:
+        return round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024 ** 3)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def as_int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
 def environment():
-    def run(command):
-        try:
-            result = subprocess.run(command, capture_output=True, text=True)
-        except OSError:
-            return ''
-        return (result.stdout.strip() or result.stderr.strip())
+    """부하 측정 명세 4절의 기록할 환경. 측정을 시작하기 전에 한 번 읽어, 읽는 데 실패하면 측정 전에 드러나게 한다.
+    장비 값은 읽지 못하면 None으로 두고 결과 요약에 "확인 못 함"으로 적는다."""
     mysql_settings = mysql('SELECT VERSION(), @@innodb_lock_wait_timeout, @@innodb_buffer_pool_size')[0]
-    flags = run([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
+    flags = command_output([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
     heap = re.search(r'\bMaxHeapSize\s*=\s*(\d+)', flags)
-    docker = run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
+    docker = command_output(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
+    docker_memory = as_int(docker[1]) if len(docker) == 2 else None
+    java = command_output([java_command(), '-version']).splitlines()
     return {
-        'cpu': run(['sysctl', '-n', 'machdep.cpu.brand_string']),
+        'cpu': cpu_model(),
         'cores': os.cpu_count(),
-        'performance_cores': run(['sysctl', '-n', 'hw.perflevel0.physicalcpu']),
-        'efficiency_cores': run(['sysctl', '-n', 'hw.perflevel1.physicalcpu']),
+        'performance_cores': as_int(sysctl_value('hw.perflevel0.physicalcpu')),
+        'efficiency_cores': as_int(sysctl_value('hw.perflevel1.physicalcpu')),
         'k6_and_server_same_machine': True,
         'jvm_options': JVM_OPTIONS,
         'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
         'pool_size': POOL_SIZE,
         'tomcat_threads': TOMCAT_THREADS,
-        'docker_cpus': docker[0] if len(docker) == 2 else None,
-        'docker_memory_gb': round(int(docker[1]) / 1024 ** 3, 1) if len(docker) == 2 else None,
-        'memory_gb': round(int(run(['sysctl', '-n', 'hw.memsize']) or 0) / 1024 ** 3),
+        'docker_cpus': as_int(docker[0]) if len(docker) == 2 else None,
+        'docker_memory_gb': round(docker_memory / 1024 ** 3, 1) if docker_memory else None,
+        'memory_gb': memory_gb(),
         'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
-        'java': run([java_command(), '-version']).splitlines()[0],
-        'k6': run(['k6', 'version']).split(' (')[0],
+        'java': java[0] if java else None,
+        'k6': command_output(['k6', 'version']).split(' (')[0] or None,
         'mysql': mysql_settings[0],
         'innodb_lock_wait_timeout': mysql_settings[1],
         'innodb_buffer_pool_mb': int(mysql_settings[2]) // 1024 // 1024,
     }
 
 
-def write_results(args, preset, label, runs):
+def known(value, suffix=''):
+    return UNKNOWN if value is None else f'{value}{suffix}'
+
+
+def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
     base = f'{date}-{label}-{args.seat_type.lower()}-{STRATEGY}'
+    text = render_markdown(args, preset, label, runs, env)
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
-        f.write(render_markdown(args, preset, label, runs, environment()))
+        f.write(text)
     print(f'결과: docs/perf/results/{base}.md')
 
 
@@ -954,13 +1010,15 @@ def render_markdown(args, preset, label, runs, env):
              f'- 커밋: `{runs[0]["commit"][:7]}`, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
              '상대 비교에 쓴다', '', '## 환경', '',
-             f'- 장비: {env["cpu"]}, {env["cores"]}코어{core_detail}, 메모리 {env["memory_gb"]}GB, {env["os"]}. '
+             f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
+             f'{env["os"]}. '
              'k6와 서버가 같은 장비',
-             f'- 앱: {env["java"]}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {env["max_heap_mb"]}MB), '
+             f'- 앱: {known(env["java"])}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {known(env["max_heap_mb"], "MB")}), '
              f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
-             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
+             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {known(env["docker_cpus"], "개")}·'
+             f'메모리 {known(env["docker_memory_gb"], "GB")}), '
              f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {env["k6"]}',
+             f'- k6: {known(env["k6"])}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']

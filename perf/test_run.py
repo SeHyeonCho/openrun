@@ -502,6 +502,70 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 
+CPUINFO_X86 = 'processor\t: 0\nmodel name\t: AMD EPYC 7B13\nflags\t\t: fpu\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B13\n'
+CPUINFO_ARM = 'processor\t: 0\nBogoMIPS\t: 50.00\nCPU part\t: 0xd0c\n'
+
+
+def linux_command(command):
+    """Linux에서 sysctl은 없고(앞 단계에서 걸러짐), 나머지 명령은 평소처럼 답한다."""
+    joined = ' '.join(command)
+    if 'PrintFlagsFinal' in joined:
+        return '   size_t MaxHeapSize = 2147483648 {product} {ergonomic}'
+    if command[0] == 'docker':
+        return '4 8216887296'
+    if command[0] == 'k6':
+        return 'k6 v2.4.0 (go1.24, linux/amd64)'
+    return 'openjdk version "21.0.9" 2025-10-21'
+
+
+class EnvironmentTest(unittest.TestCase):
+    """측정 환경 기록(부하 측정 명세 4절)은 macOS가 아니어도 실패하지 않고, 읽지 못한 값은 "확인 못 함"으로 남긴다."""
+
+    def setUp(self):
+        patches = [mock.patch.object(run.platform, 'system', return_value='Linux'),
+                   mock.patch.object(run.platform, 'mac_ver', return_value=('', ('', '', ''), '')),
+                   mock.patch.object(run.platform, 'release', return_value='6.8.0'),
+                   mock.patch.object(run, 'command_output', side_effect=linux_command),
+                   mock.patch.object(run, 'mysql', return_value=[['8.4.7', '50', '134217728']])]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def environment(self, cpuinfo):
+        opener = mock.mock_open(read_data=cpuinfo) if cpuinfo is not None else mock.Mock(side_effect=OSError('none'))
+        with mock.patch('builtins.open', opener):
+            return run.environment()
+
+    def test_linux_x86_reads_proc_cpuinfo(self):
+        """Linux x86은 /proc/cpuinfo의 model name을 쓰고 sysctl 값(성능·효율 코어)은 비워 둔다"""
+        env = self.environment(CPUINFO_X86)
+        self.assertEqual('AMD EPYC 7B13', env['cpu'])
+        self.assertIsNone(env['performance_cores'])
+        self.assertEqual('Linux 6.8.0', env['os'])
+        self.assertEqual(2048, env['max_heap_mb'])
+        self.assertEqual('k6 v2.4.0', env['k6'])
+        self.assertIsInstance(env['memory_gb'], int)
+
+    def test_unknown_values_rendered_as_unknown(self):
+        """CPU 이름이 없는 Arm이나 /proc/cpuinfo를 못 읽어도 결과 요약을 쓰고, 그 칸은 "확인 못 함"이다"""
+        for cpuinfo in [CPUINFO_ARM, None]:
+            env = self.environment(cpuinfo)
+            self.assertIsNone(env['cpu'])
+            args = mock.Mock(seat_type='RESERVED')
+            preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+            runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234',
+                     'started_at': 's', 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1'}]
+            text = run.render_markdown(args, preset, 'baseline', runs, env)
+            self.assertIn('- 장비: 확인 못 함, ', text)
+            self.assertNotIn('None', text.replace('| None초 |', ''))
+
+    def test_sysctl_not_called_off_macos(self):
+        """macOS가 아니면 sysctl을 부르지 않는다"""
+        with mock.patch.object(run.subprocess, 'run') as called:
+            self.assertIsNone(run.sysctl_value('hw.memsize'))
+        called.assert_not_called()
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:
