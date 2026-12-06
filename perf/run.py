@@ -259,7 +259,8 @@ def run_once(args, preset, jar, label, n):
     sessions = round(preset['seats'] * preset['r'] * preset['b'])
     if preset.get('buyers_override'):
         sessions = max(buyers, round(buyers * preset['b']))
-    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'commit': git_head(), 'seats': preset['seats'],
+    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'commit': git_head(), 'branch': git_branch(),
+           'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
@@ -1019,7 +1020,7 @@ def render_markdown(args, preset, label, runs, env):
     lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
-             f'- 커밋: `{runs[0]["commit"][:7]}`, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
+             f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
              '상대 비교에 쓴다', '', '## 환경', '',
              f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
@@ -1247,6 +1248,34 @@ def load_json(path):
             return json.load(f)
     except ValueError:
         return None
+
+
+def code_text(runs):
+    """측정한 코드를 main에서 다시 찾는 단서. squash merge 뒤 브랜치 커밋은 main 이력에 없고 PR에서만 열리므로,
+    브랜치 이름의 이슈 번호로 그 이슈를 닫은 PR을 찾게 한다."""
+    commits = sorted({run['commit'][:7] for run in runs})
+    text = ', '.join(f'`{commit}`' for commit in commits)
+    branch = runs[0].get('branch')
+    if branch:
+        issue = re.match(r'[a-z]+/(\d+)-', branch)
+        text += f'(브랜치 `{branch}`' + (f', 이슈 #{issue.group(1)} 를 닫은 PR에서 열린다' if issue else '') + ')'
+    dirty = [run['n'] for run in runs if run.get('dirty')]
+    if dirty:
+        text += '. 커밋하지 않은 변경이 있는 작업 트리에서 잰 반복: ' + ', '.join(str(n) for n in dirty)
+    return text
+
+
+def git_branch():
+    branch = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=ROOT, capture_output=True,
+                            text=True).stdout.strip()
+    return None if branch in ('', 'HEAD') else branch
+
+
+def git_dirty():
+    """측정 결과 요약(docs/perf/results)은 같은 작업에서 앞서 쓴 결과라 빼고 본다."""
+    out = subprocess.run(['git', 'status', '--porcelain', '--', '.', ':(exclude)docs/perf/results'], cwd=ROOT,
+                         capture_output=True, text=True).stdout
+    return bool(out.strip())
 
 
 def git_head():

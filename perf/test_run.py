@@ -648,6 +648,26 @@ class PeakTextTest(unittest.TestCase):
         self.assertEqual('-', run.peak_text('app_cpu', None))
 
 
+class CodeTextTest(unittest.TestCase):
+    """결과 요약만 보고 측정한 코드를 main에서 찾을 수 있게 브랜치·이슈와 작업 트리 상태를 적는다."""
+
+    def test_branch_issue_and_dirty_runs(self):
+        """브랜치 이름의 이슈 번호를 적고, 커밋하지 않은 변경이 있던 반복을 밝힌다"""
+        runs = [{'n': 1, 'commit': 'abcdef123', 'branch': 'test/92-invariant-checks', 'dirty': False},
+                {'n': 2, 'commit': 'abcdef123', 'branch': 'test/92-invariant-checks', 'dirty': True}]
+        self.assertEqual('`abcdef1`(브랜치 `test/92-invariant-checks`, 이슈 #92 를 닫은 PR에서 열린다). '
+                         '커밋하지 않은 변경이 있는 작업 트리에서 잰 반복: 2', run.code_text(runs))
+
+    def test_commits_differ_between_runs(self):
+        """반복 사이에 커밋이 바뀌면 모두 적는다"""
+        runs = [{'n': 1, 'commit': 'bbbbbbb1', 'branch': 'main'}, {'n': 2, 'commit': 'aaaaaaa1', 'branch': 'main'}]
+        self.assertEqual('`aaaaaaa`, `bbbbbbb`(브랜치 `main`)', run.code_text(runs))
+
+    def test_old_runs_without_branch(self):
+        """브랜치를 기록하지 않은 예전 반복은 커밋만 적는다"""
+        self.assertEqual('`abcdef1`', run.code_text([{'n': 1, 'commit': 'abcdef123'}]))
+
+
 CPUINFO_X86 = 'processor\t: 0\nmodel name\t: AMD EPYC 7B13\nflags\t\t: fpu\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B13\n'
 CPUINFO_ARM = 'processor\t: 0\nBogoMIPS\t: 50.00\nCPU part\t: 0xd0c\n'
 
