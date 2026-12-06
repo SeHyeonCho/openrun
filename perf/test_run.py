@@ -18,7 +18,7 @@ FULL_SETUP = {'dataset': {'showtimeId': 1}, 'rushStart': 1_000, 'rushEnd': 61_00
 
 
 def new_run(server_failures=()):
-    return {'sessions': 6, 'k6_cpu_max_ratio': 0.1, 'invalid': [], 'server_failures': list(server_failures),
+    return {'id': 'run-1', 'sessions': 6, 'k6_cpu_max_ratio': 0.1, 'invalid': [], 'server_failures': list(server_failures),
             'aggregated_at': '2026-12-03T00:00:00+00:00'}
 
 
@@ -27,10 +27,11 @@ def summary_with(setup):
 
 
 class JudgeSummaryTest(unittest.TestCase):
-    """k6 요약으로 무효를 판정하고 확정 중복을 센다(부하 측정 명세 4절)."""
+    """k6 요약으로 무효를 판정하고 세 불변식을 센다(부하 측정 명세 4절)."""
 
     def setUp(self):
         patches = [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
+                   mock.patch.object(run, 'invariant_counts', return_value=(0, 0)),
                    mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
                    mock.patch.object(run, 'record_rush_window',
                                      side_effect=lambda r, *a: r.__setitem__('rush_start', 'recorded'))]
@@ -44,17 +45,20 @@ class JudgeSummaryTest(unittest.TestCase):
         return result, run.final_verdict(result)
 
     def test_ok_when_dataset_and_rush_exist(self):
-        """측정 데이터와 러시 시각이 모두 있으면 확정 중복을 세고 ok다"""
+        """측정 데이터와 러시 시각이 모두 있으면 세 불변식을 세고 ok다"""
         result, verdict = self.judge(summary_with(FULL_SETUP))
         self.assertEqual('ok', verdict)
         self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertEqual(0, result['hold_overlaps'])
+        self.assertEqual(0, result['buyers_over_limit'])
         self.assertEqual('recorded', result['rush_start'])
 
     def test_invalid_without_showtime_even_with_rush(self):
-        """공연 ID가 없으면 러시 시각이 있어도 확정 중복을 세지 못해 무효다"""
+        """공연 ID가 없으면 러시 시각이 있어도 불변식을 세지 못해 무효다"""
         result, verdict = self.judge(summary_with({'dataset': {}, 'rushStart': 1_000, 'rushEnd': 61_000}))
         self.assertEqual('invalid', verdict)
         self.assertNotIn('confirmed_duplicates', result)
+        self.assertNotIn('hold_overlaps', result)
         self.assertEqual('recorded', result['rush_start'])
 
     def test_server_failure_wins_over_missing_showtime(self):
@@ -393,6 +397,109 @@ class StopK6WithAppTest(unittest.TestCase):
         running.kill.assert_called_once()
         running.wait.assert_called_once()
         finished.kill.assert_not_called()
+
+
+AGGREGATED = run.parse_time('2026-12-07 10:10:00')
+
+
+def order_seat(order_id, buyer_id, status, created, seat_id, updated='2026-12-07 10:09:00', held='2026-12-07 10:02:00'):
+    return [str(order_id), str(buyer_id), status, f'2026-12-07 {created}', updated, held, str(seat_id)]
+
+
+class InvariantCountTest(unittest.TestCase):
+    """보유 구간(부하 측정 명세 5.1절)으로 선점 중첩과 1인 한도 초과를 센다."""
+
+    def count(self, rows, limit=4):
+        return run.count_invariant_violations(rows, AGGREGATED, limit)
+
+    def test_overlapping_holds_on_same_seat(self):
+        """기한 안 선점과 확정이 같은 좌석을 함께 잡고 있으면 선점 중첩 한 건이다"""
+        rows = [order_seat(1, 10, 'HELD', '10:00:00', 7, held='2026-12-07 10:05:00'),
+                order_seat(2, 11, 'CONFIRMED', '10:01:00', 7)]
+        self.assertEqual((1, 0), self.count(rows))
+
+    def test_overlap_counts_pairs(self):
+        """한 좌석을 세 주문이 함께 잡으면 겹친 쌍 세 건이다"""
+        rows = [order_seat(n, 10 + n, 'CONFIRMED', f'10:0{n}:00', 7) for n in range(1, 4)]
+        self.assertEqual((3, 0), self.count(rows))
+
+    def test_buyer_over_limit(self):
+        """한 구매자가 같은 시각에 다섯 좌석(한도 4)을 가지면 그 구매자 한 명이 한도 초과다"""
+        rows = ([order_seat(1, 10, 'CONFIRMED', '10:00:00', seat) for seat in [1, 2, 3]]
+                + [order_seat(2, 10, 'HELD', '10:01:00', seat, held='2026-12-07 10:03:00') for seat in [4, 5]])
+        self.assertEqual((0, 1), self.count(rows))
+
+    def test_buyer_at_limit_is_fine(self):
+        """같은 시각에 가진 좌석이 한도와 같으면 초과가 아니다"""
+        rows = [order_seat(1, 10, 'CONFIRMED', '10:00:00', seat) for seat in [1, 2, 3, 4]]
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_expired_hold_ends_at_held_until(self):
+        """만료된 선점은 updated_at이 늦어도 기한에서 끝나, 기한 뒤 같은 좌석의 선점과 겹치지 않는다"""
+        rows = [order_seat(1, 10, 'EXPIRED', '10:00:00', 7, updated='2026-12-07 10:04:00', held='2026-12-07 10:02:00'),
+                order_seat(2, 11, 'CONFIRMED', '10:02:30', 7)]
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_cancelled_hold_ends_at_updated_at(self):
+        """취소한 선점은 updated_at에서 끝나, 그 뒤 같은 좌석과 같은 구매자의 선점이 겹치지 않는다"""
+        rows = ([order_seat(1, 10, 'CANCELLED', '10:00:00', seat, updated='2026-12-07 10:00:30',
+                            held='2026-12-07 10:02:00') for seat in [1, 2, 3, 4]]
+                + [order_seat(2, 10, 'CONFIRMED', '10:01:00', seat) for seat in [1, 2, 3, 4]])
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_touching_spans_do_not_overlap(self):
+        """한 구간이 끝나는 시각에 다른 구간이 시작하면 좌석도 구매자 한도도 겹치지 않는다"""
+        rows = ([order_seat(1, 10, 'EXPIRED', '10:00:00', seat, held='2026-12-07 10:02:00') for seat in [1, 2, 3]]
+                + [order_seat(2, 10, 'CONFIRMED', '10:02:00', seat) for seat in [3, 4, 5]])
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_hold_still_valid_runs_to_aggregation(self):
+        """기한이 집계 시각 뒤인 선점은 집계 시각까지 잡고 있는 것으로 센다"""
+        rows = [order_seat(1, 10, 'HELD', '10:09:00', 7, held='2026-12-07 10:11:00'),
+                order_seat(2, 11, 'HELD', '10:09:30', 7, held='2026-12-07 10:11:30')]
+        self.assertEqual((1, 0), self.count(rows))
+
+    def test_no_orders(self):
+        """주문이 없으면 0건이다"""
+        self.assertEqual((0, 0), self.count([]))
+
+    def test_rows_saved_for_recount(self):
+        """측정마다 데이터를 지우므로 센 주문·좌석 행을 측정 폴더에 남긴다"""
+        rows = [order_seat(1, 10, 'CONFIRMED', '10:00:00', 7)]
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
+            self.assertEqual((0, 0), run.invariant_counts(1, '2026-12-07T10:10:00+00:00', run_dir))
+            with open(os.path.join(run_dir, 'order_seats.tsv')) as f:
+                lines = f.read().splitlines()
+        self.assertEqual('\t'.join(run.ORDER_SEAT_COLUMNS), lines[0])
+        self.assertEqual('\t'.join(rows[0]), lines[1])
+
+
+class InvariantVerdictTest(unittest.TestCase):
+    """결과 요약의 불변식 3번 판정(부하 측정 명세 5.2절)."""
+
+    def runs(self, *counts, verdicts=None):
+        verdicts = verdicts or ['ok'] * len(counts)
+        return [dict(zip(run.INVARIANTS, c), n=n, verdict=v) for n, (c, v) in enumerate(zip(counts, verdicts), 1)]
+
+    def test_kept_when_all_zero(self):
+        """무효가 아닌 반복이 모두 0건이면 지킨 것이다"""
+        self.assertTrue(run.invariant_verdict(self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0))).startswith('지킴'))
+
+    def test_broken_by_any_invariant(self):
+        """한 반복에서 하나라도 한 건이 있으면 어긴 것이다. 서버 실패한 반복도 본다"""
+        runs = self.runs((0, 0, 0), (0, 1, 0), (0, 0, 2), verdicts=['ok', 'server_failure', 'ok'])
+        self.assertEqual('어김(반복 2, 3)', run.invariant_verdict(runs))
+
+    def test_invalid_runs_are_not_judged(self):
+        """무효인 반복의 건수는 판정에 넣지 않는다"""
+        runs = self.runs((0, 0, 0), (1, 0, 0), verdicts=['ok', 'invalid'])
+        self.assertTrue(run.invariant_verdict(runs).startswith('지킴'))
+
+    def test_uncounted_run_is_not_kept(self):
+        """세지 못한 반복이 있으면 지켰다고 하지 않는다"""
+        runs = self.runs((0, 0, 0), (0, None, 0))
+        self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):

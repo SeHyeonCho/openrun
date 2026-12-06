@@ -2,7 +2,8 @@
 
 순서(부하 측정 명세 2.3절): 앱을 측정 전용 프로필로 새로 띄운다 → k6(perf/k6/hold-session.js)가 측정 데이터를
 준비하고 부하를 넣는다 → 측정 끝 뒤 앱에 종료 신호를 보내 정상 종료를 기다린다 → 앱이 끝난 시각(집계 시각)에
-DB로 확정 중복과 매진 시간을 센다 → 서버 실패·무효를 판정하고(4절) 결과를 남긴다(7절).
+DB로 세 불변식(확정 중복, 선점 중첩, 1인 한도 초과)과 매진 시간을 센다 → 서버 실패·무효를 판정하고(4절)
+결과를 남긴다(7절).
 
 예: python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3
 """
@@ -309,7 +310,7 @@ def run_once(args, preset, jar, label, n):
 
 
 def judge_summary(run, summary, preset):
-    """k6 요약으로 무효를 판정하고 확정 중복·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
+    """k6 요약으로 무효를 판정하고 세 불변식·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
     러시 시각은 따로 본다. 어느 하나라도 없으면 측정 준비가 명세대로 되지 않은 것이라 무효다."""
     if not summary:
         run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
@@ -321,11 +322,13 @@ def judge_summary(run, summary, preset):
     if showtime_id:
         run['showtime_id'] = showtime_id
         run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
+        run['hold_overlaps'], run['buyers_over_limit'] = invariant_counts(
+            showtime_id, run['aggregated_at'], os.path.join(OUT_DIR, run['id']))
         if has_rush:
             run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
                                                        run['aggregated_at'])
     else:
-        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 확정 중복을 세지 못했다(측정 데이터 준비 실패)')
+        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 불변식을 세지 못했다(측정 데이터 준비 실패)')
     if has_rush:
         record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
     else:
@@ -813,6 +816,60 @@ def confirmed_duplicates(showtime_id):
     return int(rows[0][0])
 
 
+def hold_end(status, updated_at, held_until, aggregated):
+    """부하 측정 명세 5.1절의 보유 구간이 끝나는 시각. 확정은 집계 시각, 취소는 updated_at(취소 뒤 고치지 않음),
+    만료와 선점은 기한(기한 안 선점은 집계 시각)이다."""
+    if status == 'CONFIRMED':
+        return aggregated
+    if status == 'CANCELLED':
+        return parse_time(updated_at)
+    return min(parse_time(held_until), aggregated)
+
+
+ORDER_SEAT_COLUMNS = ['order_id', 'buyer_id', 'status', 'created_at', 'updated_at', 'held_until', 'seat_id']
+
+
+def invariant_counts(showtime_id, aggregated_at, run_dir):
+    """선점 중첩 건수와 1인 한도를 넘은 구매자 수. 측정마다 측정 데이터를 지우므로 주문·좌석 행을
+    run_dir/order_seats.tsv로 남겨, 세는 방식을 바꿨을 때 다시 셀 수 있게 한다."""
+    rows = mysql(f"""
+        SELECT o.id, o.buyer_id, o.status, o.created_at, o.updated_at, o.held_until, os.seat_id
+        FROM orders o JOIN order_seat os ON os.order_id = o.id
+        WHERE o.showtime_id = {int(showtime_id)}""")
+    limit = int(mysql(f'SELECT max_seats_per_user FROM showtime WHERE id = {int(showtime_id)}')[0][0])
+    with open(os.path.join(run_dir, 'order_seats.tsv'), 'w') as f:
+        f.write('\t'.join(ORDER_SEAT_COLUMNS) + '\n')
+        f.writelines('\t'.join(row) + '\n' for row in rows)
+    return count_invariant_violations(rows, parse_time(aggregated_at), limit)
+
+
+def count_invariant_violations(rows, aggregated, limit):
+    """rows는 ORDER_SEAT_COLUMNS 순서의 (주문, 구매자, 상태, created_at, updated_at, held_until, 좌석)이다.
+    선점 중첩은 같은 좌석에서 보유 구간이 겹친 주문 쌍의 수, 1인 한도 초과는 같은 시각에 가진 좌석 수가
+    한도를 넘은 적이 있는 구매자 수다. 한 구간이 끝나는 시각에 다른 구간이 시작하면 겹치지 않는다."""
+    by_seat, by_buyer = {}, {}
+    for order_id, buyer_id, status, created_at, updated_at, held_until, seat_id in rows:
+        span = (parse_time(created_at), hold_end(status, updated_at, held_until, aggregated))
+        by_seat.setdefault(seat_id, []).append(span)
+        orders = by_buyer.setdefault(buyer_id, {})
+        orders[order_id] = (span, orders.get(order_id, (span, 0))[1] + 1)
+    overlaps = sum(1 for spans in by_seat.values() for i, a in enumerate(spans) for b in spans[i + 1:]
+                   if a[0] < b[1] and b[0] < a[1])
+    over_limit = sum(1 for orders in by_buyer.values() if peak_held(orders.values()) > limit)
+    return overlaps, over_limit
+
+
+def peak_held(spans_with_counts):
+    """((시작, 끝), 좌석 수) 목록에서 같은 시각에 잡혀 있던 좌석 수의 최댓값. 같은 시각이면 끝을 먼저 센다."""
+    events = sorted([(start, count) for (start, _), count in spans_with_counts]
+                    + [(end, -count) for (_, end), count in spans_with_counts])
+    held = peak = 0
+    for _, delta in events:
+        held += delta
+        peak = max(peak, held)
+    return peak
+
+
 def sold_out_seconds(showtime_id, seats, rush_start_ms, aggregated_at):
     """부하 측정 명세 5.1절의 보유 구간으로 셌을 때 잡혀 있는 좌석이 처음 S석이 된 시각(러시 시작 기준)."""
     rows = mysql(f"""
@@ -823,13 +880,7 @@ def sold_out_seconds(showtime_id, seats, rush_start_ms, aggregated_at):
     aggregated = parse_time(aggregated_at)
     events = []
     for status, created, updated, held_until, count in rows:
-        start, held = parse_time(created), parse_time(held_until)
-        if status == 'CONFIRMED':
-            end = aggregated
-        elif status == 'CANCELLED':
-            end = parse_time(updated)
-        else:
-            end = min(held, aggregated)
+        start, end = parse_time(created), hold_end(status, updated, held_until, aggregated)
         events.append((start, int(count)))
         events.append((end, -int(count)))
     held_now = 0
@@ -944,8 +995,10 @@ def render_markdown(args, preset, label, runs, env):
                   f'| 실제 부하: 소진 뒤 조회 RPS | {spread([x["actual_load"]["after_read_rps"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 선점 요청/초 | {spread([x["actual_load"]["after_hold_per_second"] for x in m], 2)} |',
                   f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |',
-                  f'| 확정 중복 | {", ".join(str(run.get("confirmed_duplicates")) for run in runs)} (반복마다) |',
-                  '| 선점 중첩·1인 한도 초과 | 불변식 점검기 이슈에서 보유 구간으로 다시 센다 |']
+                  f'| 확정 중복 | {per_run(runs, "confirmed_duplicates")} (반복마다) |',
+                  f'| 선점 중첩(겹친 주문 쌍) | {per_run(runs, "hold_overlaps")} (반복마다) |',
+                  f'| 1인 한도 초과(구매자 수) | {per_run(runs, "buyers_over_limit")} (반복마다) |',
+                  f'| 불변식 3번 판정 | {invariant_verdict(runs)} |']
         lines += ['', '| 선점 결과 | 건수(중앙값) |', '|---|---|']
         for result in ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']:
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
@@ -1026,6 +1079,27 @@ def collection_status(run):
     return '수집' if coverage is None else f'수집({coverage[0]}/{coverage[1]})'
 
 
+INVARIANTS = ['confirmed_duplicates', 'hold_overlaps', 'buyers_over_limit']
+
+
+def per_run(runs, key):
+    return ', '.join('-' if run.get(key) is None else str(run[key]) for run in runs)
+
+
+def invariant_verdict(runs):
+    """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 반복에서 세 불변식이 한 건이라도 있으면 어긴 것이다."""
+    judged = [run for run in runs if run['verdict'] != 'invalid']
+    if not judged:
+        return '무효가 아닌 반복이 없어 판정하지 않는다'
+    broken = [run['n'] for run in judged if any(run.get(key) for key in INVARIANTS)]
+    if broken:
+        return '어김(반복 ' + ', '.join(str(n) for n in broken) + ')'
+    uncounted = [run['n'] for run in judged if any(run.get(key) is None for key in INVARIANTS)]
+    if uncounted:
+        return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + ')'
+    return f'지킴(무효가 아닌 {len(judged)}번 모두 0건)'
+
+
 def sold_out_text(run):
     seconds = run.get('sold_out_seconds')
     return '매진 안 됨' if seconds is None else str(seconds)
@@ -1036,7 +1110,8 @@ def summary_line(run):
     hold = (m.get('durations_ms') or {}).get('hold') or {}
     return {'run': run['id'], 'verdict': run['verdict'], 'server_failures': run['server_failures'],
             'invalid': run['invalid'], 'hold_p99_ms': hold.get('p(99)'), 'failure_ratio': m.get('failure_ratio'),
-            'confirmed_duplicates': run.get('confirmed_duplicates'), 'sold_out_seconds': run.get('sold_out_seconds')}
+            'confirmed_duplicates': run.get('confirmed_duplicates'), 'hold_overlaps': run.get('hold_overlaps'),
+            'buyers_over_limit': run.get('buyers_over_limit'), 'sold_out_seconds': run.get('sold_out_seconds')}
 
 
 def load_json(path):
