@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -78,6 +79,36 @@ class JudgeSummaryTest(unittest.TestCase):
         """k6 요약이 없으면 무효다"""
         _, verdict = self.judge(None)
         self.assertEqual('invalid', verdict)
+
+
+class LoadTestTokenTest(unittest.TestCase):
+    """측정 전용 API 접근 키는 측정마다 만들고, 앱에는 명령 인자가 아니라 환경변수로 넘긴다."""
+
+    def test_generated_when_absent(self):
+        """LOADTEST_TOKEN이 없으면 앱이 받아들이는 길이(32자 이상)의 키를 측정마다 새로 만든다"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('LOADTEST_TOKEN', None)
+            first, second = run.loadtest_token(), run.loadtest_token()
+        self.assertGreaterEqual(len(first), 32)
+        self.assertNotEqual(first, second)
+
+    def test_given_token_is_used(self):
+        """LOADTEST_TOKEN이 있으면 그 값을 쓴다(원격 서버를 잴 때)"""
+        with mock.patch.dict(os.environ, {'LOADTEST_TOKEN': 'given-token'}):
+            self.assertEqual('given-token', run.loadtest_token())
+
+    def test_app_gets_token_only_through_environment(self):
+        """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
+        app = mock.Mock()
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized):
+            run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+        command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
+        self.assertEqual('secret-token-0123456789abcdef0123', kwargs['env']['LOADTEST_TOKEN'])
+        self.assertFalse(any('secret-token' in part for part in command))
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):

@@ -6,6 +6,8 @@ import exec from 'k6/execution';
 import { Counter } from 'k6/metrics';
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const LOADTEST_TOKEN = __ENV.LOADTEST_TOKEN;
+const LOADTEST_TOKEN_HEADER = 'X-Loadtest-Token';
 const SEAT_TYPE = __ENV.SEAT_TYPE;
 const ROWS = Number(__ENV.ROWS || 0);
 const COLUMNS = Number(__ENV.COLUMNS || 0);
@@ -82,6 +84,9 @@ export const options = {
 };
 
 export function setup() {
+    if (!LOADTEST_TOKEN) {
+        exec.test.abort('LOADTEST_TOKEN이 없다. perf/run.py로 실행하거나 앱과 같은 접근 키를 넘긴다');
+    }
     const jar = new http.CookieJar();
     http.get(`${BASE_URL}/api/me`, { jar, tags: { kind: 'setup' } });
     const setupStartedAt = Date.now();
@@ -97,7 +102,7 @@ export function setup() {
     const res = http.post(`${BASE_URL}/api/loadtest/dataset`, JSON.stringify(request), {
         jar,
         timeout: '120s',
-        headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar) },
+        headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar), [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN },
         tags: { kind: 'setup' },
     });
     if (res.status !== 200) {
@@ -319,7 +324,8 @@ function login(ctx) {
     if (page.stopped || page.failed) {
         return page.stopped ? 'stopped' : 'failed';
     }
-    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }));
+    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
+        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN });
     return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
 }
 

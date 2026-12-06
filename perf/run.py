@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import resource
+import secrets
 import signal
 import statistics
 import subprocess
@@ -201,7 +202,8 @@ def run_once(args, preset, jar, label, n):
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
     require_port_free()
-    app = start_app(jar, run_dir, args.management_address)
+    token = loadtest_token()
+    app = start_app(jar, run_dir, args.management_address, token)
     try:
         k6_cmd = ['k6', 'run', '--quiet',
                   '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={args.seat_type}',
@@ -211,7 +213,7 @@ def run_once(args, preset, jar, label, n):
                   '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
-                                  env=dict(os.environ, K6_CSV_TIME_FORMAT='unix_milli'))
+                                  env=dict(os.environ, K6_CSV_TIME_FORMAT='unix_milli', LOADTEST_TOKEN=token))
             monitor = Monitor(k6, app, args.k6_memory_limit_mb)
             monitor.start()
             k6.wait()
@@ -366,13 +368,19 @@ def local_iso(epoch_ms):
     return dt.datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec='seconds')
 
 
-def start_app(jar, run_dir, management_address):
+def loadtest_token():
+    """측정 전용 API 접근 키. LOADTEST_TOKEN이 있으면 그 값을, 없으면 측정마다 새로 만든다.
+    앱과 k6에 환경변수로만 넘겨 명령 인자(ps)와 결과 기록에 남지 않게 한다."""
+    return os.environ.get('LOADTEST_TOKEN') or secrets.token_urlsafe(32)
+
+
+def start_app(jar, run_dir, management_address, token):
     log = open(os.path.join(run_dir, 'app.log'), 'w')
     app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
                             f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
                             f'--server.tomcat.threads.max={TOMCAT_THREADS}',
                             f'--management.server.address={management_address}'], cwd=ROOT,
-                           stdout=log, stderr=subprocess.STDOUT)
+                           stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
     deadline = time.time() + 120
     while time.time() < deadline:
         if app.poll() is not None:
