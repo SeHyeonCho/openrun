@@ -3,6 +3,7 @@ package com.openrun.reservation.loadtest;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -106,7 +107,7 @@ class LoadTestLoginTest {
     }
 
     @Test
-    @DisplayName("측정용 로그인도 CSRF 토큰이 없으면 거부한다")
+    @DisplayName("측정용 로그인도 CSRF 토큰이 없으면 다른 API와 같은 실패 응답(Problem Details, serverTime)으로 거부한다")
     void requiresCsrfToken() throws Exception {
         Buyer buyer = buyerRepository.saveAndFlush(Buyer.registerForLoadTest("측정구매자1"));
 
@@ -115,7 +116,10 @@ class LoadTestLoginTest {
                         .content("""
                                 {"buyerId": "%s"}
                                 """.formatted(buyer.getPublicId())))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(403))
+                .andExpect(jsonPath("$.serverTime").exists());
     }
 
     private ResultActions login(String buyerId) throws Exception {
