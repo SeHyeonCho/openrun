@@ -226,7 +226,7 @@ def run_once(args, preset, jar, label, n):
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
         if monitor.app_died:
-            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(k6도 바로 멈췄다)')
+            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
     finally:
         stop_k6(k6)
         shutdown_seconds = stop_app(app)
@@ -503,8 +503,8 @@ class Monitor:
         self._thread.join()
 
     def check_app(self):
-        """앱이 끝났으면 기록하고 k6를 바로 멈춘다. 다른 프로세스가 8080을 잡으면 k6의 다음 요청이
-        접근 키를 그쪽으로 보내고, 앱이 끝난 측정은 어차피 서버 실패다."""
+        """앱이 끝났으면 기록하고 k6를 멈춘다. 1초마다 부르므로 앱이 끝난 뒤 다음 확인까지 k6가 보낸 요청은
+        막지 못하지만, 그 뒤로 다른 프로세스가 8080을 잡아도 접근 키를 더 보내지 않는다. 앱이 끝난 측정은 어차피 서버 실패다."""
         if self.app.poll() is not None and not self.app_died:
             self.app_died = True
             self.k6.kill()

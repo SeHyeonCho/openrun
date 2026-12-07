@@ -176,7 +176,7 @@ class BuildJarTest(unittest.TestCase):
 
 
 class StopK6WithAppTest(unittest.TestCase):
-    """측정 중 앱이 끝나거나 측정이 중단되면 k6를 바로 멈춰, 다른 프로세스가 포트를 잡아도 키를 더 보내지 않는다."""
+    """측정 중 앱이 끝난 것을 확인하거나 측정이 중단되면 k6를 멈춰, 그 뒤로 다른 프로세스가 포트를 잡아도 키를 더 보내지 않는다."""
 
     def test_monitor_kills_k6_when_app_dies(self):
         """모니터가 앱 종료를 보면 기록하고 k6를 한 번 멈춘다"""
