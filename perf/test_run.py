@@ -97,6 +97,15 @@ class LoadTestTokenTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'LOADTEST_TOKEN': 'given-token'}):
             self.assertEqual('given-token', run.loadtest_token())
 
+    def test_k6_environment_drops_http_debug(self):
+        """셸에 K6_HTTP_DEBUG가 켜져 있어도 k6에는 넘기지 않아, 요청 헤더(접근 키)가 k6 로그에 찍히지 않는다"""
+        with mock.patch.dict(os.environ, {'K6_HTTP_DEBUG': 'full', 'PATH': os.environ.get('PATH', '')}):
+            env = run.k6_environment('secret-token-0123456789abcdef0123')
+        self.assertNotIn('K6_HTTP_DEBUG', env)
+        self.assertEqual('secret-token-0123456789abcdef0123', env['LOADTEST_TOKEN'])
+        self.assertEqual('unix_milli', env['K6_CSV_TIME_FORMAT'])
+        self.assertIn('PATH', env)
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
         app = mock.Mock()

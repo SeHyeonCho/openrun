@@ -217,7 +217,7 @@ def run_once(args, preset, jar, label, n):
                   '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
-                                  env=dict(os.environ, K6_CSV_TIME_FORMAT='unix_milli', LOADTEST_TOKEN=token))
+                                  env=k6_environment(token))
             monitor = Monitor(k6, app, args.k6_memory_limit_mb)
             monitor.start()
             k6.wait()
@@ -376,6 +376,13 @@ def loadtest_token():
     """측정 전용 API 접근 키. LOADTEST_TOKEN이 있으면 그 값을, 없으면 측정마다 새로 만든다.
     앱과 k6에 환경변수로만 넘겨 명령 인자(ps)와 결과 기록에 남지 않게 한다."""
     return os.environ.get('LOADTEST_TOKEN') or secrets.token_urlsafe(32)
+
+
+def k6_environment(token):
+    """k6에 넘길 환경. 셸의 K6_HTTP_DEBUG는 요청 헤더(접근 키)를 k6 로그에 찍으므로 빼고 넘긴다."""
+    env = {key: value for key, value in os.environ.items() if key != 'K6_HTTP_DEBUG'}
+    env.update(K6_CSV_TIME_FORMAT='unix_milli', LOADTEST_TOKEN=token)
+    return env
 
 
 def start_app(jar, run_dir, management_address, token):
