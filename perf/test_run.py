@@ -202,20 +202,42 @@ class StopK6WithAppTest(unittest.TestCase):
         k6.kill.assert_called_once()
 
     def test_watcher_leaves_k6_while_app_runs(self):
-        """앱이 살아 있으면 k6를 건드리지 않는다"""
+        """앱이 살아 있고 8080을 듣고 있으면 k6를 건드리지 않는다"""
         k6, app = mock.Mock(), mock.Mock()
         app.poll.return_value = None
         watcher = run.AppWatcher(k6, app)
-        watcher.check()
+        with mock.patch.object(run, 'app_listening', return_value=True):
+            watcher.check()
         self.assertFalse(watcher.app_died)
+        self.assertFalse(watcher.listener_lost)
         k6.kill.assert_not_called()
+
+    def test_watcher_kills_k6_when_app_stops_listening(self):
+        """앱이 살아 있어도 8080을 더 듣지 않으면(그레이스풀 종료 중 등) k6를 한 번 멈춘다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = None
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(run, 'app_listening', return_value=False):
+            watcher.check()
+            watcher.check()
+        self.assertTrue(watcher.listener_lost)
+        k6.kill.assert_called_once()
+
+    def test_watcher_checks_right_away(self):
+        """감시는 1초를 기다리기 전에 바로 한 번 확인해, k6를 띄운 직후의 틈을 줄인다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = 1
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(watcher._stop, 'wait', return_value=True):
+            watcher._run()
+        k6.kill.assert_called_once()
 
     def test_watcher_kills_k6_when_supervision_is_lost(self):
         """앱 감시가 예외로 끝나면 앱 생존을 더 볼 수 없으므로 k6를 멈추고 이유를 남긴다"""
         k6, app = mock.Mock(), mock.Mock()
         app.poll.side_effect = OSError('poll failed')
         watcher = run.AppWatcher(k6, app)
-        with mock.patch.object(watcher._stop, 'wait', side_effect=[False, True]):
+        with mock.patch.object(watcher._stop, 'wait', return_value=True):
             watcher._run()
         k6.kill.assert_called_once()
         self.assertIn('poll failed', watcher.error)

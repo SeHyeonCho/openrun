@@ -213,11 +213,13 @@ def run_once(args, preset, jar, label, n):
         app = start_app(jar, run_dir, args.management_address, token)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
+            # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
+            require_started_app_listening(app)
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
                                   env=k6_environment(token))
             watcher = AppWatcher(k6, app)
-            monitor = Monitor(k6, args.k6_memory_limit_mb)
             watcher.start()
+            monitor = Monitor(k6, args.k6_memory_limit_mb)
             monitor.start()
             k6.wait()
             monitor.stop()
@@ -231,6 +233,8 @@ def run_once(args, preset, jar, label, n):
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
         if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
+        if watcher.listener_lost:
+            run['server_failures'].append('측정 중 앱이 8080을 더 듣지 않았다(확인한 뒤 k6도 멈췄다)')
         if watcher.error:
             run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
@@ -438,6 +442,13 @@ def wait_until_ready(app, run_dir):
     sys.exit('앱이 120초 안에 응답하지 않았다')
 
 
+def app_listening(app):
+    """띄운 앱이 아직 8080을 듣고 있는지. 그 프로세스의 소켓만 본다(측정 중 다른 프로세스를 다 훑지 않게)."""
+    out = subprocess.run(['lsof', '-a', '-p', str(app.pid), '-iTCP:8080', '-sTCP:LISTEN', '-t'],
+                         capture_output=True, text=True).stdout
+    return str(app.pid) in out.split()
+
+
 def listening_pids(port):
     out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout
     return {int(pid) for pid in out.split() if pid.isdigit()}
@@ -496,12 +507,14 @@ def cpu_seconds(pid):
 
 
 class AppWatcher:
-    """측정 중 앱 생존을 지표 수집과 따로 1초마다 본다. 앱이 끝난 것을 보면 k6를 멈추고, 감시가 예외로 끝나
-    앱 생존을 더 볼 수 없게 돼도 k6를 멈춘다. 앱이 끝난 뒤 다음 확인까지(최대 1초) k6가 보낸 요청은 막지 못한다."""
+    """측정 중 띄운 앱이 살아 있고 8080을 듣고 있는지 지표 수집과 따로 본다. 시작하자마자 한 번, 그 뒤 1초마다 본다.
+    앱이 끝났거나 8080을 더 듣지 않으면(그레이스풀 종료 중 등) k6를 멈추고, 감시가 예외로 끝나 더 볼 수 없게 돼도
+    k6를 멈춘다. 그런 일이 생긴 뒤 다음 확인까지(최대 1초) k6가 보낸 요청은 막지 못한다."""
 
     def __init__(self, k6, app):
         self.k6, self.app = k6, app
         self.app_died = False
+        self.listener_lost = False
         self.error = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -514,12 +527,18 @@ class AppWatcher:
         self._thread.join()
 
     def check(self):
-        if self.app.poll() is not None and not self.app_died:
+        if self.app_died or self.listener_lost:
+            return
+        if self.app.poll() is not None:
             self.app_died = True
+            self.k6.kill()
+        elif not app_listening(self.app):
+            self.listener_lost = True
             self.k6.kill()
 
     def _run(self):
         try:
+            self.check()
             while not self._stop.wait(1):
                 self.check()
         except Exception as e:
