@@ -207,9 +207,10 @@ def run_once(args, preset, jar, label, n):
 
     require_port_free()
     token = loadtest_token()
-    app = start_app(jar, run_dir, args.management_address, token)
-    k6 = None
+    # 앱을 띄우는 순간부터 정리 범위 안에 둬, 준비 확인이 끝난 뒤 중단돼도 접근 키를 가진 앱이 남지 않게 한다
+    app, k6, shutdown_seconds = None, None, None
     try:
+        app = start_app(jar, run_dir, args.management_address, token)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
@@ -234,7 +235,8 @@ def run_once(args, preset, jar, label, n):
             run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
         stop_k6(k6)
-        shutdown_seconds = stop_app(app)
+        if app is not None:
+            shutdown_seconds = stop_app(app)
     run['aggregated_at'] = iso_now()
     run['shutdown_seconds'] = shutdown_seconds
     if shutdown_seconds is None:
