@@ -184,9 +184,13 @@ def require_port_free():
 
 
 def build_jar():
+    """bootJar가 만든 실행 jar. 여럿이거나 없으면 어느 코드를 재는지 정할 수 없어 고르지 않고 멈춘다."""
     subprocess.run(['./gradlew', 'bootJar', '-q'], cwd=ROOT, check=True)
     jars = [j for j in glob.glob(os.path.join(ROOT, 'build', 'libs', '*.jar')) if not j.endswith('-plain.jar')]
-    return max(jars, key=os.path.getmtime)
+    if len(jars) != 1:
+        found = ', '.join(os.path.basename(j) for j in jars) or '없음'
+        sys.exit(f'build/libs의 실행 jar를 하나로 정할 수 없다({found}). ./gradlew clean bootJar 뒤 다시 실행한다')
+    return jars[0]
 
 
 def run_once(args, preset, jar, label, n):

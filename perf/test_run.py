@@ -111,6 +111,26 @@ class LoadTestTokenTest(unittest.TestCase):
         self.assertFalse(any('secret-token' in part for part in command))
 
 
+class BuildJarTest(unittest.TestCase):
+    """측정할 jar를 하나로 정할 수 없으면 고르지 않고 측정 전에 멈춘다."""
+
+    def jars(self, names):
+        with mock.patch.object(run.subprocess, 'run'), \
+                mock.patch.object(run.glob, 'glob', return_value=[os.path.join('build', 'libs', n) for n in names]):
+            return run.build_jar()
+
+    def test_single_jar_is_used(self):
+        """실행 jar가 하나면 그것을 쓰고 -plain jar는 보지 않는다"""
+        self.assertTrue(self.jars(['reservation-0.0.1-SNAPSHOT.jar', 'reservation-0.0.1-SNAPSHOT-plain.jar'])
+                        .endswith('reservation-0.0.1-SNAPSHOT.jar'))
+
+    def test_stops_when_ambiguous_or_missing(self):
+        """실행 jar가 여럿이거나 없으면 어느 것을 쟀는지 정할 수 없어 멈춘다"""
+        for names in [['reservation-0.0.1-SNAPSHOT.jar', 'reservation-0.0.2-SNAPSHOT.jar'], []]:
+            with self.assertRaises(SystemExit):
+                self.jars(names)
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:
