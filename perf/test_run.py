@@ -278,6 +278,15 @@ class StopK6WithAppTest(unittest.TestCase):
         monitor = run.Monitor(mock.Mock(), 3072)
         self.assertFalse(hasattr(monitor, 'check_app'))
 
+    def test_termination_signals_run_cleanup(self):
+        """SIGTERM·SIGHUP을 받으면 예외로 바꿔 finally의 k6·앱 정리가 돌게 한다"""
+        installed = {}
+        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, handler: installed.__setitem__(sig, handler)):
+            run.install_signal_handlers()
+        self.assertEqual({run.signal.SIGTERM, run.signal.SIGHUP}, set(installed))
+        with self.assertRaises(SystemExit):
+            installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
+
     def test_stop_k6_on_abort(self):
         """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""
         running, finished = mock.Mock(), mock.Mock()

@@ -93,7 +93,17 @@ PRESETS = {
 }
 
 
+def install_signal_handlers():
+    """측정 도구가 SIGTERM·SIGHUP으로 끝나도 run_once의 finally가 k6와 앱을 끄게, 신호를 예외로 바꾼다.
+    SIGKILL처럼 잡을 수 없는 종료에서는 k6와 앱이 남을 수 있다."""
+    def stop(signum, frame):
+        sys.exit(f'종료 신호({signal.Signals(signum).name})를 받아 k6와 앱을 정리하고 멈춘다')
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
+
+
 def main():
+    install_signal_handlers()
     args = parse_args()
     raise_open_file_limit()
     preset = dict(PRESETS[args.scenario])
