@@ -2,9 +2,11 @@ package com.openrun.reservation.loadtest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.MapPropertySource;
 
 class LoadTestProfileGuardTest {
 
@@ -34,13 +36,25 @@ class LoadTestProfileGuardTest {
     }
 
     @Test
-    @DisplayName("측정 전용 프로필은 접근 키가 32자보다 짧거나 공백뿐이면 시작되지 않는다")
+    @DisplayName("측정 전용 프로필은 접근 키가 32자보다 짧으면 시작되지 않는다")
     void failsWithShortToken() {
-        for (String token : new String[] {"a".repeat(LoadTestProfileGuard.MIN_TOKEN_LENGTH - 1), " ".repeat(40)}) {
+        runnerWithProfiles("local", "loadtest")
+                .withPropertyValues(LoadTestProfileGuard.TOKEN_PROPERTY + "=" + "a".repeat(LoadTestProfileGuard.MIN_TOKEN_LENGTH - 1))
+                .run(context -> assertThat(context).hasFailed()
+                        .getFailure().rootCause().hasMessageContaining("LOADTEST_TOKEN"));
+    }
+
+    @Test
+    @DisplayName("측정 전용 프로필은 접근 키 앞뒤에 공백이 있거나 공백뿐이면 길이가 충분해도 시작되지 않는다")
+    void failsWithPaddedToken() {
+        String token = "k".repeat(LoadTestProfileGuard.MIN_TOKEN_LENGTH);
+        for (String padded : new String[] {" " + token, token + " ", token + "\t", " ".repeat(40)}) {
+            // withPropertyValues는 값의 앞뒤 공백을 지우므로 값을 그대로 담은 속성 원천을 맨 앞에 넣는다
             runnerWithProfiles("local", "loadtest")
-                    .withPropertyValues(LoadTestProfileGuard.TOKEN_PROPERTY + "=" + token)
+                    .withInitializer(context -> context.getEnvironment().getPropertySources().addFirst(
+                            new MapPropertySource("padded", Map.of(LoadTestProfileGuard.TOKEN_PROPERTY, padded))))
                     .run(context -> assertThat(context).hasFailed()
-                            .getFailure().rootCause().hasMessageContaining("LOADTEST_TOKEN"));
+                            .getFailure().rootCause().hasMessageContaining("공백"));
         }
     }
 
