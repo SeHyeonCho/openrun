@@ -66,9 +66,8 @@ class LoadTestAccessKeyTest {
     // withPropertyValues는 값의 앞뒤 공백을 지우므로 값을 그대로 담은 속성 원천을 맨 앞에 넣는다
     private ApplicationContextRunner runnerWithKey(String key) {
         Map<String, Object> properties = new HashMap<>();
-        if (key != null) {
-            properties.put(LoadTestAccessKey.NAME, key);
-        }
+        // 키가 없는 경우도 빈 값을 넣어, 셸에서 export한 같은 이름의 환경변수가 읽히지 않게 가린다
+        properties.put(LoadTestAccessKey.NAME, key == null ? "" : key);
         return new ApplicationContextRunner()
                 .withInitializer(context -> {
                     context.getEnvironment().setActiveProfiles("local", "loadtest");
