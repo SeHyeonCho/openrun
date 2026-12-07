@@ -23,13 +23,13 @@ class LoadTestProfileGuard implements InitializingBean {
             throw new IllegalStateException("측정 전용 프로필(loadtest)은 운영 프로필(prod)과 함께 켤 수 없다");
         }
         String token = environment.getProperty(TOKEN_PROPERTY, "");
-        if (!token.equals(token.strip())) {
-            throw new IllegalStateException("측정 접근 키(LOADTEST_TOKEN)의 앞뒤에 공백이 있다. "
-                    + "요청 헤더는 앞뒤 공백이 지워져 키와 맞지 않으므로 공백 없이 정한다");
+        if (token.length() < MIN_TOKEN_LENGTH || !token.chars().allMatch(LoadTestProfileGuard::isVisibleAscii)) {
+            throw new IllegalStateException("측정 전용 프로필(loadtest)은 접근 키(LOADTEST_TOKEN)가 공백·줄바꿈 없는 보이는 ASCII 문자로 "
+                    + MIN_TOKEN_LENGTH + "자 이상이어야 시작한다. 요청 헤더로 그대로 보낼 수 있는 값이어야 한다");
         }
-        if (token.length() < MIN_TOKEN_LENGTH) {
-            throw new IllegalStateException(
-                    "측정 전용 프로필(loadtest)은 " + MIN_TOKEN_LENGTH + "자 이상의 접근 키(LOADTEST_TOKEN)가 있어야 시작한다");
-        }
+    }
+
+    private static boolean isVisibleAscii(int c) {
+        return c >= '!' && c <= '~';
     }
 }

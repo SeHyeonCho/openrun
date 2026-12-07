@@ -59,6 +59,19 @@ class LoadTestProfileGuardTest {
     }
 
     @Test
+    @DisplayName("측정 전용 프로필은 접근 키 가운데에 줄바꿈이나 ASCII가 아닌 문자가 있으면 헤더로 보낼 수 없어 시작되지 않는다")
+    void failsWithTokenThatCannotBeSentAsHeader() {
+        String half = "k".repeat(LoadTestProfileGuard.MIN_TOKEN_LENGTH / 2);
+        for (String token : new String[] {half + "\n" + half, half + "\u0007" + half, half + "측정" + half}) {
+            runnerWithProfiles("local", "loadtest")
+                    .withInitializer(context -> context.getEnvironment().getPropertySources().addFirst(
+                            new MapPropertySource("raw", Map.of(LoadTestProfileGuard.TOKEN_PROPERTY, token))))
+                    .run(context -> assertThat(context).hasFailed()
+                            .getFailure().rootCause().hasMessageContaining("ASCII"));
+        }
+    }
+
+    @Test
     @DisplayName("측정 전용 프로필이 꺼져 있으면 가드가 만들어지지 않는다")
     void absentWithoutLoadTestProfile() {
         runnerWithProfiles("prod")
