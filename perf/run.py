@@ -209,12 +209,7 @@ def run_once(args, preset, jar, label, n):
     token = loadtest_token()
     app = start_app(jar, run_dir, args.management_address, token)
     try:
-        k6_cmd = ['k6', 'run', '--quiet',
-                  '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={args.seat_type}',
-                  '-e', f'ROWS={preset["rows"]}', '-e', f'COLUMNS={preset["columns"]}',
-                  '-e', f'SEATS={preset["seats"]}', '-e', f'BUYERS={buyers}', '-e', f'SESSIONS={sessions}',
-                  '-e', f'RUSH_SECONDS={preset["w"]}', '-e', f'SUMMARY_PATH={os.path.join(run_dir, "summary.json")}',
-                  '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
+        k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
                                   env=k6_environment(token))
@@ -378,8 +373,23 @@ def loadtest_token():
     return os.environ.get('LOADTEST_TOKEN') or secrets.token_urlsafe(32)
 
 
+def k6_command(run_dir, seat_type, preset, buyers, sessions):
+    """k6 실행 명령. k6는 --config가 없으면 사용자 설정 파일(OS 설정 폴더의 k6/config.json)을 읽어 httpDebug 같은
+    값을 적용하므로, 측정 폴더에 빈 설정 파일을 만들어 넘겨 그 파일을 읽지 않게 한다."""
+    config = os.path.join(run_dir, 'k6-config.json')
+    with open(config, 'w') as f:
+        f.write('{}\n')
+    return ['k6', 'run', '--quiet', '--config', config,
+            '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={seat_type}',
+            '-e', f'ROWS={preset["rows"]}', '-e', f'COLUMNS={preset["columns"]}',
+            '-e', f'SEATS={preset["seats"]}', '-e', f'BUYERS={buyers}', '-e', f'SESSIONS={sessions}',
+            '-e', f'RUSH_SECONDS={preset["w"]}', '-e', f'SUMMARY_PATH={os.path.join(run_dir, "summary.json")}',
+            '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
+
+
 def k6_environment(token):
-    """k6에 넘길 환경. 셸의 K6_HTTP_DEBUG는 요청 헤더(접근 키)를 k6 로그에 찍으므로 빼고 넘긴다."""
+    """k6에 넘길 환경. 셸의 K6_HTTP_DEBUG는 요청 헤더(접근 키)를 k6 로그에 찍으므로 빼고 넘긴다.
+    사용자 설정 파일의 httpDebug는 k6_command가 빈 설정 파일을 넘겨 막는다."""
     env = {key: value for key, value in os.environ.items() if key != 'K6_HTTP_DEBUG'}
     env.update(K6_CSV_TIME_FORMAT='unix_milli', LOADTEST_TOKEN=token)
     return env

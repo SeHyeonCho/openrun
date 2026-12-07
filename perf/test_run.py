@@ -106,6 +106,18 @@ class LoadTestTokenTest(unittest.TestCase):
         self.assertEqual('unix_milli', env['K6_CSV_TIME_FORMAT'])
         self.assertIn('PATH', env)
 
+    def test_k6_ignores_user_config_file(self):
+        """사용자 k6 설정 파일(httpDebug 등)을 읽지 않게, 측정 폴더의 빈 설정 파일을 --config로 넘긴다"""
+        preset = {'rows': 1, 'columns': 4, 'seats': 4, 'w': 10}
+        with tempfile.TemporaryDirectory() as run_dir:
+            command = run.k6_command(run_dir, 'RESERVED', preset, 5, 6)
+            config = command[command.index('--config') + 1]
+            self.assertEqual(os.path.join(run_dir, 'k6-config.json'), config)
+            with open(config) as f:
+                self.assertEqual({}, json.load(f))
+        self.assertFalse(any('http-debug' in part for part in command))
+        self.assertEqual(run.SCRIPT, command[-1])
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
         app = mock.Mock()
