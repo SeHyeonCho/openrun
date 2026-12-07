@@ -175,6 +175,41 @@ class BuildJarTest(unittest.TestCase):
                 self.jars(names)
 
 
+class StopK6WithAppTest(unittest.TestCase):
+    """측정 중 앱이 끝나거나 측정이 중단되면 k6를 바로 멈춰, 다른 프로세스가 포트를 잡아도 키를 더 보내지 않는다."""
+
+    def test_monitor_kills_k6_when_app_dies(self):
+        """모니터가 앱 종료를 보면 기록하고 k6를 한 번 멈춘다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = 1
+        monitor = run.Monitor(k6, app, 3072)
+        monitor.check_app()
+        monitor.check_app()
+        self.assertTrue(monitor.app_died)
+        k6.kill.assert_called_once()
+
+    def test_monitor_leaves_k6_while_app_runs(self):
+        """앱이 살아 있으면 k6를 건드리지 않는다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = None
+        monitor = run.Monitor(k6, app, 3072)
+        monitor.check_app()
+        self.assertFalse(monitor.app_died)
+        k6.kill.assert_not_called()
+
+    def test_stop_k6_on_abort(self):
+        """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""
+        running, finished = mock.Mock(), mock.Mock()
+        running.poll.return_value = None
+        finished.poll.return_value = 0
+        run.stop_k6(running)
+        run.stop_k6(finished)
+        run.stop_k6(None)
+        running.kill.assert_called_once()
+        running.wait.assert_called_once()
+        finished.kill.assert_not_called()
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:

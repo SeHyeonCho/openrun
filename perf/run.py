@@ -208,6 +208,7 @@ def run_once(args, preset, jar, label, n):
     require_port_free()
     token = loadtest_token()
     app = start_app(jar, run_dir, args.management_address, token)
+    k6 = None
     try:
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
@@ -225,8 +226,9 @@ def run_once(args, preset, jar, label, n):
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
         if monitor.app_died:
-            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다')
+            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(k6도 바로 멈췄다)')
     finally:
+        stop_k6(k6)
         shutdown_seconds = stop_app(app)
     run['aggregated_at'] = iso_now()
     run['shutdown_seconds'] = shutdown_seconds
@@ -434,6 +436,13 @@ def require_started_app_listening(app):
                  '접근 키를 보내지 않고 멈춘다')
 
 
+def stop_k6(k6):
+    """측정이 예외나 중단으로 끝나도 k6가 앱 없이 키를 담은 요청을 계속 보내지 않게 끈다."""
+    if k6 is not None and k6.poll() is None:
+        k6.kill()
+        k6.wait()
+
+
 def stop_app(app):
     if app.poll() is not None:
         return 0.0
@@ -493,6 +502,13 @@ class Monitor:
         self._stop.set()
         self._thread.join()
 
+    def check_app(self):
+        """앱이 끝났으면 기록하고 k6를 바로 멈춘다. 다른 프로세스가 8080을 잡으면 k6의 다음 요청이
+        접근 키를 그쪽으로 보내고, 앱이 끝난 측정은 어차피 서버 실패다."""
+        if self.app.poll() is not None and not self.app_died:
+            self.app_died = True
+            self.k6.kill()
+
     def _run(self):
         try:
             self._sample()
@@ -502,8 +518,7 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
-            if self.app.poll() is not None:
-                self.app_died = True
+            self.check_app()
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
