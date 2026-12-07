@@ -103,6 +103,7 @@ export function setup() {
         jar,
         timeout: '120s',
         headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar), [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN },
+        redirects: 0,
         tags: { kind: 'setup' },
     });
     if (res.status !== 200) {
@@ -325,11 +326,12 @@ function login(ctx) {
         return page.stopped ? 'stopped' : 'failed';
     }
     const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
-        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN });
+        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN }, { redirects: 0 });
     return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
 }
 
-function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
+// 접근 키를 담은 요청은 extraParams로 redirects: 0을 넘겨, 다른 출처로 리다이렉트될 때 키가 따라가지 않게 한다
+function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraParams = {}) {
     if (Date.now() >= ctx.data.measureEnd) {
         return { stopped: true, ok: false };
     }
@@ -341,13 +343,13 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
         headers['Content-Type'] = 'application/json';
         headers['X-XSRF-TOKEN'] = xsrfToken(ctx.jar);
     }
-    const res = http.request(method, `${BASE_URL}${path}`, body, {
+    const res = http.request(method, `${BASE_URL}${path}`, body, Object.assign({
         jar: ctx.jar,
         headers,
         timeout: REQUEST_TIMEOUT,
         tags: { kind },
         responseCallback: http.expectedStatuses({ min: 200, max: 499 }),
-    });
+    }, extraParams));
     const failed = res.status === 0 || res.status >= 500;
     const code = problemCode(res);
     const unexpected = !failed && !isExpected(kind, res.status, code);
