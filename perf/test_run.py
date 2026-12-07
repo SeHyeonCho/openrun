@@ -140,6 +140,19 @@ class LoadTestTokenTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.start(listeners)
 
+    def test_app_killed_when_readiness_check_raises(self):
+        """듣는 프로세스를 확인하다 예외가 나도(lsof 없음 등) 띄운 앱을 끄고 그 예외를 올린다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app), \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', side_effect=FileNotFoundError('lsof')):
+            with self.assertRaises(FileNotFoundError):
+                run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+        app.kill.assert_called()
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
         app = mock.Mock(pid=4242)

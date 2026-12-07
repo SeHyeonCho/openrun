@@ -404,6 +404,17 @@ def start_app(jar, run_dir, management_address, token):
                             f'--server.tomcat.threads.max={TOMCAT_THREADS}',
                             f'--management.server.address={management_address}'], cwd=ROOT,
                            stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
+    try:
+        return wait_until_ready(app, run_dir)
+    except BaseException:
+        # 준비 확인이 어떤 예외나 중단으로 끝나도 접근 키를 가진 앱을 남기지 않는다. 아직 run_once의 정리 범위 밖이다
+        if app.poll() is None:
+            app.kill()
+            app.wait()
+        raise
+
+
+def wait_until_ready(app, run_dir):
     deadline = time.time() + 120
     while time.time() < deadline:
         if app.poll() is not None:
@@ -417,7 +428,6 @@ def start_app(jar, run_dir, management_address, token):
         except OSError:
             pass
         time.sleep(1)
-    app.kill()
     sys.exit('앱이 120초 안에 응답하지 않았다')
 
 
@@ -431,7 +441,6 @@ def require_started_app_listening(app):
     키를 담은 요청이 그쪽으로 가므로, 듣는 프로세스가 띄운 앱 하나가 아니거나 확인할 수 없으면 멈춘다."""
     listeners = listening_pids(8080)
     if listeners != {app.pid}:
-        app.kill()
         sys.exit(f'8080을 듣는 프로세스({sorted(listeners) or "확인 못 함"})가 띄운 앱(PID {app.pid})이 아니다. '
                  '접근 키를 보내지 않고 멈춘다')
 
