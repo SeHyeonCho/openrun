@@ -410,12 +410,28 @@ def start_app(jar, run_dir, management_address, token):
             urllib.request.urlopen(f'{BASE_URL}/api/me', timeout=2)
         except urllib.error.HTTPError as e:
             if e.code == 401:
+                require_started_app_listening(app)
                 return app
         except OSError:
             pass
         time.sleep(1)
     app.kill()
     sys.exit('앱이 120초 안에 응답하지 않았다')
+
+
+def listening_pids(port):
+    out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout
+    return {int(pid) for pid in out.split() if pid.isdigit()}
+
+
+def require_started_app_listening(app):
+    """401을 준 쪽이 띄운 앱인지 확인한다. 포트 검사와 앱 시작 사이에 다른 프로세스가 8080을 잡았으면
+    키를 담은 요청이 그쪽으로 가므로, 듣는 프로세스가 띄운 앱 하나가 아니거나 확인할 수 없으면 멈춘다."""
+    listeners = listening_pids(8080)
+    if listeners != {app.pid}:
+        app.kill()
+        sys.exit(f'8080을 듣는 프로세스({sorted(listeners) or "확인 못 함"})가 띄운 앱(PID {app.pid})이 아니다. '
+                 '접근 키를 보내지 않고 멈춘다')
 
 
 def stop_app(app):

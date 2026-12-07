@@ -118,14 +118,37 @@ class LoadTestTokenTest(unittest.TestCase):
         self.assertFalse(any('http-debug' in part for part in command))
         self.assertEqual(run.SCRIPT, command[-1])
 
+    def start(self, listeners):
+        """8080에서 401을 받은 뒤 듣는 프로세스가 listeners인 경우로 앱을 띄운다."""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app), \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', return_value=listeners):
+            return run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123'), app
+
+    def test_ready_only_when_listener_is_started_app(self):
+        """8080을 듣는 프로세스가 띄운 앱 하나일 때만 준비된 것으로 본다"""
+        started, app = self.start({4242})
+        self.assertIs(app, started)
+
+    def test_stops_before_sending_key_when_listener_differs(self):
+        """다른 프로세스가 8080을 듣거나 확인할 수 없으면 키를 보내기 전에 앱을 끄고 멈춘다"""
+        for listeners in [{9999}, {4242, 9999}, set()]:
+            with self.assertRaises(SystemExit):
+                self.start(listeners)
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
-        app = mock.Mock()
+        app = mock.Mock(pid=4242)
         app.poll.return_value = None
         unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
         with tempfile.TemporaryDirectory() as run_dir, \
                 mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
-                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized):
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', return_value={4242}):
             run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
         command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual('secret-token-0123456789abcdef0123', kwargs['env']['LOADTEST_TOKEN'])
