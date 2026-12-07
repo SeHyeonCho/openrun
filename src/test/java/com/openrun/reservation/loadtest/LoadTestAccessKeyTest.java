@@ -2,14 +2,16 @@ package com.openrun.reservation.loadtest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.StandardEnvironment;
 
 class LoadTestAccessKeyTest {
 
@@ -26,9 +28,28 @@ class LoadTestAccessKeyTest {
     }
 
     @Test
-    @DisplayName("측정 전용 프로필은 접근 키가 없으면 시작되지 않는다")
-    void failsWithoutKey() {
-        runnerWithKey(null).run(context -> assertThat(context).hasFailed()
+    @DisplayName("측정 전용 프로필은 접근 키 설정이 아예 없으면 시작되지 않는다")
+    void failsWhenKeyIsAbsent() {
+        // 셸의 환경변수와 JVM 시스템 속성이 섞이지 않게 두 속성 원천을 빼고, 키를 넣지 않는다
+        AtomicBoolean keyPresent = new AtomicBoolean(true);
+        new ApplicationContextRunner()
+                .withInitializer(context -> {
+                    context.getEnvironment().setActiveProfiles("local", "loadtest");
+                    MutablePropertySources sources = context.getEnvironment().getPropertySources();
+                    sources.remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+                    sources.remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+                    keyPresent.set(context.getEnvironment().containsProperty(LoadTestAccessKey.NAME));
+                })
+                .withUserConfiguration(LoadTestAccessKey.class)
+                .run(context -> assertThat(context).hasFailed()
+                        .getFailure().rootCause().hasMessageContaining(LoadTestAccessKey.NAME));
+        assertThat(keyPresent).isFalse();
+    }
+
+    @Test
+    @DisplayName("측정 전용 프로필은 접근 키가 빈 값이면 시작되지 않는다")
+    void failsWithEmptyKey() {
+        runnerWithKey("").run(context -> assertThat(context).hasFailed()
                 .getFailure().rootCause().hasMessageContaining(LoadTestAccessKey.NAME));
     }
 
@@ -65,9 +86,8 @@ class LoadTestAccessKeyTest {
 
     // withPropertyValues는 값의 앞뒤 공백을 지우므로 값을 그대로 담은 속성 원천을 맨 앞에 넣는다
     private ApplicationContextRunner runnerWithKey(String key) {
-        Map<String, Object> properties = new HashMap<>();
-        // 키가 없는 경우도 빈 값을 넣어, 셸에서 export한 같은 이름의 환경변수가 읽히지 않게 가린다
-        properties.put(LoadTestAccessKey.NAME, key == null ? "" : key);
+        // 맨 앞 속성 원천에 키를 넣어, 셸에서 export한 같은 이름의 환경변수가 읽히지 않게 가린다
+        Map<String, Object> properties = Map.of(LoadTestAccessKey.NAME, key);
         return new ApplicationContextRunner()
                 .withInitializer(context -> {
                     context.getEnvironment().setActiveProfiles("local", "loadtest");
