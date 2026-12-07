@@ -47,7 +47,7 @@ import tools.jackson.databind.json.JsonMapper;
 @ActiveProfiles("loadtest")
 class LoadTestDatasetTest {
 
-    @Value("${openrun.loadtest.token}")
+    @Value("${LOADTEST_TOKEN}")
     private String loadTestToken;
 
     private static final Instant SALES_OPEN_AT = Instant.now().truncatedTo(ChronoUnit.SECONDS).minus(Duration.ofMinutes(1));

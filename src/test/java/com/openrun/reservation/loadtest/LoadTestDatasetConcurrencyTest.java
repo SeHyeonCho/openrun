@@ -38,7 +38,7 @@ import tools.jackson.databind.json.JsonMapper;
 @ActiveProfiles("loadtest")
 class LoadTestDatasetConcurrencyTest {
 
-    @Value("${openrun.loadtest.token}")
+    @Value("${LOADTEST_TOKEN}")
     private String loadTestToken;
 
     private static final int BUYERS = 20;

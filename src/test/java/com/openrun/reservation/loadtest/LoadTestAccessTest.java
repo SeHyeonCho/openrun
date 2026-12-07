@@ -39,7 +39,7 @@ class LoadTestAccessTest {
     private static final Instant SALES_OPEN_AT = Instant.now().truncatedTo(ChronoUnit.SECONDS).minus(Duration.ofMinutes(1));
     private static final Instant SALES_CLOSE_AT = SALES_OPEN_AT.plus(Duration.ofHours(1));
 
-    @Value("${openrun.loadtest.token}")
+    @Value("${LOADTEST_TOKEN}")
     private String loadTestToken;
 
     @Autowired

@@ -37,7 +37,7 @@ import org.springframework.test.context.ActiveProfiles;
 @ActiveProfiles("loadtest")
 class LoadTestLoginHttpTest {
 
-    @Value("${openrun.loadtest.token}")
+    @Value("${LOADTEST_TOKEN}")
     private String loadTestToken;
 
     private final HttpClient client = HttpClient.newHttpClient();

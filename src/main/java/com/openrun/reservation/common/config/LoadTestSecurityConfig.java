@@ -1,7 +1,7 @@
 package com.openrun.reservation.common.config;
 
+import com.openrun.reservation.loadtest.LoadTestAccessKey;
 import java.time.Clock;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -21,12 +21,12 @@ class LoadTestSecurityConfig {
     @Bean
     @Order(1)
     public SecurityFilterChain loadTestSecurityFilterChain(HttpSecurity http, CsrfTokenRepository csrfTokenRepository,
-            Clock clock, @Value("${openrun.loadtest.token}") String token) throws Exception {
+            Clock clock, LoadTestAccessKey accessKey) throws Exception {
         http
                 .securityMatcher(LOADTEST_PATHS)
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll())
                 .csrf(csrf -> csrf.spa().csrfTokenRepository(csrfTokenRepository))
-                .addFilterBefore(new LoadTestTokenFilter(token, clock), CsrfFilter.class)
+                .addFilterBefore(new LoadTestTokenFilter(accessKey, clock), CsrfFilter.class)
                 .addFilterAfter(new CsrfCookieFilter(), CsrfFilter.class)
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint((request, response, e) ->

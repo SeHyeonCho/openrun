@@ -41,7 +41,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional
 class LoadTestLoginTest {
 
-    @Value("${openrun.loadtest.token}")
+    @Value("${LOADTEST_TOKEN}")
     private String loadTestToken;
 
     @Autowired

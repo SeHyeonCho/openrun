@@ -31,7 +31,3 @@ logging:
   level:
     org.hibernate.SQL: info
     org.hibernate.orm.jdbc.bind: info
-
-openrun:
-  loadtest:
-    token: ${LOADTEST_TOKEN:}
