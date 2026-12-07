@@ -191,24 +191,39 @@ class BuildJarTest(unittest.TestCase):
 class StopK6WithAppTest(unittest.TestCase):
     """측정 중 앱이 끝난 것을 확인하거나 측정이 중단되면 k6를 멈춰, 그 뒤로 다른 프로세스가 포트를 잡아도 키를 더 보내지 않는다."""
 
-    def test_monitor_kills_k6_when_app_dies(self):
-        """모니터가 앱 종료를 보면 기록하고 k6를 한 번 멈춘다"""
+    def test_watcher_kills_k6_when_app_dies(self):
+        """앱 감시가 앱 종료를 보면 기록하고 k6를 한 번 멈춘다"""
         k6, app = mock.Mock(), mock.Mock()
         app.poll.return_value = 1
-        monitor = run.Monitor(k6, app, 3072)
-        monitor.check_app()
-        monitor.check_app()
-        self.assertTrue(monitor.app_died)
+        watcher = run.AppWatcher(k6, app)
+        watcher.check()
+        watcher.check()
+        self.assertTrue(watcher.app_died)
         k6.kill.assert_called_once()
 
-    def test_monitor_leaves_k6_while_app_runs(self):
+    def test_watcher_leaves_k6_while_app_runs(self):
         """앱이 살아 있으면 k6를 건드리지 않는다"""
         k6, app = mock.Mock(), mock.Mock()
         app.poll.return_value = None
-        monitor = run.Monitor(k6, app, 3072)
-        monitor.check_app()
-        self.assertFalse(monitor.app_died)
+        watcher = run.AppWatcher(k6, app)
+        watcher.check()
+        self.assertFalse(watcher.app_died)
         k6.kill.assert_not_called()
+
+    def test_watcher_kills_k6_when_supervision_is_lost(self):
+        """앱 감시가 예외로 끝나면 앱 생존을 더 볼 수 없으므로 k6를 멈추고 이유를 남긴다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.side_effect = OSError('poll failed')
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(watcher._stop, 'wait', side_effect=[False, True]):
+            watcher._run()
+        k6.kill.assert_called_once()
+        self.assertIn('poll failed', watcher.error)
+
+    def test_monitor_does_not_watch_app(self):
+        """지표 수집(Monitor)이 예외로 끝나도 앱 감시는 따로 돌도록, Monitor는 앱을 받지 않는다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        self.assertFalse(hasattr(monitor, 'check_app'))
 
     def test_stop_k6_on_abort(self):
         """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""

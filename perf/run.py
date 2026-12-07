@@ -214,10 +214,13 @@ def run_once(args, preset, jar, label, n):
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
                                   env=k6_environment(token))
-            monitor = Monitor(k6, app, args.k6_memory_limit_mb)
+            watcher = AppWatcher(k6, app)
+            monitor = Monitor(k6, args.k6_memory_limit_mb)
+            watcher.start()
             monitor.start()
             k6.wait()
             monitor.stop()
+            watcher.stop()
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
@@ -225,8 +228,10 @@ def run_once(args, preset, jar, label, n):
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
-        if monitor.app_died:
+        if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
+        if watcher.error:
+            run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
         stop_k6(k6)
         shutdown_seconds = stop_app(app)
@@ -488,15 +493,46 @@ def cpu_seconds(pid):
     return seconds + (int(days) * 86400 if days else 0)
 
 
-class Monitor:
-    """k6의 CPU·메모리와 앱 프로세스 생존을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+class AppWatcher:
+    """측정 중 앱 생존을 지표 수집과 따로 1초마다 본다. 앱이 끝난 것을 보면 k6를 멈추고, 감시가 예외로 끝나
+    앱 생존을 더 볼 수 없게 돼도 k6를 멈춘다. 앱이 끝난 뒤 다음 확인까지(최대 1초) k6가 보낸 요청은 막지 못한다."""
 
-    def __init__(self, k6, app, memory_limit_mb):
-        self.k6, self.app, self.memory_limit_mb = k6, app, memory_limit_mb
+    def __init__(self, k6, app):
+        self.k6, self.app = k6, app
+        self.app_died = False
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join()
+
+    def check(self):
+        if self.app.poll() is not None and not self.app_died:
+            self.app_died = True
+            self.k6.kill()
+
+    def _run(self):
+        try:
+            while not self._stop.wait(1):
+                self.check()
+        except Exception as e:
+            self.error = repr(e)
+            self.k6.kill()
+
+
+class Monitor:
+    """k6의 CPU·메모리를 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+
+    def __init__(self, k6, memory_limit_mb):
+        self.k6, self.memory_limit_mb = k6, memory_limit_mb
         self.cpu_max_ratio = 0.0
         self.memory_max_mb = 0.0
         self.memory_exceeded = False
-        self.app_died = False
         self.cpu_samples = 0
         self.memory_samples = 0
         self.error = None
@@ -511,13 +547,6 @@ class Monitor:
         self._stop.set()
         self._thread.join()
 
-    def check_app(self):
-        """앱이 끝났으면 기록하고 k6를 멈춘다. 1초마다 부르므로 앱이 끝난 뒤 다음 확인까지 k6가 보낸 요청은
-        막지 못하지만, 그 뒤로 다른 프로세스가 8080을 잡아도 접근 키를 더 보내지 않는다. 앱이 끝난 측정은 어차피 서버 실패다."""
-        if self.app.poll() is not None and not self.app_died:
-            self.app_died = True
-            self.k6.kill()
-
     def _run(self):
         try:
             self._sample()
@@ -527,7 +556,6 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
-            self.check_app()
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
