@@ -442,11 +442,21 @@ def wait_until_ready(app, run_dir):
     sys.exit('앱이 120초 안에 응답하지 않았다')
 
 
+LSOF_TIMEOUT_SECONDS = 5
+WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
+
+
 def app_listening(app):
-    """띄운 앱이 아직 8080을 듣고 있는지. 그 프로세스의 소켓만 본다(측정 중 다른 프로세스를 다 훑지 않게)."""
-    out = subprocess.run(['lsof', '-a', '-p', str(app.pid), '-iTCP:8080', '-sTCP:LISTEN', '-t'],
-                         capture_output=True, text=True).stdout
-    return str(app.pid) in out.split()
+    """띄운 앱이 아직 8080을 듣고 있는지. 그 프로세스의 소켓만 본다(측정 중 다른 프로세스를 다 훑지 않게).
+    듣고 있으면 True, 듣지 않으면(lsof가 종료 코드 1에 출력이 없음) False다. 조회가 시간을 넘기거나 그 밖의 결과면
+    알 수 없으므로 예외로 올려, 감시를 잃은 것(측정 무효)으로 다루게 한다."""
+    result = subprocess.run(['lsof', '-a', '-p', str(app.pid), '-iTCP:8080', '-sTCP:LISTEN', '-t'],
+                            capture_output=True, text=True, timeout=LSOF_TIMEOUT_SECONDS)
+    if result.returncode == 0 and str(app.pid) in result.stdout.split():
+        return True
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return False
+    raise RuntimeError(f'앱의 8080 포트를 확인하지 못했다(lsof 종료 코드 {result.returncode}, {result.stderr.strip()[:80]})')
 
 
 def listening_pids(port):
@@ -523,8 +533,9 @@ class AppWatcher:
         self._thread.start()
 
     def stop(self):
+        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
         self._stop.set()
-        self._thread.join()
+        self._thread.join(timeout=WATCHER_STOP_SECONDS)
 
     def check(self):
         if self.app_died or self.listener_lost:

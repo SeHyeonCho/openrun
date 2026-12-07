@@ -223,6 +223,37 @@ class StopK6WithAppTest(unittest.TestCase):
         self.assertTrue(watcher.listener_lost)
         k6.kill.assert_called_once()
 
+    def lsof(self, returncode, stdout='', stderr=''):
+        return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_app_listening_three_outcomes(self):
+        """lsof 결과를 듣고 있음(PID 있음), 듣지 않음(종료 코드 1·빈 출력), 알 수 없음(그 밖)으로 나눈다"""
+        app = mock.Mock(pid=4242)
+        with mock.patch.object(run.subprocess, 'run', return_value=self.lsof(0, '4242\n')):
+            self.assertTrue(run.app_listening(app))
+        with mock.patch.object(run.subprocess, 'run', return_value=self.lsof(1)):
+            self.assertFalse(run.app_listening(app))
+        for result in [self.lsof(1, '', 'lsof: status error'), self.lsof(2), self.lsof(0, '')]:
+            with mock.patch.object(run.subprocess, 'run', return_value=result):
+                with self.assertRaises(RuntimeError):
+                    run.app_listening(app)
+
+    def test_app_listening_is_bounded(self):
+        """lsof에 시간 제한을 두고, 넘기면 예외로 올려 감시를 잃은 것으로 본다"""
+        app = mock.Mock(pid=4242)
+        timeout = run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)
+        with mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            with self.assertRaises(run.subprocess.TimeoutExpired):
+                run.app_listening(app)
+        self.assertEqual(run.LSOF_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
+    def test_watcher_stop_does_not_wait_forever(self):
+        """감시가 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어간다"""
+        watcher = run.AppWatcher(mock.Mock(), mock.Mock())
+        watcher._thread = mock.Mock()
+        watcher.stop()
+        self.assertIsNotNone(watcher._thread.join.call_args.kwargs.get('timeout'))
+
     def test_watcher_checks_right_away(self):
         """감시는 1초를 기다리기 전에 바로 한 번 확인해, k6를 띄운 직후의 틈을 줄인다"""
         k6, app = mock.Mock(), mock.Mock()
