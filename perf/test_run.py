@@ -287,6 +287,23 @@ class StopK6WithAppTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
 
+    def test_signal_during_cleanup_is_deferred(self):
+        """정리 중에 종료 신호가 와도 정리를 끝까지 하고, 정리가 끝난 뒤 받아 둔 신호로 멈춘다"""
+        installed = {}
+        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+            cleaned = []
+            with self.assertRaises(SystemExit):
+                with run.cleanup_shielded():
+                    installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
+                    cleaned.append('app')
+        self.assertEqual(['app'], cleaned)
+
+    def test_cleanup_without_signal_returns_normally(self):
+        """정리 중에 신호가 없으면 그대로 끝난다"""
+        with mock.patch.object(run.signal, 'signal', return_value=None):
+            with run.cleanup_shielded():
+                pass
+
     def test_stop_k6_on_abort(self):
         """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""
         running, finished = mock.Mock(), mock.Mock()

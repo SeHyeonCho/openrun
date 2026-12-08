@@ -7,6 +7,7 @@ DB로 확정 중복과 매진 시간을 센다 → 서버 실패·무효를 판�
 예: python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3
 """
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import glob
@@ -100,6 +101,25 @@ def install_signal_handlers():
         sys.exit(f'종료 신호({signal.Signals(signum).name})를 받아 k6와 앱을 정리하고 멈춘다')
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, stop)
+
+
+@contextlib.contextmanager
+def cleanup_shielded():
+    """k6와 앱을 정리하는 동안 받은 종료 신호는 기록만 해 두고, 정리를 마친 뒤 멈춘다.
+    정리 도중 신호가 예외로 바뀌면 앱을 끄기 전에 finally를 빠져나가 접근 키를 가진 앱이 남는다."""
+    received = []
+
+    def defer(signum, frame):
+        received.append(signum)
+
+    previous = {signum: signal.signal(signum, defer) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+    if received:
+        sys.exit(f'정리 중 종료 신호({signal.Signals(received[0]).name})를 받아, 정리를 마치고 멈춘다')
 
 
 def main():
@@ -248,9 +268,10 @@ def run_once(args, preset, jar, label, n):
         if watcher.error:
             run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
-        stop_k6(k6)
-        if app is not None:
-            shutdown_seconds = stop_app(app)
+        with cleanup_shielded():
+            stop_k6(k6)
+            if app is not None:
+                shutdown_seconds = stop_app(app)
     run['aggregated_at'] = iso_now()
     run['shutdown_seconds'] = shutdown_seconds
     if shutdown_seconds is None:
