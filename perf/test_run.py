@@ -293,7 +293,8 @@ class StopK6WithAppTest(unittest.TestCase):
     def test_termination_signals_run_cleanup(self):
         """SIGTERM·SIGHUP을 받으면 예외로 바꿔 finally의 k6·앱 정리가 돌게 한다"""
         installed = {}
-        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, handler: installed.__setitem__(sig, handler)):
+        with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                mock.patch.object(run.signal, 'signal', side_effect=lambda sig, handler: installed.__setitem__(sig, handler)):
             run.install_signal_handlers()
         self.assertEqual({run.signal.SIGTERM, run.signal.SIGHUP}, set(installed))
         with self.assertRaises(SystemExit):
@@ -303,14 +304,30 @@ class StopK6WithAppTest(unittest.TestCase):
         """정리 중에 종료 신호(Ctrl+C 포함)가 와도 정리를 끝까지 하고, 정리가 끝난 뒤 받아 둔 신호로 멈춘다"""
         for signum in [run.signal.SIGTERM, run.signal.SIGHUP, run.signal.SIGINT]:
             installed = {}
-            with mock.patch.object(run.signal, 'signal',
-                                   side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+            with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                    mock.patch.object(run.signal, 'signal',
+                                      side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
                 cleaned = []
                 with self.assertRaises(SystemExit):
                     with run.signals_deferred():
                         installed[signum](signum, None)
                         cleaned.append('app')
             self.assertEqual(['app'], cleaned)
+
+    def test_ignored_signals_stay_ignored(self):
+        """실행할 때 무시하도록 둔 신호(nohup의 SIGHUP, 백그라운드 실행의 SIGINT)는 측정 도구도 그대로 무시한다"""
+        ignored = {run.signal.SIGHUP, run.signal.SIGINT}
+
+        def current(sig):
+            return run.signal.SIG_IGN if sig in ignored else run.signal.SIG_DFL
+
+        for enter in [run.install_signal_handlers, lambda: run.signals_deferred().__enter__()]:
+            installed = {}
+            with mock.patch.object(run.signal, 'getsignal', side_effect=current), \
+                    mock.patch.object(run.signal, 'signal',
+                                      side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+                enter()
+            self.assertEqual({run.signal.SIGTERM}, set(installed))
 
     def test_cleanup_without_signal_returns_normally(self):
         """정리 중에 신호가 없으면 그대로 끝난다"""
@@ -328,7 +345,8 @@ class StopK6WithAppTest(unittest.TestCase):
             return child
 
         children = {}
-        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None), \
+        with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None), \
                 mock.patch.object(run.subprocess, 'Popen', side_effect=popen):
             with self.assertRaises(SystemExit):
                 run.spawn(children, 'k6', ['k6', 'run'])

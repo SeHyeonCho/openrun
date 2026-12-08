@@ -94,12 +94,17 @@ PRESETS = {
 }
 
 
+def handled_signals(signums):
+    """실행할 때 무시하도록 둔 신호(nohup의 SIGHUP, 백그라운드 실행의 SIGINT)는 빼, 측정 도구도 그대로 무시하게 한다."""
+    return [signum for signum in signums if signal.getsignal(signum) is not signal.SIG_IGN]
+
+
 def install_signal_handlers():
     """측정 도구가 SIGTERM·SIGHUP으로 끝나도 run_once의 finally가 k6와 앱을 끄게, 신호를 예외로 바꾼다.
     SIGKILL처럼 잡을 수 없는 종료에서는 k6와 앱이 남을 수 있다."""
     def stop(signum, frame):
         sys.exit(f'종료 신호({signal.Signals(signum).name})를 받아 k6와 앱을 정리하고 멈춘다')
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in handled_signals((signal.SIGTERM, signal.SIGHUP)):
         signal.signal(signum, stop)
 
 
@@ -115,7 +120,7 @@ def signals_deferred():
     def defer(signum, frame):
         received.append(signum)
 
-    previous = {signum: signal.signal(signum, defer) for signum in DEFERRED_SIGNALS}
+    previous = {signum: signal.signal(signum, defer) for signum in handled_signals(DEFERRED_SIGNALS)}
     try:
         yield
     finally:
