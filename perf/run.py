@@ -103,23 +103,34 @@ def install_signal_handlers():
         signal.signal(signum, stop)
 
 
+DEFERRED_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
 @contextlib.contextmanager
-def cleanup_shielded():
-    """k6와 앱을 정리하는 동안 받은 종료 신호는 기록만 해 두고, 정리를 마친 뒤 멈춘다.
-    정리 도중 신호가 예외로 바뀌면 앱을 끄기 전에 finally를 빠져나가 접근 키를 가진 앱이 남는다."""
+def signals_deferred():
+    """이 구간에서 받은 종료 신호(Ctrl+C 포함)는 기록만 해 두고, 구간을 마친 뒤 멈춘다. 자식을 띄워 정리 목록에 담을 때와
+    k6·앱을 정리할 때 쓴다. 그 도중 신호가 예외로 바뀌면 접근 키를 가진 자식을 정리 코드가 모르거나 끄기 전에 빠져나간다."""
     received = []
 
     def defer(signum, frame):
         received.append(signum)
 
-    previous = {signum: signal.signal(signum, defer) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    previous = {signum: signal.signal(signum, defer) for signum in DEFERRED_SIGNALS}
     try:
         yield
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
     if received:
-        sys.exit(f'정리 중 종료 신호({signal.Signals(received[0]).name})를 받아, 정리를 마치고 멈춘다')
+        sys.exit(f'종료 신호({signal.Signals(received[0]).name})를 받아, 하던 일을 마치고 멈춘다')
+
+
+def spawn(children, name, command, **kwargs):
+    """자식 프로세스를 띄워 run_once의 정리 목록(children)에 담는다. 띄우는 중이나 담기 전에 받은 종료 신호는 담은 뒤에
+    처리해, 키를 받은 자식이 정리 범위 밖에 남지 않게 한다."""
+    with signals_deferred():
+        children[name] = subprocess.Popen(command, **kwargs)
+    return children[name]
 
 
 def main():
@@ -238,16 +249,16 @@ def run_once(args, preset, jar, label, n):
 
     require_port_free()
     token = loadtest_token()
-    # 앱을 띄우는 순간부터 정리 범위 안에 둬, 준비 확인이 끝난 뒤 중단돼도 접근 키를 가진 앱이 남지 않게 한다
-    app, k6, shutdown_seconds = None, None, None
+    # 앱과 k6는 띄우는 순간 이 목록에 담겨, 그 뒤 어디서 예외·중단이 나도 finally가 끈다
+    children = {}
     try:
-        app = start_app(jar, run_dir, args.management_address, token)
+        app = start_app(children, jar, run_dir, args.management_address, token)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
             require_started_app_listening(app)
-            k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
-                                  env=k6_environment(token))
+            k6 = spawn(children, 'k6', k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
+                       env=k6_environment(token))
             watcher = AppWatcher(k6, app)
             watcher.start()
             monitor = Monitor(k6, args.k6_memory_limit_mb)
@@ -269,10 +280,7 @@ def run_once(args, preset, jar, label, n):
         if watcher.error:
             run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
-        with cleanup_shielded():
-            stop_k6(k6)
-            if app is not None:
-                shutdown_seconds = stop_app(app)
+        shutdown_seconds = stop_children(children)
     run['aggregated_at'] = iso_now()
     run['shutdown_seconds'] = shutdown_seconds
     if shutdown_seconds is None:
@@ -440,21 +448,17 @@ def k6_environment(token):
     return env
 
 
-def start_app(jar, run_dir, management_address, token):
-    log = open(os.path.join(run_dir, 'app.log'), 'w')
-    app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
-                            f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
-                            f'--server.tomcat.threads.max={TOMCAT_THREADS}',
-                            f'--management.server.address={management_address}'], cwd=ROOT,
-                           stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
-    try:
-        return wait_until_ready(app, run_dir)
-    except BaseException:
-        # 준비 확인이 어떤 예외나 중단으로 끝나도 접근 키를 가진 앱을 남기지 않는다. 아직 run_once의 정리 범위 밖이다
-        if app.poll() is None:
-            app.kill()
-            app.wait()
-        raise
+def start_app(children, jar, run_dir, management_address, token):
+    """앱을 띄워 정리 목록에 담고 준비될 때까지 기다린다. 준비 확인이 어떤 예외나 중단으로 끝나도 앱은 이미 목록에 있어
+    run_once의 정리가 끈다."""
+    with open(os.path.join(run_dir, 'app.log'), 'w') as log:
+        app = spawn(children, 'app',
+                    [java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
+                     f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
+                     f'--server.tomcat.threads.max={TOMCAT_THREADS}',
+                     f'--management.server.address={management_address}'], cwd=ROOT,
+                    stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
+    return wait_until_ready(app, run_dir)
 
 
 def wait_until_ready(app, run_dir):
@@ -505,6 +509,17 @@ def require_started_app_listening(app):
     if listeners != {app.pid}:
         sys.exit(f'8080을 듣는 프로세스({sorted(listeners) or "확인 못 함"})가 띄운 앱(PID {app.pid})이 아니다. '
                  '접근 키를 보내지 않고 멈춘다')
+
+
+def stop_children(children):
+    """정리 목록의 k6를 먼저 끄고 앱에 종료 신호를 보내 정상 종료 시간을 돌려준다(앱이 없거나 정상 종료가 늦으면 None).
+    정리하는 동안 받은 종료 신호는 정리를 마친 뒤 처리한다."""
+    shutdown_seconds = None
+    with signals_deferred():
+        stop_k6(children.get('k6'))
+        if children.get('app') is not None:
+            shutdown_seconds = stop_app(children['app'])
+    return shutdown_seconds
 
 
 def stop_k6(k6):

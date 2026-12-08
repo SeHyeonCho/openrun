@@ -127,7 +127,7 @@ class LoadTestTokenTest(unittest.TestCase):
                 mock.patch.object(run.subprocess, 'Popen', return_value=app), \
                 mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
                 mock.patch.object(run, 'listening_pids', return_value=listeners):
-            return run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123'), app
+            return run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123'), app
 
     def test_ready_only_when_listener_is_started_app(self):
         """8080을 듣는 프로세스가 띄운 앱 하나일 때만 준비된 것으로 본다"""
@@ -140,18 +140,22 @@ class LoadTestTokenTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.start(listeners)
 
-    def test_app_killed_when_readiness_check_raises(self):
-        """듣는 프로세스를 확인하다 예외가 나도(lsof 없음 등) 띄운 앱을 끄고 그 예외를 올린다"""
-        app = mock.Mock(pid=4242)
-        app.poll.return_value = None
-        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
-        with tempfile.TemporaryDirectory() as run_dir, \
-                mock.patch.object(run.subprocess, 'Popen', return_value=app), \
-                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
-                mock.patch.object(run, 'listening_pids', side_effect=FileNotFoundError('lsof')):
-            with self.assertRaises(FileNotFoundError):
-                run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
-        app.kill.assert_called()
+    def test_app_stopped_when_readiness_check_raises(self):
+        """듣는 프로세스를 확인하다 예외가 나도(lsof 없음·시간 초과 등) 앱은 이미 정리 목록에 있어, 정리가 앱을 끈다"""
+        for error in [FileNotFoundError('lsof'), run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)]:
+            app = mock.Mock(pid=4242)
+            app.poll.return_value = None
+            children = {}
+            unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+            with tempfile.TemporaryDirectory() as run_dir, \
+                    mock.patch.object(run.subprocess, 'Popen', return_value=app), \
+                    mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                    mock.patch.object(run, 'listening_pids', side_effect=error):
+                with self.assertRaises(type(error)):
+                    run.start_app(children, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+            self.assertIs(app, children['app'])
+            run.stop_children(children)
+            app.send_signal.assert_called_once_with(run.signal.SIGTERM)
 
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
@@ -162,7 +166,7 @@ class LoadTestTokenTest(unittest.TestCase):
                 mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
                 mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
                 mock.patch.object(run, 'listening_pids', return_value={4242}):
-            run.start_app('app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+            run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
         command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual('secret-token-0123456789abcdef0123', kwargs['env']['LOADTEST_TOKEN'])
         self.assertFalse(any('secret-token' in part for part in command))
@@ -296,21 +300,51 @@ class StopK6WithAppTest(unittest.TestCase):
             installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
 
     def test_signal_during_cleanup_is_deferred(self):
-        """정리 중에 종료 신호가 와도 정리를 끝까지 하고, 정리가 끝난 뒤 받아 둔 신호로 멈춘다"""
-        installed = {}
-        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
-            cleaned = []
-            with self.assertRaises(SystemExit):
-                with run.cleanup_shielded():
-                    installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
-                    cleaned.append('app')
-        self.assertEqual(['app'], cleaned)
+        """정리 중에 종료 신호(Ctrl+C 포함)가 와도 정리를 끝까지 하고, 정리가 끝난 뒤 받아 둔 신호로 멈춘다"""
+        for signum in [run.signal.SIGTERM, run.signal.SIGHUP, run.signal.SIGINT]:
+            installed = {}
+            with mock.patch.object(run.signal, 'signal',
+                                   side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+                cleaned = []
+                with self.assertRaises(SystemExit):
+                    with run.signals_deferred():
+                        installed[signum](signum, None)
+                        cleaned.append('app')
+            self.assertEqual(['app'], cleaned)
 
     def test_cleanup_without_signal_returns_normally(self):
         """정리 중에 신호가 없으면 그대로 끝난다"""
         with mock.patch.object(run.signal, 'signal', return_value=None):
-            with run.cleanup_shielded():
+            with run.signals_deferred():
                 pass
+
+    def test_child_is_owned_even_if_signal_arrives_while_spawning(self):
+        """자식을 띄우는 중이나 정리 목록에 담기 전에 종료 신호가 와도, 담은 뒤에 멈춰 정리가 그 자식을 안다"""
+        child = mock.Mock()
+        installed = {}
+
+        def popen(*args, **kwargs):
+            installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
+            return child
+
+        children = {}
+        with mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None), \
+                mock.patch.object(run.subprocess, 'Popen', side_effect=popen):
+            with self.assertRaises(SystemExit):
+                run.spawn(children, 'k6', ['k6', 'run'])
+        self.assertIs(child, children['k6'])
+
+    def test_stop_children_stops_k6_then_app(self):
+        """정리는 목록에 있는 k6를 먼저 끄고 앱에 종료 신호를 보낸다. 목록이 비어 있으면 아무것도 하지 않는다"""
+        order = []
+        k6, app = mock.Mock(), mock.Mock()
+        k6.poll.return_value = None
+        app.poll.return_value = None
+        k6.kill.side_effect = lambda: order.append('k6')
+        app.send_signal.side_effect = lambda sig: order.append('app')
+        self.assertIsNotNone(run.stop_children({'app': app, 'k6': k6}))
+        self.assertEqual(['k6', 'app'], order)
+        self.assertIsNone(run.stop_children({}))
 
     def test_stop_k6_on_abort(self):
         """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""
