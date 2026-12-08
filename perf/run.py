@@ -208,9 +208,10 @@ def require_mysql():
 
 def require_port_free():
     for port in [8080, 8081]:
-        out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
-        if out:
-            sys.exit(f'{port} 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
+        pids = listening_pids(port)
+        if pids:
+            sys.exit(f'{port} 포트를 다른 프로세스(PID {", ".join(map(str, sorted(pids)))})가 쓰고 있다. '
+                     '그 프로세스를 직접 정리한 뒤 다시 실행한다')
 
 
 def build_jar():
@@ -491,7 +492,9 @@ def app_listening(app):
 
 
 def listening_pids(port):
-    out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout
+    """port를 듣는 프로세스들. 조회가 시간 제한을 넘기면 예외로 올려, 준비 확인이 끝없이 기다리지 않고 앱을 끄게 한다."""
+    out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True,
+                         timeout=LSOF_TIMEOUT_SECONDS).stdout
     return {int(pid) for pid in out.split() if pid.isdigit()}
 
 

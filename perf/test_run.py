@@ -247,6 +247,14 @@ class StopK6WithAppTest(unittest.TestCase):
                 run.app_listening(app)
         self.assertEqual(run.LSOF_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
 
+    def test_listening_pids_is_bounded(self):
+        """준비 확인과 k6 직전 확인이 쓰는 듣는 프로세스 조회에도 같은 시간 제한을 두고, 넘기면 예외로 올린다"""
+        timeout = run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)
+        with mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            with self.assertRaises(run.subprocess.TimeoutExpired):
+                run.listening_pids(8080)
+        self.assertEqual(run.LSOF_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
     def test_watcher_stop_does_not_wait_forever(self):
         """감시가 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어간다"""
         watcher = run.AppWatcher(mock.Mock(), mock.Mock())
