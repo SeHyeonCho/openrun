@@ -5,7 +5,7 @@ import { sleep } from 'k6';
 import exec from 'k6/execution';
 import { Counter } from 'k6/metrics';
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8080';
 const LOADTEST_TOKEN = __ENV.LOADTEST_TOKEN;
 const LOADTEST_TOKEN_HEADER = 'X-Loadtest-Token';
 const SEAT_TYPE = __ENV.SEAT_TYPE;

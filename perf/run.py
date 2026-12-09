@@ -35,7 +35,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, 'perf', 'k6', 'hold-session.js')
 OUT_DIR = os.path.join(ROOT, 'perf', 'out')
 RESULTS_DIR = os.path.join(ROOT, 'docs', 'perf', 'results')
-BASE_URL = 'http://localhost:8080'
+# 앱을 이 주소에만 열고 k6도 이 주소로 붙는다. 모든 주소에 열면 다른 프로세스가 SO_REUSEADDR로 127.0.0.1:8080을
+# 따로 잡아 키를 담은 연결을 받을 수 있다
+APP_ADDRESS = '127.0.0.1'
+BASE_URL = f'http://{APP_ADDRESS}:8080'
 PROMETHEUS_URL = 'http://localhost:9090'
 GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
 WARMUP_SECONDS = 60
@@ -460,7 +463,7 @@ def start_app(children, jar, run_dir, management_address, token):
         app = spawn(children, 'app',
                     [java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
                      f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
-                     f'--server.tomcat.threads.max={TOMCAT_THREADS}',
+                     f'--server.tomcat.threads.max={TOMCAT_THREADS}', f'--server.address={APP_ADDRESS}',
                      f'--management.server.address={management_address}'], cwd=ROOT,
                     stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
     return wait_until_ready(app, run_dir)

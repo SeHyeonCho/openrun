@@ -157,6 +157,24 @@ class LoadTestTokenTest(unittest.TestCase):
             run.stop_children(children)
             app.send_signal.assert_called_once_with(run.signal.SIGTERM)
 
+    def test_app_and_k6_use_one_loopback_address(self):
+        """앱은 127.0.0.1에만 열고 k6와 준비 확인도 그 주소로 붙는다. 모든 주소에 열면 다른 프로세스가
+        SO_REUSEADDR로 127.0.0.1:8080을 따로 잡아 키를 담은 연결을 받을 수 있다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized) as urlopen, \
+                mock.patch.object(run, 'listening_pids', return_value={4242}):
+            run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+            k6 = run.k6_command(run_dir, 'RESERVED', {'rows': 1, 'columns': 4, 'seats': 4, 'w': 10}, 5, 6)
+        self.assertIn('--server.address=127.0.0.1', popen.call_args.args[0])
+        self.assertEqual('127.0.0.1', run.urllib.parse.urlparse(urlopen.call_args.args[0]).hostname)
+        self.assertEqual('127.0.0.1', run.urllib.parse.urlparse(k6[k6.index('-e') + 1].split('=', 1)[1]).hostname)
+        with open(run.SCRIPT) as f:
+            self.assertIn("__ENV.BASE_URL || 'http://127.0.0.1:8080'", f.read())
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
         app = mock.Mock(pid=4242)
