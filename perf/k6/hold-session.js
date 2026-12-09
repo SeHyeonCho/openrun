@@ -106,10 +106,12 @@ export function setup() {
         redirects: 0,
         tags: { kind: 'setup' },
     });
-    if (res.status !== 200) {
-        exec.test.abort(`측정 데이터 준비 실패: ${res.status} ${res.body}`);
+    // 키를 담은 요청의 응답 본문은 받은 쪽이 키를 되돌려 줄 수 있어, 실패 메시지와 요약(setup_data)에 그대로 남기지 않는다
+    const dataset = res.status === 200 ? datasetOf(res) : null;
+    if (!dataset) {
+        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
+        exec.test.abort(`측정 데이터 준비 실패: ${res.status}. ${reason}`);
     }
-    const dataset = res.json();
     const startedAt = Date.now();
     return {
         dataset,
@@ -351,7 +353,8 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraPara
         responseCallback: http.expectedStatuses({ min: 200, max: 499 }),
     }, extraParams));
     const failed = res.status === 0 || res.status >= 500;
-    const code = problemCode(res);
+    // 키를 담은 요청의 응답 본문은 읽지 않는다(받은 쪽이 키를 되돌려 주면 지표 태그로 원시 기록에 남는다)
+    const code = LOADTEST_TOKEN_HEADER in extraHeaders ? null : problemCode(res);
     const unexpected = !failed && !isExpected(kind, res.status, code);
     if (failed) {
         failedRequests.add(1, { kind });
@@ -392,6 +395,26 @@ function groupOf(kind) {
         return 'login';
     }
     return READ_KINDS.has(kind) ? 'read' : 'write';
+}
+
+const BUYER_ID = /^b_[A-Za-z0-9_-]{22}$/;
+
+// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
+function datasetOf(res) {
+    let body;
+    try {
+        body = JSON.parse(res.body);
+    } catch (e) {
+        return null;
+    }
+    const ids = ['performanceId', 'showtimeId', 'warmupPerformanceId'];
+    if (!body || ids.some((key) => !Number.isSafeInteger(body[key]) || body[key] <= 0)
+        || !Array.isArray(body.buyerIds) || body.buyerIds.length === 0
+        || body.buyerIds.some((id) => typeof id !== 'string' || !BUYER_ID.test(id))) {
+        return null;
+    }
+    return { performanceId: body.performanceId, showtimeId: body.showtimeId,
+        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.slice() };
 }
 
 function problemCode(res) {
