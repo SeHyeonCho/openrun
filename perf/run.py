@@ -7,6 +7,7 @@ DB로 확정 중복과 매진 시간을 센다 → 서버 실패·무효를 판�
 예: python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3
 """
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import glob
@@ -18,6 +19,7 @@ import os
 import platform
 import re
 import resource
+import secrets
 import signal
 import statistics
 import subprocess
@@ -33,7 +35,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, 'perf', 'k6', 'hold-session.js')
 OUT_DIR = os.path.join(ROOT, 'perf', 'out')
 RESULTS_DIR = os.path.join(ROOT, 'docs', 'perf', 'results')
-BASE_URL = 'http://localhost:8080'
+# 앱을 이 주소에만 열고 k6도 이 주소로 붙는다. 모든 주소에 열면 다른 프로세스가 SO_REUSEADDR로 127.0.0.1:8080을
+# 따로 잡아 키를 담은 연결을 받을 수 있다
+APP_ADDRESS = '127.0.0.1'
+BASE_URL = f'http://{APP_ADDRESS}:8080'
 PROMETHEUS_URL = 'http://localhost:9090'
 GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
 WARMUP_SECONDS = 60
@@ -92,7 +97,52 @@ PRESETS = {
 }
 
 
+def handled_signals(signums):
+    """실행할 때 무시하도록 둔 신호(nohup의 SIGHUP, 백그라운드 실행의 SIGINT)는 빼, 측정 도구도 그대로 무시하게 한다."""
+    return [signum for signum in signums if signal.getsignal(signum) is not signal.SIG_IGN]
+
+
+def install_signal_handlers():
+    """측정 도구가 SIGTERM·SIGHUP으로 끝나도 run_once의 finally가 k6와 앱을 끄게, 신호를 예외로 바꾼다.
+    SIGKILL처럼 잡을 수 없는 종료에서는 k6와 앱이 남을 수 있다."""
+    def stop(signum, frame):
+        sys.exit(f'종료 신호({signal.Signals(signum).name})를 받아 k6와 앱을 정리하고 멈춘다')
+    for signum in handled_signals((signal.SIGTERM, signal.SIGHUP)):
+        signal.signal(signum, stop)
+
+
+DEFERRED_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+@contextlib.contextmanager
+def signals_deferred():
+    """이 구간에서 받은 종료 신호(Ctrl+C 포함)는 기록만 해 두고, 구간을 마친 뒤 멈춘다. 자식을 띄워 정리 목록에 담을 때와
+    k6·앱을 정리할 때 쓴다. 그 도중 신호가 예외로 바뀌면 접근 키를 가진 자식을 정리 코드가 모르거나 끄기 전에 빠져나간다."""
+    received = []
+
+    def defer(signum, frame):
+        received.append(signum)
+
+    previous = {signum: signal.signal(signum, defer) for signum in handled_signals(DEFERRED_SIGNALS)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+    if received:
+        sys.exit(f'종료 신호({signal.Signals(received[0]).name})를 받아, 하던 일을 마치고 멈춘다')
+
+
+def spawn(children, name, command, **kwargs):
+    """자식 프로세스를 띄워 run_once의 정리 목록(children)에 담는다. 띄우는 중이나 담기 전에 받은 종료 신호는 담은 뒤에
+    처리해, 키를 받은 자식이 정리 범위 밖에 남지 않게 한다."""
+    with signals_deferred():
+        children[name] = subprocess.Popen(command, **kwargs)
+    return children[name]
+
+
 def main():
+    install_signal_handlers()
     args = parse_args()
     raise_open_file_limit()
     preset = dict(PRESETS[args.scenario])
@@ -177,15 +227,20 @@ def require_mysql():
 
 def require_port_free():
     for port in [8080, 8081]:
-        out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True).stdout.strip()
-        if out:
-            sys.exit(f'{port} 포트를 다른 프로세스(PID {out})가 쓰고 있다. 그 프로세스를 직접 정리한 뒤 다시 실행한다')
+        pids = listening_pids(port)
+        if pids:
+            sys.exit(f'{port} 포트를 다른 프로세스(PID {", ".join(map(str, sorted(pids)))})가 쓰고 있다. '
+                     '그 프로세스를 직접 정리한 뒤 다시 실행한다')
 
 
 def build_jar():
+    """bootJar가 만든 실행 jar. 여럿이거나 없으면 어느 코드를 재는지 정할 수 없어 고르지 않고 멈춘다."""
     subprocess.run(['./gradlew', 'bootJar', '-q'], cwd=ROOT, check=True)
     jars = [j for j in glob.glob(os.path.join(ROOT, 'build', 'libs', '*.jar')) if not j.endswith('-plain.jar')]
-    return max(jars, key=os.path.getmtime)
+    if len(jars) != 1:
+        found = ', '.join(os.path.basename(j) for j in jars) or '없음'
+        sys.exit(f'build/libs의 실행 jar를 하나로 정할 수 없다({found}). ./gradlew clean bootJar 뒤 다시 실행한다')
+    return jars[0]
 
 
 def run_once(args, preset, jar, label, n):
@@ -201,21 +256,24 @@ def run_once(args, preset, jar, label, n):
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
     require_port_free()
-    app = start_app(jar, run_dir, args.management_address)
+    token = loadtest_token()
+    # 앱과 k6는 띄우는 순간 이 목록에 담겨, 그 뒤 어디서 예외·중단이 나도 finally가 끈다
+    children = {}
     try:
-        k6_cmd = ['k6', 'run', '--quiet',
-                  '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={args.seat_type}',
-                  '-e', f'ROWS={preset["rows"]}', '-e', f'COLUMNS={preset["columns"]}',
-                  '-e', f'SEATS={preset["seats"]}', '-e', f'BUYERS={buyers}', '-e', f'SESSIONS={sessions}',
-                  '-e', f'RUSH_SECONDS={preset["w"]}', '-e', f'SUMMARY_PATH={os.path.join(run_dir, "summary.json")}',
-                  '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
+        app = start_app(children, jar, run_dir, args.management_address, token)
+        k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
-            k6 = subprocess.Popen(k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
-                                  env=dict(os.environ, K6_CSV_TIME_FORMAT='unix_milli'))
-            monitor = Monitor(k6, app, args.k6_memory_limit_mb)
+            # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
+            require_started_app_listening(app)
+            k6 = spawn(children, 'k6', k6_cmd, cwd=ROOT, stdout=k6_log, stderr=subprocess.STDOUT,
+                       env=k6_environment(token))
+            watcher = AppWatcher(k6, app)
+            watcher.start()
+            monitor = Monitor(k6, args.k6_memory_limit_mb)
             monitor.start()
             k6.wait()
             monitor.stop()
+            watcher.stop()
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
@@ -223,10 +281,14 @@ def run_once(args, preset, jar, label, n):
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
-        if monitor.app_died:
-            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다')
+        if watcher.app_died:
+            run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
+        if watcher.listener_lost:
+            run['server_failures'].append('측정 중 앱이 8080을 더 듣지 않았다(확인한 뒤 k6도 멈췄다)')
+        if watcher.error:
+            run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
     finally:
-        shutdown_seconds = stop_app(app)
+        shutdown_seconds = stop_children(children)
     run['aggregated_at'] = iso_now()
     run['shutdown_seconds'] = shutdown_seconds
     if shutdown_seconds is None:
@@ -366,13 +428,48 @@ def local_iso(epoch_ms):
     return dt.datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec='seconds')
 
 
-def start_app(jar, run_dir, management_address):
-    log = open(os.path.join(run_dir, 'app.log'), 'w')
-    app = subprocess.Popen([java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
-                            f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
-                            f'--server.tomcat.threads.max={TOMCAT_THREADS}',
-                            f'--management.server.address={management_address}'], cwd=ROOT,
-                           stdout=log, stderr=subprocess.STDOUT)
+def loadtest_token():
+    """측정 전용 API 접근 키. LOADTEST_TOKEN이 있으면 그 값을, 없으면 측정마다 새로 만든다.
+    앱과 k6에 환경변수로만 넘겨 명령 인자(ps)와 결과 기록에 남지 않게 한다."""
+    return os.environ.get('LOADTEST_TOKEN') or secrets.token_urlsafe(32)
+
+
+def k6_command(run_dir, seat_type, preset, buyers, sessions):
+    """k6 실행 명령. k6는 --config가 없으면 사용자 설정 파일(OS 설정 폴더의 k6/config.json)을 읽어 httpDebug 같은
+    값을 적용하므로, 측정 폴더에 빈 설정 파일을 만들어 넘겨 그 파일을 읽지 않게 한다."""
+    config = os.path.join(run_dir, 'k6-config.json')
+    with open(config, 'w') as f:
+        f.write('{}\n')
+    return ['k6', 'run', '--quiet', '--config', config,
+            '-e', f'BASE_URL={BASE_URL}', '-e', f'SEAT_TYPE={seat_type}',
+            '-e', f'ROWS={preset["rows"]}', '-e', f'COLUMNS={preset["columns"]}',
+            '-e', f'SEATS={preset["seats"]}', '-e', f'BUYERS={buyers}', '-e', f'SESSIONS={sessions}',
+            '-e', f'RUSH_SECONDS={preset["w"]}', '-e', f'SUMMARY_PATH={os.path.join(run_dir, "summary.json")}',
+            '--out', f'csv={os.path.join(run_dir, "raw.csv.gz")}', SCRIPT]
+
+
+def k6_environment(token):
+    """k6에 넘길 환경. 셸의 K6_HTTP_DEBUG는 요청 헤더(접근 키)를 k6 로그에 찍으므로 빼고 넘긴다.
+    사용자 설정 파일의 httpDebug는 k6_command가 빈 설정 파일을 넘겨 막는다."""
+    env = {key: value for key, value in os.environ.items() if key != 'K6_HTTP_DEBUG'}
+    env.update(K6_CSV_TIME_FORMAT='unix_milli', LOADTEST_TOKEN=token)
+    return env
+
+
+def start_app(children, jar, run_dir, management_address, token):
+    """앱을 띄워 정리 목록에 담고 준비될 때까지 기다린다. 준비 확인이 어떤 예외나 중단으로 끝나도 앱은 이미 목록에 있어
+    run_once의 정리가 끈다."""
+    with open(os.path.join(run_dir, 'app.log'), 'w') as log:
+        app = spawn(children, 'app',
+                    [java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
+                     f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
+                     f'--server.tomcat.threads.max={TOMCAT_THREADS}', f'--server.address={APP_ADDRESS}',
+                     f'--management.server.address={management_address}'], cwd=ROOT,
+                    stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
+    return wait_until_ready(app, run_dir)
+
+
+def wait_until_ready(app, run_dir):
     deadline = time.time() + 120
     while time.time() < deadline:
         if app.poll() is not None:
@@ -381,12 +478,63 @@ def start_app(jar, run_dir, management_address):
             urllib.request.urlopen(f'{BASE_URL}/api/me', timeout=2)
         except urllib.error.HTTPError as e:
             if e.code == 401:
+                require_started_app_listening(app)
                 return app
         except OSError:
             pass
         time.sleep(1)
-    app.kill()
     sys.exit('앱이 120초 안에 응답하지 않았다')
+
+
+LSOF_TIMEOUT_SECONDS = 5
+WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
+
+
+def app_listening(app):
+    """띄운 앱이 아직 8080을 듣고 있는지. 그 프로세스의 소켓만 본다(측정 중 다른 프로세스를 다 훑지 않게).
+    듣고 있으면 True, 듣지 않으면(lsof가 종료 코드 1에 출력이 없음) False다. 조회가 시간을 넘기거나 그 밖의 결과면
+    알 수 없으므로 예외로 올려, 감시를 잃은 것(측정 무효)으로 다루게 한다."""
+    result = subprocess.run(['lsof', '-a', '-p', str(app.pid), '-iTCP:8080', '-sTCP:LISTEN', '-t'],
+                            capture_output=True, text=True, timeout=LSOF_TIMEOUT_SECONDS)
+    if result.returncode == 0 and str(app.pid) in result.stdout.split():
+        return True
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return False
+    raise RuntimeError(f'앱의 8080 포트를 확인하지 못했다(lsof 종료 코드 {result.returncode}, {result.stderr.strip()[:80]})')
+
+
+def listening_pids(port):
+    """port를 듣는 프로세스들. 조회가 시간 제한을 넘기면 예외로 올려, 준비 확인이 끝없이 기다리지 않고 앱을 끄게 한다."""
+    out = subprocess.run(['lsof', '-ti', f'tcp:{port}', '-sTCP:LISTEN'], capture_output=True, text=True,
+                         timeout=LSOF_TIMEOUT_SECONDS).stdout
+    return {int(pid) for pid in out.split() if pid.isdigit()}
+
+
+def require_started_app_listening(app):
+    """401을 준 쪽이 띄운 앱인지 확인한다. 포트 검사와 앱 시작 사이에 다른 프로세스가 8080을 잡았으면
+    키를 담은 요청이 그쪽으로 가므로, 듣는 프로세스가 띄운 앱 하나가 아니거나 확인할 수 없으면 멈춘다."""
+    listeners = listening_pids(8080)
+    if listeners != {app.pid}:
+        sys.exit(f'8080을 듣는 프로세스({sorted(listeners) or "확인 못 함"})가 띄운 앱(PID {app.pid})이 아니다. '
+                 '접근 키를 보내지 않고 멈춘다')
+
+
+def stop_children(children):
+    """정리 목록의 k6를 먼저 끄고 앱에 종료 신호를 보내 정상 종료 시간을 돌려준다(앱이 없거나 정상 종료가 늦으면 None).
+    정리하는 동안 받은 종료 신호는 정리를 마친 뒤 처리한다."""
+    shutdown_seconds = None
+    with signals_deferred():
+        stop_k6(children.get('k6'))
+        if children.get('app') is not None:
+            shutdown_seconds = stop_app(children['app'])
+    return shutdown_seconds
+
+
+def stop_k6(k6):
+    """측정이 예외나 중단으로 끝나도 k6가 앱 없이 키를 담은 요청을 계속 보내지 않게 끈다."""
+    if k6 is not None and k6.poll() is None:
+        k6.kill()
+        k6.wait()
 
 
 def stop_app(app):
@@ -425,15 +573,56 @@ def cpu_seconds(pid):
     return seconds + (int(days) * 86400 if days else 0)
 
 
-class Monitor:
-    """k6의 CPU·메모리와 앱 프로세스 생존을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+class AppWatcher:
+    """측정 중 띄운 앱이 살아 있고 8080을 듣고 있는지 지표 수집과 따로 본다. 시작하자마자 한 번, 그 뒤로는 확인을 마칠 때마다 1초 쉬고 본다.
+    앱이 끝났거나 8080을 더 듣지 않으면(그레이스풀 종료 중 등) k6를 멈추고, 감시가 예외로 끝나 더 볼 수 없게 돼도
+    k6를 멈춘다. 확인 한 번은 lsof 시간 제한(LSOF_TIMEOUT_SECONDS)까지 걸릴 수 있어, 그런 일이 생긴 뒤 k6를 멈추기까지
+    (진행 중인 확인 + 간격 1초 + 다음 확인, 최대 11초쯤) k6가 보낸 요청은 막지 못한다."""
 
-    def __init__(self, k6, app, memory_limit_mb):
-        self.k6, self.app, self.memory_limit_mb = k6, app, memory_limit_mb
+    def __init__(self, k6, app):
+        self.k6, self.app = k6, app
+        self.app_died = False
+        self.listener_lost = False
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
+        self._stop.set()
+        self._thread.join(timeout=WATCHER_STOP_SECONDS)
+
+    def check(self):
+        if self.app_died or self.listener_lost:
+            return
+        if self.app.poll() is not None:
+            self.app_died = True
+            self.k6.kill()
+        elif not app_listening(self.app):
+            self.listener_lost = True
+            self.k6.kill()
+
+    def _run(self):
+        try:
+            self.check()
+            while not self._stop.wait(1):
+                self.check()
+        except Exception as e:
+            self.error = repr(e)
+            self.k6.kill()
+
+
+class Monitor:
+    """k6의 CPU·메모리를 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+
+    def __init__(self, k6, memory_limit_mb):
+        self.k6, self.memory_limit_mb = k6, memory_limit_mb
         self.cpu_max_ratio = 0.0
         self.memory_max_mb = 0.0
         self.memory_exceeded = False
-        self.app_died = False
         self.cpu_samples = 0
         self.memory_samples = 0
         self.error = None
@@ -457,8 +646,6 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
-            if self.app.poll() is not None:
-                self.app_died = True
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2

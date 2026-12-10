@@ -29,14 +29,20 @@ class LoadTestRoutesAbsentTest {
     private ApplicationContext context;
 
     @Test
-    @DisplayName("측정 전용 프로필이 아니면 측정용 로그인 경로와 그 빈이 없다")
+    @DisplayName("측정 전용 프로필이 아니면 측정 전용 경로를 로그인 없이 허용하지 않고, 측정용 로그인 빈도 없다")
     void loginRouteIsAbsentWithoutLoadTestProfile() throws Exception {
         mockMvc.perform(post("/api/loadtest/login").with(csrf())
+                        .header("X-Loadtest-Token", "test-loadtest-token-0123456789abcdef")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"buyerId": "b_any"}
                                 """))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/loadtest/dataset").with(csrf())
+                        .header("X-Loadtest-Token", "test-loadtest-token-0123456789abcdef")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized());
         assertThat(context.getBeanNamesForType(LoadTestBuyerService.class)).isEmpty();
         assertThat(context.getBeanNamesForType(LoadTestLoginController.class)).isEmpty();
     }

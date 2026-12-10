@@ -1,5 +1,6 @@
 KAKAO_CLIENT_ID: test-kakao-client-id
 KAKAO_CLIENT_SECRET: test-kakao-client-secret
+LOADTEST_TOKEN: test-loadtest-token-0123456789abcdef
 server:
   tomcat:
     mbeanregistry:

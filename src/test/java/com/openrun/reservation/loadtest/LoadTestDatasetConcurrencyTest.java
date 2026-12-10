@@ -24,6 +24,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -36,6 +37,9 @@ import tools.jackson.databind.json.JsonMapper;
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
 @ActiveProfiles("loadtest")
 class LoadTestDatasetConcurrencyTest {
+
+    @Value("${LOADTEST_TOKEN}")
+    private String loadTestToken;
 
     private static final int BUYERS = 20;
     private static final int SEATS = 4;
@@ -128,6 +132,7 @@ class LoadTestDatasetConcurrencyTest {
     private LoadTestDatasetResponse prepare(Instant salesOpenAt, Instant salesCloseAt) throws Exception {
         String token = csrfToken();
         HttpResponse<String> response = send(HttpRequest.newBuilder(uri("/api/loadtest/dataset"))
+                .header("X-Loadtest-Token", loadTestToken)
                 .header("Cookie", "XSRF-TOKEN=" + token)
                 .header("X-XSRF-TOKEN", token)
                 .header("Content-Type", "application/json")
@@ -143,6 +148,7 @@ class LoadTestDatasetConcurrencyTest {
     private Session login(String buyerId) throws Exception {
         String token = csrfToken();
         HttpResponse<String> response = send(HttpRequest.newBuilder(uri("/api/loadtest/login"))
+                .header("X-Loadtest-Token", loadTestToken)
                 .header("Cookie", "XSRF-TOKEN=" + token)
                 .header("X-XSRF-TOKEN", token)
                 .header("Content-Type", "application/json")

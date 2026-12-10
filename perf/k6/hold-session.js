@@ -5,7 +5,9 @@ import { sleep } from 'k6';
 import exec from 'k6/execution';
 import { Counter } from 'k6/metrics';
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8080';
+const LOADTEST_TOKEN = __ENV.LOADTEST_TOKEN;
+const LOADTEST_TOKEN_HEADER = 'X-Loadtest-Token';
 const SEAT_TYPE = __ENV.SEAT_TYPE;
 const ROWS = Number(__ENV.ROWS || 0);
 const COLUMNS = Number(__ENV.COLUMNS || 0);
@@ -82,6 +84,9 @@ export const options = {
 };
 
 export function setup() {
+    if (!LOADTEST_TOKEN) {
+        exec.test.abort('LOADTEST_TOKEN이 없다. perf/run.py로 실행하거나 앱과 같은 접근 키를 넘긴다');
+    }
     const jar = new http.CookieJar();
     http.get(`${BASE_URL}/api/me`, { jar, tags: { kind: 'setup' } });
     const setupStartedAt = Date.now();
@@ -97,13 +102,16 @@ export function setup() {
     const res = http.post(`${BASE_URL}/api/loadtest/dataset`, JSON.stringify(request), {
         jar,
         timeout: '120s',
-        headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar) },
+        headers: { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': xsrfToken(jar), [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN },
+        redirects: 0,
         tags: { kind: 'setup' },
     });
-    if (res.status !== 200) {
-        exec.test.abort(`측정 데이터 준비 실패: ${res.status} ${res.body}`);
+    // 키를 담은 요청의 응답 본문은 받은 쪽이 키를 되돌려 줄 수 있어, 실패 메시지와 요약(setup_data)에 그대로 남기지 않는다
+    const dataset = res.status === 200 ? datasetOf(res) : null;
+    if (!dataset) {
+        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
+        exec.test.abort(`측정 데이터 준비 실패: ${res.status}. ${reason}`);
     }
-    const dataset = res.json();
     const startedAt = Date.now();
     return {
         dataset,
@@ -319,11 +327,13 @@ function login(ctx) {
     if (page.stopped || page.failed) {
         return page.stopped ? 'stopped' : 'failed';
     }
-    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }));
+    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
+        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN }, { redirects: 0 });
     return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
 }
 
-function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
+// 접근 키를 담은 요청은 extraParams로 redirects: 0을 넘겨, 다른 출처로 리다이렉트될 때 키가 따라가지 않게 한다
+function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraParams = {}) {
     if (Date.now() >= ctx.data.measureEnd) {
         return { stopped: true, ok: false };
     }
@@ -335,15 +345,16 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}) {
         headers['Content-Type'] = 'application/json';
         headers['X-XSRF-TOKEN'] = xsrfToken(ctx.jar);
     }
-    const res = http.request(method, `${BASE_URL}${path}`, body, {
+    const res = http.request(method, `${BASE_URL}${path}`, body, Object.assign({
         jar: ctx.jar,
         headers,
         timeout: REQUEST_TIMEOUT,
         tags: { kind },
         responseCallback: http.expectedStatuses({ min: 200, max: 499 }),
-    });
+    }, extraParams));
     const failed = res.status === 0 || res.status >= 500;
-    const code = problemCode(res);
+    // 키를 담은 요청의 응답 본문은 읽지 않는다(받은 쪽이 키를 되돌려 주면 지표 태그로 원시 기록에 남는다)
+    const code = LOADTEST_TOKEN_HEADER in extraHeaders ? null : problemCode(res);
     const unexpected = !failed && !isExpected(kind, res.status, code);
     if (failed) {
         failedRequests.add(1, { kind });
@@ -384,6 +395,26 @@ function groupOf(kind) {
         return 'login';
     }
     return READ_KINDS.has(kind) ? 'read' : 'write';
+}
+
+const BUYER_ID = /^b_[A-Za-z0-9_-]{22}$/;
+
+// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
+function datasetOf(res) {
+    let body;
+    try {
+        body = JSON.parse(res.body);
+    } catch (e) {
+        return null;
+    }
+    const ids = ['performanceId', 'showtimeId', 'warmupPerformanceId'];
+    if (!body || ids.some((key) => !Number.isSafeInteger(body[key]) || body[key] <= 0)
+        || !Array.isArray(body.buyerIds) || body.buyerIds.length === 0
+        || body.buyerIds.some((id) => typeof id !== 'string' || !BUYER_ID.test(id))) {
+        return null;
+    }
+    return { performanceId: body.performanceId, showtimeId: body.showtimeId,
+        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.slice() };
 }
 
 function problemCode(res) {

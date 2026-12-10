@@ -31,7 +31,6 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/showtimes/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/performances/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/orders/*").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/loadtest/**").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
                 .csrf(csrf -> csrf.spa().csrfTokenRepository(csrfTokenRepository))
@@ -58,7 +57,7 @@ public class SecurityConfig {
         return repository;
     }
 
-    private void writeProblem(HttpServletResponse response, HttpStatus status, Clock clock) throws IOException {
+    static void writeProblem(HttpServletResponse response, HttpStatus status, Clock clock) throws IOException {
         response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         response.getWriter().write("""

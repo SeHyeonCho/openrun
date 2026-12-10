@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -78,6 +79,320 @@ class JudgeSummaryTest(unittest.TestCase):
         """k6 요약이 없으면 무효다"""
         _, verdict = self.judge(None)
         self.assertEqual('invalid', verdict)
+
+
+class LoadTestTokenTest(unittest.TestCase):
+    """측정 전용 API 접근 키는 측정마다 만들고, 앱에는 명령 인자가 아니라 환경변수로 넘긴다."""
+
+    def test_generated_when_absent(self):
+        """LOADTEST_TOKEN이 없으면 앱이 받아들이는 길이(32자 이상)의 키를 측정마다 새로 만든다"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('LOADTEST_TOKEN', None)
+            first, second = run.loadtest_token(), run.loadtest_token()
+        self.assertGreaterEqual(len(first), 32)
+        self.assertNotEqual(first, second)
+
+    def test_given_token_is_used(self):
+        """LOADTEST_TOKEN이 있으면 그 값을 쓴다(원격 서버를 잴 때)"""
+        with mock.patch.dict(os.environ, {'LOADTEST_TOKEN': 'given-token'}):
+            self.assertEqual('given-token', run.loadtest_token())
+
+    def test_k6_environment_drops_http_debug(self):
+        """셸에 K6_HTTP_DEBUG가 켜져 있어도 k6에는 넘기지 않아, 요청 헤더(접근 키)가 k6 로그에 찍히지 않는다"""
+        with mock.patch.dict(os.environ, {'K6_HTTP_DEBUG': 'full', 'PATH': os.environ.get('PATH', '')}):
+            env = run.k6_environment('secret-token-0123456789abcdef0123')
+        self.assertNotIn('K6_HTTP_DEBUG', env)
+        self.assertEqual('secret-token-0123456789abcdef0123', env['LOADTEST_TOKEN'])
+        self.assertEqual('unix_milli', env['K6_CSV_TIME_FORMAT'])
+        self.assertIn('PATH', env)
+
+    def test_k6_ignores_user_config_file(self):
+        """사용자 k6 설정 파일(httpDebug 등)을 읽지 않게, 측정 폴더의 빈 설정 파일을 --config로 넘긴다"""
+        preset = {'rows': 1, 'columns': 4, 'seats': 4, 'w': 10}
+        with tempfile.TemporaryDirectory() as run_dir:
+            command = run.k6_command(run_dir, 'RESERVED', preset, 5, 6)
+            config = command[command.index('--config') + 1]
+            self.assertEqual(os.path.join(run_dir, 'k6-config.json'), config)
+            with open(config) as f:
+                self.assertEqual({}, json.load(f))
+        self.assertFalse(any('http-debug' in part for part in command))
+        self.assertEqual(run.SCRIPT, command[-1])
+
+    def start(self, listeners):
+        """8080에서 401을 받은 뒤 듣는 프로세스가 listeners인 경우로 앱을 띄운다."""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app), \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', return_value=listeners):
+            return run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123'), app
+
+    def test_ready_only_when_listener_is_started_app(self):
+        """8080을 듣는 프로세스가 띄운 앱 하나일 때만 준비된 것으로 본다"""
+        started, app = self.start({4242})
+        self.assertIs(app, started)
+
+    def test_stops_before_sending_key_when_listener_differs(self):
+        """다른 프로세스가 8080을 듣거나 확인할 수 없으면 키를 보내기 전에 앱을 끄고 멈춘다"""
+        for listeners in [{9999}, {4242, 9999}, set()]:
+            with self.assertRaises(SystemExit):
+                self.start(listeners)
+
+    def test_app_stopped_when_readiness_check_raises(self):
+        """듣는 프로세스를 확인하다 예외가 나도(lsof 없음·시간 초과 등) 앱은 이미 정리 목록에 있어, 정리가 앱을 끈다"""
+        for error in [FileNotFoundError('lsof'), run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)]:
+            app = mock.Mock(pid=4242)
+            app.poll.return_value = None
+            children = {}
+            unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+            with tempfile.TemporaryDirectory() as run_dir, \
+                    mock.patch.object(run.subprocess, 'Popen', return_value=app), \
+                    mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                    mock.patch.object(run, 'listening_pids', side_effect=error):
+                with self.assertRaises(type(error)):
+                    run.start_app(children, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+            self.assertIs(app, children['app'])
+            run.stop_children(children)
+            app.send_signal.assert_called_once_with(run.signal.SIGTERM)
+
+    def test_app_and_k6_use_one_loopback_address(self):
+        """앱은 127.0.0.1에만 열고 k6와 준비 확인도 그 주소로 붙는다. 모든 주소에 열면 다른 프로세스가
+        SO_REUSEADDR로 127.0.0.1:8080을 따로 잡아 키를 담은 연결을 받을 수 있다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized) as urlopen, \
+                mock.patch.object(run, 'listening_pids', return_value={4242}):
+            run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+            k6 = run.k6_command(run_dir, 'RESERVED', {'rows': 1, 'columns': 4, 'seats': 4, 'w': 10}, 5, 6)
+        self.assertIn('--server.address=127.0.0.1', popen.call_args.args[0])
+        self.assertEqual('127.0.0.1', run.urllib.parse.urlparse(urlopen.call_args.args[0]).hostname)
+        self.assertEqual('127.0.0.1', run.urllib.parse.urlparse(k6[k6.index('-e') + 1].split('=', 1)[1]).hostname)
+        with open(run.SCRIPT) as f:
+            self.assertIn("__ENV.BASE_URL || 'http://127.0.0.1:8080'", f.read())
+
+    def test_app_gets_token_only_through_environment(self):
+        """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', return_value={4242}):
+            run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+        command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
+        self.assertEqual('secret-token-0123456789abcdef0123', kwargs['env']['LOADTEST_TOKEN'])
+        self.assertFalse(any('secret-token' in part for part in command))
+
+
+class BuildJarTest(unittest.TestCase):
+    """측정할 jar를 하나로 정할 수 없으면 고르지 않고 측정 전에 멈춘다."""
+
+    def jars(self, names):
+        with mock.patch.object(run.subprocess, 'run'), \
+                mock.patch.object(run.glob, 'glob', return_value=[os.path.join('build', 'libs', n) for n in names]):
+            return run.build_jar()
+
+    def test_single_jar_is_used(self):
+        """실행 jar가 하나면 그것을 쓰고 -plain jar는 보지 않는다"""
+        self.assertTrue(self.jars(['reservation-0.0.1-SNAPSHOT.jar', 'reservation-0.0.1-SNAPSHOT-plain.jar'])
+                        .endswith('reservation-0.0.1-SNAPSHOT.jar'))
+
+    def test_stops_when_ambiguous_or_missing(self):
+        """실행 jar가 여럿이거나 없으면 어느 것을 쟀는지 정할 수 없어 멈춘다"""
+        for names in [['reservation-0.0.1-SNAPSHOT.jar', 'reservation-0.0.2-SNAPSHOT.jar'], []]:
+            with self.assertRaises(SystemExit):
+                self.jars(names)
+
+
+class StopK6WithAppTest(unittest.TestCase):
+    """측정 중 앱이 끝난 것을 확인하거나 측정이 중단되면 k6를 멈춰, 그 뒤로 다른 프로세스가 포트를 잡아도 키를 더 보내지 않는다."""
+
+    def test_watcher_kills_k6_when_app_dies(self):
+        """앱 감시가 앱 종료를 보면 기록하고 k6를 한 번 멈춘다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = 1
+        watcher = run.AppWatcher(k6, app)
+        watcher.check()
+        watcher.check()
+        self.assertTrue(watcher.app_died)
+        k6.kill.assert_called_once()
+
+    def test_watcher_leaves_k6_while_app_runs(self):
+        """앱이 살아 있고 8080을 듣고 있으면 k6를 건드리지 않는다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = None
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(run, 'app_listening', return_value=True):
+            watcher.check()
+        self.assertFalse(watcher.app_died)
+        self.assertFalse(watcher.listener_lost)
+        k6.kill.assert_not_called()
+
+    def test_watcher_kills_k6_when_app_stops_listening(self):
+        """앱이 살아 있어도 8080을 더 듣지 않으면(그레이스풀 종료 중 등) k6를 한 번 멈춘다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = None
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(run, 'app_listening', return_value=False):
+            watcher.check()
+            watcher.check()
+        self.assertTrue(watcher.listener_lost)
+        k6.kill.assert_called_once()
+
+    def lsof(self, returncode, stdout='', stderr=''):
+        return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_app_listening_three_outcomes(self):
+        """lsof 결과를 듣고 있음(PID 있음), 듣지 않음(종료 코드 1·빈 출력), 알 수 없음(그 밖)으로 나눈다"""
+        app = mock.Mock(pid=4242)
+        with mock.patch.object(run.subprocess, 'run', return_value=self.lsof(0, '4242\n')):
+            self.assertTrue(run.app_listening(app))
+        with mock.patch.object(run.subprocess, 'run', return_value=self.lsof(1)):
+            self.assertFalse(run.app_listening(app))
+        for result in [self.lsof(1, '', 'lsof: status error'), self.lsof(2), self.lsof(0, '')]:
+            with mock.patch.object(run.subprocess, 'run', return_value=result):
+                with self.assertRaises(RuntimeError):
+                    run.app_listening(app)
+
+    def test_app_listening_is_bounded(self):
+        """lsof에 시간 제한을 두고, 넘기면 예외로 올려 감시를 잃은 것으로 본다"""
+        app = mock.Mock(pid=4242)
+        timeout = run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)
+        with mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            with self.assertRaises(run.subprocess.TimeoutExpired):
+                run.app_listening(app)
+        self.assertEqual(run.LSOF_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
+    def test_listening_pids_is_bounded(self):
+        """준비 확인과 k6 직전 확인이 쓰는 듣는 프로세스 조회에도 같은 시간 제한을 두고, 넘기면 예외로 올린다"""
+        timeout = run.subprocess.TimeoutExpired('lsof', run.LSOF_TIMEOUT_SECONDS)
+        with mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            with self.assertRaises(run.subprocess.TimeoutExpired):
+                run.listening_pids(8080)
+        self.assertEqual(run.LSOF_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
+    def test_watcher_stop_does_not_wait_forever(self):
+        """감시가 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어간다"""
+        watcher = run.AppWatcher(mock.Mock(), mock.Mock())
+        watcher._thread = mock.Mock()
+        watcher.stop()
+        self.assertIsNotNone(watcher._thread.join.call_args.kwargs.get('timeout'))
+
+    def test_watcher_checks_right_away(self):
+        """감시는 1초를 기다리기 전에 바로 한 번 확인해, k6를 띄운 직후의 틈을 줄인다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.return_value = 1
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(watcher._stop, 'wait', return_value=True):
+            watcher._run()
+        k6.kill.assert_called_once()
+
+    def test_watcher_kills_k6_when_supervision_is_lost(self):
+        """앱 감시가 예외로 끝나면 앱 생존을 더 볼 수 없으므로 k6를 멈추고 이유를 남긴다"""
+        k6, app = mock.Mock(), mock.Mock()
+        app.poll.side_effect = OSError('poll failed')
+        watcher = run.AppWatcher(k6, app)
+        with mock.patch.object(watcher._stop, 'wait', return_value=True):
+            watcher._run()
+        k6.kill.assert_called_once()
+        self.assertIn('poll failed', watcher.error)
+
+    def test_monitor_does_not_watch_app(self):
+        """지표 수집(Monitor)이 예외로 끝나도 앱 감시는 따로 돌도록, Monitor는 앱을 받지 않는다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        self.assertFalse(hasattr(monitor, 'check_app'))
+
+    def test_termination_signals_run_cleanup(self):
+        """SIGTERM·SIGHUP을 받으면 예외로 바꿔 finally의 k6·앱 정리가 돌게 한다"""
+        installed = {}
+        with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                mock.patch.object(run.signal, 'signal', side_effect=lambda sig, handler: installed.__setitem__(sig, handler)):
+            run.install_signal_handlers()
+        self.assertEqual({run.signal.SIGTERM, run.signal.SIGHUP}, set(installed))
+        with self.assertRaises(SystemExit):
+            installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
+
+    def test_signal_during_cleanup_is_deferred(self):
+        """정리 중에 종료 신호(Ctrl+C 포함)가 와도 정리를 끝까지 하고, 정리가 끝난 뒤 받아 둔 신호로 멈춘다"""
+        for signum in [run.signal.SIGTERM, run.signal.SIGHUP, run.signal.SIGINT]:
+            installed = {}
+            with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                    mock.patch.object(run.signal, 'signal',
+                                      side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+                cleaned = []
+                with self.assertRaises(SystemExit):
+                    with run.signals_deferred():
+                        installed[signum](signum, None)
+                        cleaned.append('app')
+            self.assertEqual(['app'], cleaned)
+
+    def test_ignored_signals_stay_ignored(self):
+        """실행할 때 무시하도록 둔 신호(nohup의 SIGHUP, 백그라운드 실행의 SIGINT)는 측정 도구도 그대로 무시한다"""
+        ignored = {run.signal.SIGHUP, run.signal.SIGINT}
+
+        def current(sig):
+            return run.signal.SIG_IGN if sig in ignored else run.signal.SIG_DFL
+
+        for enter in [run.install_signal_handlers, lambda: run.signals_deferred().__enter__()]:
+            installed = {}
+            with mock.patch.object(run.signal, 'getsignal', side_effect=current), \
+                    mock.patch.object(run.signal, 'signal',
+                                      side_effect=lambda sig, h: installed.__setitem__(sig, h) or None):
+                enter()
+            self.assertEqual({run.signal.SIGTERM}, set(installed))
+
+    def test_cleanup_without_signal_returns_normally(self):
+        """정리 중에 신호가 없으면 그대로 끝난다"""
+        with mock.patch.object(run.signal, 'signal', return_value=None):
+            with run.signals_deferred():
+                pass
+
+    def test_child_is_owned_even_if_signal_arrives_while_spawning(self):
+        """자식을 띄우는 중이나 정리 목록에 담기 전에 종료 신호가 와도, 담은 뒤에 멈춰 정리가 그 자식을 안다"""
+        child = mock.Mock()
+        installed = {}
+
+        def popen(*args, **kwargs):
+            installed[run.signal.SIGTERM](run.signal.SIGTERM, None)
+            return child
+
+        children = {}
+        with mock.patch.object(run.signal, 'getsignal', return_value=run.signal.SIG_DFL), \
+                mock.patch.object(run.signal, 'signal', side_effect=lambda sig, h: installed.__setitem__(sig, h) or None), \
+                mock.patch.object(run.subprocess, 'Popen', side_effect=popen):
+            with self.assertRaises(SystemExit):
+                run.spawn(children, 'k6', ['k6', 'run'])
+        self.assertIs(child, children['k6'])
+
+    def test_stop_children_stops_k6_then_app(self):
+        """정리는 목록에 있는 k6를 먼저 끄고 앱에 종료 신호를 보낸다. 목록이 비어 있으면 아무것도 하지 않는다"""
+        order = []
+        k6, app = mock.Mock(), mock.Mock()
+        k6.poll.return_value = None
+        app.poll.return_value = None
+        k6.kill.side_effect = lambda: order.append('k6')
+        app.send_signal.side_effect = lambda sig: order.append('app')
+        self.assertIsNotNone(run.stop_children({'app': app, 'k6': k6}))
+        self.assertEqual(['k6', 'app'], order)
+        self.assertIsNone(run.stop_children({}))
+
+    def test_stop_k6_on_abort(self):
+        """측정이 어떤 이유로 끝나든 k6가 돌고 있으면 끄고 기다리고, 이미 끝났으면 그대로 둔다"""
+        running, finished = mock.Mock(), mock.Mock()
+        running.poll.return_value = None
+        finished.poll.return_value = 0
+        run.stop_k6(running)
+        run.stop_k6(finished)
+        run.stop_k6(None)
+        running.kill.assert_called_once()
+        running.wait.assert_called_once()
+        finished.kill.assert_not_called()
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):

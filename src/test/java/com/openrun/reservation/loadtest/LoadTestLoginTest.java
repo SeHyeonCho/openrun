@@ -3,6 +3,7 @@ package com.openrun.reservation.loadtest;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -22,6 +23,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
@@ -38,6 +40,9 @@ import org.springframework.transaction.annotation.Transactional;
 @ActiveProfiles("loadtest")
 @Transactional
 class LoadTestLoginTest {
+
+    @Value("${LOADTEST_TOKEN}")
+    private String loadTestToken;
 
     @Autowired
     private MockMvc mockMvc;
@@ -96,26 +101,29 @@ class LoadTestLoginTest {
     @DisplayName("없는 구매자이거나 구매자를 지정하지 않으면 로그인하지 않는다")
     void rejectsUnknownOrMissingBuyer() throws Exception {
         login("b_unknown").andExpect(status().isNotFound());
-        mockMvc.perform(post("/api/loadtest/login").with(csrf())
+        mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isBadRequest());
     }
 
     @Test
-    @DisplayName("측정용 로그인도 CSRF 토큰이 없으면 거부한다")
+    @DisplayName("측정용 로그인도 CSRF 토큰이 없으면 다른 API와 같은 실패 응답(Problem Details, serverTime)으로 거부한다")
     void requiresCsrfToken() throws Exception {
         Buyer buyer = buyerRepository.saveAndFlush(Buyer.registerForLoadTest("측정구매자1"));
 
-        mockMvc.perform(post("/api/loadtest/login")
+        mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"buyerId": "%s"}
                                 """.formatted(buyer.getPublicId())))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(403))
+                .andExpect(jsonPath("$.serverTime").exists());
     }
 
     private ResultActions login(String buyerId) throws Exception {
-        return mockMvc.perform(post("/api/loadtest/login").with(csrf())
+        return mockMvc.perform(post("/api/loadtest/login").header("X-Loadtest-Token", loadTestToken).with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                         {"buyerId": "%s"}
