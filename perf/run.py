@@ -331,8 +331,13 @@ def judge_summary(run, summary, preset):
     if showtime_id:
         run['showtime_id'] = showtime_id
         run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
-        run['hold_overlaps'], run['buyers_over_limit'] = invariant_counts(
-            showtime_id, run['aggregated_at'], os.path.join(OUT_DIR, run['id']))
+        try:
+            run['hold_overlaps'], run['buyers_over_limit'] = invariant_counts(
+                showtime_id, run['aggregated_at'], os.path.join(OUT_DIR, run['id']))
+        except Exception as e:
+            # 세거나 센 행을 남기지 못해도 이미 얻은 결과와 다음 반복은 지킨다. 판정할 수 없으니 이 반복은 무효다
+            run['hold_overlaps'] = run['buyers_over_limit'] = None
+            run['invalid'].append(f'선점 중첩·1인 한도를 세지 못했다({type(e).__name__})')
         if has_rush:
             run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
                                                        run['aggregated_at'])

@@ -523,6 +523,43 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 
+class InvariantCountFailureTest(unittest.TestCase):
+    """새로 센 불변식을 세거나 행을 남기다 실패해도 측정 전체는 멈추지 않고, 그 반복을 무효로 남긴다."""
+
+    def setUp(self):
+        for patch in [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
+                      mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
+                      mock.patch.object(run, 'record_rush_window')]:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def judge(self, mysql):
+        result = new_run()
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(run, 'OUT_DIR', out), \
+                mock.patch.object(run, 'mysql', side_effect=mysql):
+            run.judge_summary(result, summary_with(FULL_SETUP), PRESET)
+        return result
+
+    def test_query_failure_leaves_run_invalid(self):
+        """불변식 쿼리가 실패하면 두 불변식은 세지 못함으로 두고 무효로 남기며, 확정 중복은 그대로 둔다"""
+        result = self.judge(run.subprocess.CalledProcessError(1, 'docker'))
+        self.assertIsNone(result['hold_overlaps'])
+        self.assertIsNone(result['buyers_over_limit'])
+        self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertTrue(any('세지 못했다' in reason for reason in result['invalid']))
+
+    def test_save_failure_leaves_run_invalid(self):
+        """센 행을 파일로 남기지 못해도(측정 폴더 없음) 예외로 멈추지 않고 무효로 남긴다"""
+        rows = [['1', '7', 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '3']]
+        result = new_run()
+        result['id'] = 'missing/run'
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(run, 'OUT_DIR', out), \
+                mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
+            run.judge_summary(result, summary_with(FULL_SETUP), PRESET)
+        self.assertIsNone(result['hold_overlaps'])
+        self.assertTrue(any('세지 못했다' in reason for reason in result['invalid']))
+
+
 class DurationLinesTest(unittest.TestCase):
     """응답 시간 표의 건수와 제한 시간에 걸린 백분위."""
 
