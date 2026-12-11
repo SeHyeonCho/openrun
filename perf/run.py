@@ -1230,10 +1230,11 @@ def clipped_value(run, kind, key, percent, value):
 
 
 def duration_lines(valid):
-    """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 건수는 그 종류의 요청이
+    """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 요청 종류는 명세 5.1절의
+    응답 시간 지표와 실패 표와 같게(MEASURED_KINDS) 준비 구간의 측정용 로그인과 준비 조회를 뺀다. 건수는 그 종류의 요청이
     없던 반복을 0으로 넣고, 백분위는 응답 시간이 있는 반복으로만 낸다."""
     lines, clipped = ['| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
-    for kind in KINDS:
+    for kind in MEASURED_KINDS:
         with_stats = [(run, run['metrics']['durations_ms'].get(kind)) for run in valid]
         if not any(stats for _, stats in with_stats):
             continue

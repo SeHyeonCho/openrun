@@ -622,6 +622,14 @@ class DurationLinesTest(unittest.TestCase):
         self.assertIn('| 요청 종류 | 보낸 요청(러시·소진 뒤) | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |', failures)
         self.assertIn(run.SENT_RANGE_NOTE, '\n'.join(failures))
 
+    def test_warmup_only_kinds_left_out(self):
+        """응답 시간 표는 명세 5.1절의 요청 종류만 적고, 준비 구간의 측정용 로그인과 준비 조회는 넣지 않는다"""
+        valid = [{'metrics': {'durations_ms': {'login': self.stats(720), 'warmup': self.stats(61),
+                                               'hold': self.stats(5)}}}]
+        lines, _ = run.duration_lines(valid)
+        self.assertFalse(any(line.startswith('| login |') or line.startswith('| warmup |') for line in lines))
+        self.assertTrue(any(line.startswith('| hold |') for line in lines))
+
     def test_timeout_share_fills_percentile(self):
         """제한 시간에 걸린 요청 비율이 백분위 꼬리를 채우면, 기록된 값이 10초보다 짧아도 "10초 이상"으로 적는다"""
         valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=9995.7, p99=9999.0)}},
