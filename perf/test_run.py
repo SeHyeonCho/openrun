@@ -487,18 +487,39 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertTrue(run.invariant_verdict(self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0))).startswith('지킴'))
 
     def test_broken_by_any_invariant(self):
-        """한 반복에서 하나라도 한 건이 있으면 어긴 것이다. 서버 실패한 반복도 본다"""
-        runs = self.runs((0, 0, 0), (0, 1, 0), (0, 0, 2), verdicts=['ok', 'server_failure', 'ok'])
+        """한 반복에서 하나라도 한 건이 있으면 어긴 것이다"""
+        runs = self.runs((0, 0, 0), (0, 1, 0), (0, 0, 2))
         self.assertEqual('어김(반복 2, 3)', run.invariant_verdict(runs))
 
+    def test_server_failure_ends_judgement_first(self):
+        """서버 실패가 한 번이라도 있으면 3번 판정은 거기서 끝나 불변식을 판정하지 않는다(명세 5.2절).
+        그래도 위반한 반복은 그 전략을 비교에서 빼므로 함께 적는다"""
+        zero = run.invariant_verdict(self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0), verdicts=['ok', 'server_failure', 'ok']))
+        self.assertTrue(zero.startswith('판정 안 함'))
+        self.assertIn('서버 실패', zero)
+        self.assertNotIn('지킴', zero)
+        self.assertNotIn('위반', zero)
+        broken = run.invariant_verdict(self.runs((0, 0, 0), (0, 1, 0), (0, 0, 0), verdicts=['ok', 'server_failure', 'ok']))
+        self.assertTrue(broken.startswith('판정 안 함'))
+        self.assertIn('위반: 반복 2', broken)
+
     def test_invalid_runs_are_not_judged(self):
-        """무효인 반복의 건수는 판정에 넣지 않는다"""
-        runs = self.runs((0, 0, 0), (1, 0, 0), verdicts=['ok', 'invalid'])
+        """무효인 반복의 건수는 판정에 넣지 않고, 무효가 아닌 3번으로 판정한다"""
+        runs = self.runs((0, 0, 0), (1, 0, 0), (0, 0, 0), (0, 0, 0), verdicts=['ok', 'invalid', 'ok', 'ok'])
         self.assertTrue(run.invariant_verdict(runs).startswith('지킴'))
+
+    def test_fewer_than_three_runs_are_not_kept(self):
+        """무효가 아닌 반복이 3번이 안 되면 모두 0건이어도 지켰다고 하지 않는다"""
+        for runs in [self.runs((0, 0, 0)), self.runs((0, 0, 0), (1, 0, 0), (0, 0, 0), verdicts=['ok', 'invalid', 'ok'])]:
+            verdict = run.invariant_verdict(runs)
+            self.assertTrue(verdict.startswith('판정 안 함'), verdict)
+            self.assertIn('3번', verdict)
+        broken = run.invariant_verdict(self.runs((0, 2, 0)))
+        self.assertIn('위반: 반복 1', broken)
 
     def test_uncounted_run_is_not_kept(self):
         """세지 못한 반복이 있으면 지켰다고 하지 않는다"""
-        runs = self.runs((0, 0, 0), (0, None, 0))
+        runs = self.runs((0, 0, 0), (0, None, 0), (0, 0, 0))
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 

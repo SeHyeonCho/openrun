@@ -1151,6 +1151,7 @@ def collection_status(run):
 
 
 INVARIANTS = ['confirmed_duplicates', 'hold_overlaps', 'buyers_over_limit']
+REQUIRED_RUNS = 3  # 부하 측정 명세 5.2절의 3번 판정
 
 
 def per_run(runs, key):
@@ -1158,17 +1159,23 @@ def per_run(runs, key):
 
 
 def invariant_verdict(runs):
-    """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 반복에서 세 불변식이 한 건이라도 있으면 어긴 것이다."""
+    """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 3번으로 판정하고, 1단계(서버 실패)에서 어겼으면 판정하지
+    않는다. 판정하지 않아도 위반한 반복은 그 전략을 비교에서 빼므로(5.2절) 함께 적는다."""
     judged = [run for run in runs if run['verdict'] != 'invalid']
-    if not judged:
-        return '무효가 아닌 반복이 없어 판정하지 않는다'
     broken = [run['n'] for run in judged if any(run.get(key) for key in INVARIANTS)]
+    violations = (f'. 위반: 반복 {", ".join(str(n) for n in broken)}(그 전략은 비교에서 뺀다)' if broken else '')
+    if len(judged) != REQUIRED_RUNS:
+        return f'판정 안 함(무효가 아닌 반복 {len(judged)}번, {REQUIRED_RUNS}번 필요){violations}'
+    failed = [run['n'] for run in judged if run['verdict'] == 'server_failure']
+    if failed:
+        return (f'판정 안 함(서버 실패에서 3번 판정이 끝남, 반복 {", ".join(str(n) for n in failed)}). '
+                f'반복마다 센 건수는 위에 있다{violations}')
     if broken:
         return '어김(반복 ' + ', '.join(str(n) for n in broken) + ')'
     uncounted = [run['n'] for run in judged if any(run.get(key) is None for key in INVARIANTS)]
     if uncounted:
         return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + ')'
-    return f'지킴(무효가 아닌 {len(judged)}번 모두 0건)'
+    return f'지킴(무효가 아닌 {REQUIRED_RUNS}번 모두 0건)'
 
 
 def shutdown_text(run):

@@ -39,4 +39,4 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 - 관리 포트는 같은 네트워크의 다른 장비가 지표를 보지 못하게 `127.0.0.1`에만 연다. macOS Docker Desktop은 `host.docker.internal`로 호스트 루프백에 닿는다. Linux는 Docker 안에서 호스트 루프백에 닿지 않으므로 `python3 perf/run.py ... --management-address 172.17.0.1`처럼 Docker 브리지 주소(`docker network inspect bridge`의 Gateway)로 연다
 - Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
 
-판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 판정, 세 불변식 세기, 환경 기록, 결과 요약, 서버 지표 기록은 `python3 -m unittest discover -s perf -p 'test_*.py'`로 확인한다(앱·k6·MySQL·Prometheus 없이 돈다. CI `build`에서도 돈다). 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.
+판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 결과 요약의 불변식 3번 판정은 명세 5.2절 순서대로, 무효가 아닌 반복이 3번일 때만 하고 서버 실패가 있으면 하지 않는다. 판정하지 않아도 반복마다 센 건수와 위반한 반복은 남긴다. 판정, 세 불변식 세기, 환경 기록, 결과 요약, 서버 지표 기록은 `python3 -m unittest discover -s perf -p 'test_*.py'`로 확인한다(앱·k6·MySQL·Prometheus 없이 돈다. CI `build`에서도 돈다). 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.
