@@ -1232,7 +1232,7 @@ def clipped_value(run, kind, key, percent, value):
 def duration_lines(valid):
     """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 건수는 그 종류의 요청이
     없던 반복을 0으로 넣고, 백분위는 응답 시간이 있는 반복으로만 낸다."""
-    lines, clipped = ['| 요청 종류 | 건수 | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
+    lines, clipped = ['| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
     for kind in KINDS:
         with_stats = [(run, run['metrics']['durations_ms'].get(kind)) for run in valid]
         if not any(stats for _, stats in with_stats):
@@ -1265,14 +1265,19 @@ def failure_lines(metrics):
     by_kind = [x.get('requests_by_kind') or {} for x in metrics]
     if not any(by_kind):
         return []
-    lines = ['', '| 요청 종류 | 보낸 요청 | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |', '|---|---|---|---|---|---|']
+    lines = ['', '| 요청 종류 | 보낸 요청(러시·소진 뒤) | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |',
+             '|---|---|---|---|---|---|']
     totals = [{key: sum(r[key] for r in kinds.values()) for key in ['sent', '5xx', 'no_response']} for kinds in by_kind]
     lines.append(row('전체', totals))
     for kind in MEASURED_KINDS:
         per_run = [kinds.get(kind, {'sent': 0, '5xx': 0, 'no_response': 0}) for kinds in by_kind]
         if any(r['sent'] for r in per_run):
             lines.append(row(kind, per_run))
-    return lines
+    return lines + ['', SENT_RANGE_NOTE]
+
+
+SENT_RANGE_NOTE = ('보낸 요청은 러시와 소진 뒤에 보낸 것만 센다(실패 비율의 분모). 5xx·응답 없음과 응답 시간 표의 건수는 '
+                   '측정 전체에서 세므로, 러시 시작 직전에 보낸 요청이 있으면 1~2건 다를 수 있다.')
 
 
 def peak_text(key, value):

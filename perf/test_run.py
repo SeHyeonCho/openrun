@@ -614,6 +614,14 @@ class DurationLinesTest(unittest.TestCase):
         poll = [line for line in lines if line.startswith('| poll |')][0]
         self.assertTrue(poll.startswith('| poll | 82 (0~242) | 40.0 (40.0~40.0) |'), poll)
 
+    def test_tables_state_their_counting_range(self):
+        """응답 시간 표는 측정 전체, 보낸 요청 표는 러시·소진 뒤를 센다고 표 머리와 설명에 밝힌다"""
+        lines, _ = run.duration_lines([{'metrics': {'durations_ms': {'hold': self.stats(1)}}}])
+        self.assertEqual('| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', lines[0])
+        failures = run.failure_lines([{'requests_by_kind': {'hold': {'sent': 1, '5xx': 0, 'no_response': 0}}}])
+        self.assertIn('| 요청 종류 | 보낸 요청(러시·소진 뒤) | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |', failures)
+        self.assertIn(run.SENT_RANGE_NOTE, '\n'.join(failures))
+
     def test_timeout_share_fills_percentile(self):
         """제한 시간에 걸린 요청 비율이 백분위 꼬리를 채우면, 기록된 값이 10초보다 짧아도 "10초 이상"으로 적는다"""
         valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=9995.7, p99=9999.0)}},
