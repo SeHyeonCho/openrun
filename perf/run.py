@@ -864,9 +864,16 @@ def invariant_counts(showtime_id, aggregated_at, run_dir):
         FROM orders o JOIN order_seat os ON os.order_id = o.id
         WHERE o.showtime_id = {int(showtime_id)}""")
     limit = int(mysql(f'SELECT max_seats_per_user FROM showtime WHERE id = {int(showtime_id)}')[0][0])
-    with open(os.path.join(run_dir, 'order_seats.tsv'), 'w') as f:
-        f.write('\t'.join(ORDER_SEAT_COLUMNS) + '\n')
-        f.writelines('\t'.join(row) + '\n' for row in rows)
+    path = os.path.join(run_dir, 'order_seats.tsv')
+    try:
+        with open(path, 'w') as f:
+            f.write('\t'.join(ORDER_SEAT_COLUMNS) + '\n')
+            f.writelines('\t'.join(row) + '\n' for row in rows)
+    except BaseException:
+        # 반쯤 쓴 파일은 다시 셀 때 완전한 기록으로 읽히고 디스크 공간도 차지하므로 지운다
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        raise
     return count_invariant_violations(rows, parse_time(aggregated_at), limit)
 
 
