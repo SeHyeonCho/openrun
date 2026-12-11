@@ -332,8 +332,12 @@ def judge_summary(run, summary, preset):
         run['showtime_id'] = showtime_id
         run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
         try:
-            run['hold_overlaps'], run['buyers_over_limit'] = invariant_counts(
+            run['hold_overlaps'], run['buyers_over_limit'], save_error = invariant_counts(
                 showtime_id, run['aggregated_at'], os.path.join(OUT_DIR, run['id']))
+            if save_error:
+                # 건수는 믿을 수 있지만 다시 셀 근거가 없어 판정에는 쓰지 않는다. 위반이 있으면 그래도 남는다
+                run['invalid'].append(f'센 주문·좌석 행을 파일로 남기지 못했다({type(save_error).__name__}). '
+                                      '건수는 센 대로 남긴다')
         except Exception as e:
             # 세거나 센 행을 남기지 못해도 이미 얻은 결과와 다음 반복은 지킨다. 판정할 수 없으니 이 반복은 무효다
             run['hold_overlaps'] = run['buyers_over_limit'] = None
@@ -857,24 +861,29 @@ ORDER_SEAT_COLUMNS = ['order_id', 'buyer_id', 'status', 'created_at', 'updated_a
 
 
 def invariant_counts(showtime_id, aggregated_at, run_dir):
-    """선점 중첩 건수와 1인 한도를 넘은 구매자 수. 측정마다 측정 데이터를 지우므로 주문·좌석 행을
-    run_dir/order_seats.tsv로 남겨, 세는 방식을 바꿨을 때 다시 셀 수 있게 한다."""
+    """(선점 중첩 건수, 1인 한도를 넘은 구매자 수, 행 저장 실패 예외 또는 None). 측정마다 측정 데이터를 지우므로
+    주문·좌석 행을 run_dir/order_seats.tsv로 남겨, 세는 방식을 바꿨을 때 다시 셀 수 있게 한다. 먼저 세고 나서
+    저장하므로, 저장만 실패해도 이미 센 건수는 돌려준다."""
     rows = mysql(f"""
         SELECT o.id, o.buyer_id, o.status, o.created_at, o.updated_at, o.held_until, os.seat_id
         FROM orders o JOIN order_seat os ON os.order_id = o.id
         WHERE o.showtime_id = {int(showtime_id)}""")
     limit = int(mysql(f'SELECT max_seats_per_user FROM showtime WHERE id = {int(showtime_id)}')[0][0])
+    overlaps, over_limit = count_invariant_violations(rows, parse_time(aggregated_at), limit)
     path = os.path.join(run_dir, 'order_seats.tsv')
+    save_error = None
     try:
         with open(path, 'w') as f:
             f.write('\t'.join(ORDER_SEAT_COLUMNS) + '\n')
             f.writelines('\t'.join(row) + '\n' for row in rows)
-    except BaseException:
+    except BaseException as e:
         # 반쯤 쓴 파일은 다시 셀 때 완전한 기록으로 읽히고 디스크 공간도 차지하므로 지운다
         with contextlib.suppress(OSError):
             os.remove(path)
-        raise
-    return count_invariant_violations(rows, parse_time(aggregated_at), limit)
+        if not isinstance(e, Exception):
+            raise
+        save_error = e
+    return overlaps, over_limit, save_error
 
 
 def count_invariant_violations(rows, aggregated, limit):

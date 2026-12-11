@@ -31,7 +31,7 @@ class JudgeSummaryTest(unittest.TestCase):
 
     def setUp(self):
         patches = [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
-                   mock.patch.object(run, 'invariant_counts', return_value=(0, 0)),
+                   mock.patch.object(run, 'invariant_counts', return_value=(0, 0, None)),
                    mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
                    mock.patch.object(run, 'record_rush_window',
                                      side_effect=lambda r, *a: r.__setitem__('rush_start', 'recorded'))]
@@ -468,7 +468,7 @@ class InvariantCountTest(unittest.TestCase):
         rows = [order_seat(1, 10, 'CONFIRMED', '10:00:00', 7)]
         with tempfile.TemporaryDirectory() as run_dir, \
                 mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
-            self.assertEqual((0, 0), run.invariant_counts(1, '2026-12-07T10:10:00+00:00', run_dir))
+            self.assertEqual((0, 0, None), run.invariant_counts(1, '2026-12-07T10:10:00+00:00', run_dir))
             with open(os.path.join(run_dir, 'order_seats.tsv')) as f:
                 lines = f.read().splitlines()
         self.assertEqual('\t'.join(run.ORDER_SEAT_COLUMNS), lines[0])
@@ -575,29 +575,31 @@ class InvariantCountFailureTest(unittest.TestCase):
         self.assertTrue(any('세지 못했다' in reason for reason in result['invalid']))
 
     def test_save_failure_leaves_run_invalid(self):
-        """센 행을 파일로 남기지 못해도(측정 폴더 없음) 예외로 멈추지 않고 무효로 남긴다"""
+        """센 행을 파일로 남기지 못해도(측정 폴더 없음) 예외로 멈추지 않고, 이미 센 건수는 남긴 채 무효로 남긴다"""
         rows = [['1', '7', 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '3']]
         result = new_run()
         result['id'] = 'missing/run'
         with tempfile.TemporaryDirectory() as out, mock.patch.object(run, 'OUT_DIR', out), \
                 mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
             run.judge_summary(result, summary_with(FULL_SETUP), PRESET)
-        self.assertIsNone(result['hold_overlaps'])
-        self.assertTrue(any('세지 못했다' in reason for reason in result['invalid']))
+        self.assertEqual(0, result['hold_overlaps'])
+        self.assertEqual(0, result['buyers_over_limit'])
+        self.assertTrue(any('남기지 못했다' in reason for reason in result['invalid']))
 
 
 class PartialRowsFileTest(unittest.TestCase):
     """센 행을 남기다 실패하면 반쯤 쓴 파일을 남기지 않는다(다시 셀 때 완전한 기록으로 오해하지 않게)."""
 
     def test_partial_file_removed_on_write_failure(self):
-        """행을 쓰다 실패하면 파일을 지우고 예외를 올린다"""
+        """행을 쓰다 실패하면 파일을 지우고, 먼저 센 건수와 저장 실패를 함께 돌려준다"""
         good = ['1', '7', 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '3']
         broken = ['2', None, 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '4']
         with tempfile.TemporaryDirectory() as run_dir, \
                 mock.patch.object(run, 'mysql', side_effect=[[good, broken], [['4']]]):
-            with self.assertRaises(TypeError):
-                run.invariant_counts(1, '2026-12-03T00:10:00+00:00', run_dir)
+            overlaps, over_limit, save_error = run.invariant_counts(1, '2026-12-03T00:10:00+00:00', run_dir)
             self.assertFalse(os.path.exists(os.path.join(run_dir, 'order_seats.tsv')))
+        self.assertEqual((0, 0), (overlaps, over_limit))
+        self.assertIsInstance(save_error, TypeError)
 
 
 class DurationLinesTest(unittest.TestCase):
