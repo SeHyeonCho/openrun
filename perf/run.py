@@ -1055,6 +1055,7 @@ def render_markdown(args, preset, label, runs, env):
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
+        lines += ['', '| 지표 | 값 |', '|---|---|'] + invariant_lines(runs)
     else:
         table, clipped = duration_lines(valid)
         lines += table
@@ -1069,11 +1070,8 @@ def render_markdown(args, preset, label, runs, env):
                   f'| 실제 부하: 러시 선점 요청/초 | {spread([x["actual_load"]["rush_hold_per_second"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 조회 RPS | {spread([x["actual_load"]["after_read_rps"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 선점 요청/초 | {spread([x["actual_load"]["after_hold_per_second"] for x in m], 2)} |',
-                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |',
-                  f'| 확정 중복 | {per_run(runs, "confirmed_duplicates")} (반복마다) |',
-                  f'| 선점 중첩(겹친 주문 쌍) | {per_run(runs, "hold_overlaps")} (반복마다) |',
-                  f'| 1인 한도 초과(구매자 수) | {per_run(runs, "buyers_over_limit")} (반복마다) |',
-                  f'| 불변식 3번 판정 | {invariant_verdict(runs)} |']
+                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |']
+        lines += invariant_lines(runs)
         lines += ['', '| 선점 결과 | 건수(중앙값) |', '|---|---|']
         for result in ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']:
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
@@ -1164,22 +1162,32 @@ def per_run(runs, key):
 
 def invariant_verdict(runs):
     """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 3번으로 판정하고, 1단계(서버 실패)에서 어겼으면 판정하지
-    않는다. 판정하지 않아도 위반한 반복은 그 전략을 비교에서 빼므로(5.2절) 함께 적는다."""
+    않는다. 위반은 무효인 반복까지 모든 반복에서 찾아 함께 적는다. 한 번이라도 있으면 그 전략은 비교에서 빼기 때문이다."""
     judged = [run for run in runs if run['verdict'] != 'invalid']
-    broken = [run['n'] for run in judged if any(run.get(key) for key in INVARIANTS)]
-    violations = (f'. 위반: 반복 {", ".join(str(n) for n in broken)}(그 전략은 비교에서 뺀다)' if broken else '')
+    broken = [run for run in runs if any(run.get(key) for key in INVARIANTS)]
+    violations = ('. 위반 반복: ' + ', '.join(f'{run["n"]}(무효)' if run['verdict'] == 'invalid' else str(run['n'])
+                                          for run in broken)
+                  + '(위반이 한 번이라도 있으면 그 전략은 비교에서 뺀다)') if broken else ''
     if len(judged) != REQUIRED_RUNS:
         return f'판정 안 함(무효가 아닌 반복 {len(judged)}번, {REQUIRED_RUNS}번 필요){violations}'
     failed = [run['n'] for run in judged if run['verdict'] == 'server_failure']
     if failed:
         return (f'판정 안 함(서버 실패에서 3번 판정이 끝남, 반복 {", ".join(str(n) for n in failed)}). '
                 f'반복마다 센 건수는 위에 있다{violations}')
-    if broken:
-        return '어김(반복 ' + ', '.join(str(n) for n in broken) + ')'
+    if any(run in broken for run in judged):
+        return f'어김{violations}'
     uncounted = [run['n'] for run in judged if any(run.get(key) is None for key in INVARIANTS)]
     if uncounted:
-        return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + ')'
-    return f'지킴(무효가 아닌 {REQUIRED_RUNS}번 모두 0건)'
+        return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + f'){violations}'
+    return f'지킴(무효가 아닌 {REQUIRED_RUNS}번 모두 0건){violations}'
+
+
+def invariant_lines(runs):
+    """세 불변식 건수와 3번 판정. 무효인 반복까지 모든 반복을 적어, 성능 지표를 내지 못해도 남긴다."""
+    return [f'| 확정 중복 | {per_run(runs, "confirmed_duplicates")} (반복마다) |',
+            f'| 선점 중첩(겹친 주문 쌍) | {per_run(runs, "hold_overlaps")} (반복마다) |',
+            f'| 1인 한도 초과(구매자 수) | {per_run(runs, "buyers_over_limit")} (반복마다) |',
+            f'| 불변식 3번 판정 | {invariant_verdict(runs)} |']
 
 
 def shutdown_text(run):

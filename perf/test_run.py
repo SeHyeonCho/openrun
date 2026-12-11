@@ -489,7 +489,9 @@ class InvariantVerdictTest(unittest.TestCase):
     def test_broken_by_any_invariant(self):
         """한 반복에서 하나라도 한 건이 있으면 어긴 것이다"""
         runs = self.runs((0, 0, 0), (0, 1, 0), (0, 0, 2))
-        self.assertEqual('어김(반복 2, 3)', run.invariant_verdict(runs))
+        verdict = run.invariant_verdict(runs)
+        self.assertTrue(verdict.startswith('어김'), verdict)
+        self.assertIn('위반 반복: 2, 3', verdict)
 
     def test_server_failure_ends_judgement_first(self):
         """서버 실패가 한 번이라도 있으면 3번 판정은 거기서 끝나 불변식을 판정하지 않는다(명세 5.2절).
@@ -501,7 +503,7 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertNotIn('위반', zero)
         broken = run.invariant_verdict(self.runs((0, 0, 0), (0, 1, 0), (0, 0, 0), verdicts=['ok', 'server_failure', 'ok']))
         self.assertTrue(broken.startswith('판정 안 함'))
-        self.assertIn('위반: 반복 2', broken)
+        self.assertIn('위반 반복: 2', broken)
 
     def test_invalid_runs_are_not_judged(self):
         """무효인 반복의 건수는 판정에 넣지 않고, 무효가 아닌 3번으로 판정한다"""
@@ -515,12 +517,36 @@ class InvariantVerdictTest(unittest.TestCase):
             self.assertTrue(verdict.startswith('판정 안 함'), verdict)
             self.assertIn('3번', verdict)
         broken = run.invariant_verdict(self.runs((0, 2, 0)))
-        self.assertIn('위반: 반복 1', broken)
+        self.assertIn('위반 반복: 1', broken)
+
+    def test_violation_in_invalid_run_is_reported(self):
+        """무효인 반복은 3번 판정에서 빼지만, 그 반복에서 센 위반은 전략을 비교에서 빼는 근거라 함께 적는다"""
+        runs = self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0), (1, 0, 0), verdicts=['ok', 'ok', 'ok', 'invalid'])
+        verdict = run.invariant_verdict(runs)
+        self.assertTrue(verdict.startswith('지킴'), verdict)
+        self.assertIn('위반 반복: 4(무효)', verdict)
 
     def test_uncounted_run_is_not_kept(self):
         """세지 못한 반복이 있으면 지켰다고 하지 않는다"""
         runs = self.runs((0, 0, 0), (0, None, 0), (0, 0, 0))
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
+
+    def test_invariant_rows_kept_when_all_runs_invalid(self):
+        """반복이 모두 무효여도 반복마다 센 불변식 건수와 판정하지 않은 이유는 남긴다"""
+        args = mock.Mock(seat_type='RESERVED')
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
+                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
+        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+        runs = [{'n': n, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
+                 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['선점 중첩·1인 한도를 세지 못했다(OSError)'],
+                 'id': f'r{n}', 'metrics': None, 'confirmed_duplicates': 1 if n == 2 else 0, 'hold_overlaps': None,
+                 'buyers_over_limit': None} for n in (1, 2, 3)]
+        text = run.render_markdown(args, preset, 'baseline', runs, env)
+        self.assertIn('무효가 아닌 반복이 없어 지표를 내지 않는다', text)
+        self.assertIn('| 확정 중복 | 0, 1, 0 (반복마다) |', text)
+        self.assertIn('위반 반복: 2(무효)', text)
 
 
 class InvariantCountFailureTest(unittest.TestCase):
