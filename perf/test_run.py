@@ -523,6 +523,53 @@ class InvariantVerdictTest(unittest.TestCase):
         self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
 
 
+class DurationLinesTest(unittest.TestCase):
+    """응답 시간 표의 건수와 제한 시간에 걸린 백분위."""
+
+    def stats(self, count, med=40.0, p95=80.0, p99=90.0):
+        return {'count': count, 'med': med, 'p(95)': p95, 'p(99)': p99, 'max': p99}
+
+    def test_count_includes_runs_without_requests(self):
+        """요청이 없던 반복은 건수 0으로 넣고, 백분위에서만 뺀다"""
+        valid = [{'metrics': {'durations_ms': {'poll': self.stats(242)}}}, {'metrics': {'durations_ms': {}}},
+                 {'metrics': {'durations_ms': {'poll': self.stats(82)}}}]
+        lines, _ = run.duration_lines(valid)
+        poll = [line for line in lines if line.startswith('| poll |')][0]
+        self.assertTrue(poll.startswith('| poll | 82 (0~242) | 40.0 (40.0~40.0) |'), poll)
+
+    def test_timeout_share_fills_percentile(self):
+        """제한 시간에 걸린 요청 비율이 백분위 꼬리를 채우면, 기록된 값이 10초보다 짧아도 "10초 이상"으로 적는다"""
+        valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=9995.7, p99=9999.0)}},
+                  'timeouts_by_kind': {'hold': [10, 100]}}]
+        lines, clipped = run.duration_lines(valid)
+        hold = [line for line in lines if line.startswith('| hold |')][0]
+        self.assertEqual('| hold | 100 (100~100) | 40.0 (40.0~40.0) | 10초 이상 (10초 이상~10초 이상) | '
+                         '10초 이상 (10초 이상~10초 이상) |', hold)
+        self.assertTrue(clipped)
+
+    def test_small_timeout_share_keeps_lower_percentiles(self):
+        """제한 시간에 걸린 요청이 2%면 p99만 "10초 이상"이고 p95는 숫자로 둔다"""
+        valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=120.0, p99=9990.0)}},
+                  'timeouts_by_kind': {'hold': [2, 100]}}]
+        lines, _ = run.duration_lines(valid)
+        hold = [line for line in lines if line.startswith('| hold |')][0]
+        self.assertIn('| 120.0 (120.0~120.0) | 10초 이상 (10초 이상~10초 이상) |', hold)
+
+    def test_raw_counts_timeouts_per_kind(self):
+        """k6 원시 기록에서 요청 종류마다 제한 시간에 걸린 요청과 전체 요청을 센다"""
+        rows = [('hold', '200', ''), ('hold', '0', 'request timeout'), ('hold', '0', 'connection reset by peer'),
+                ('poll', '200', ''), ('setup', '0', 'request timeout')]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'raw.csv.gz')
+            with run.gzip.open(path, 'wt', newline='') as f:
+                writer = run.csv.writer(f)
+                writer.writerow(['metric_name', 'timestamp', 'metric_value', 'status', 'error', 'extra_tags'])
+                for i, (kind, status, error) in enumerate(rows):
+                    writer.writerow(['http_req_duration', 1000 + i, 5, status, error, f'kind={kind}'])
+            result = run.analyse_raw(path)
+        self.assertEqual({'hold': [1, 3], 'poll': [0, 1]}, result['timeouts_by_kind'])
+
+
 class NoResponseTest(unittest.TestCase):
     """서버 실패로 보는 "30초 동안 응답 없음"(부하 측정 명세 4절)은 보낸 요청이 남아 있는 동안만 센다."""
 

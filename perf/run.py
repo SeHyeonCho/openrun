@@ -306,6 +306,7 @@ def run_once(args, preset, jar, label, n):
     summary = load_json(os.path.join(run_dir, 'summary.json'))
     run['metrics'] = metrics_of(summary, preset['w']) if summary else None
     raw = analyse_raw(os.path.join(run_dir, 'raw.csv.gz'))
+    run['timeouts_by_kind'] = raw.get('timeouts_by_kind')
     run['server_failures'] += raw['server_failures']
     run['invalid'] += raw['invalid']
     judge_summary(run, summary, preset)
@@ -685,6 +686,7 @@ def analyse_raw(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
     requests, connection_refused, connection_closed, client_errors, read_error = [], 0, 0, {}, None
+    timeouts_by_kind = {}
     try:
         with gzip.open(path, 'rt', newline='') as f:
             for row in csv.DictReader(f):
@@ -695,6 +697,11 @@ def analyse_raw(path):
                 status = int(row['status'] or 0)
                 requests.append((start, end, status))
                 error = (row.get('error') or '').lower()
+                kind = dict(urllib.parse.parse_qsl(row.get('extra_tags') or '')).get('kind')
+                if kind:
+                    counted = timeouts_by_kind.setdefault(kind, [0, 0])
+                    counted[0] += status == 0 and ('timeout' in error or 'deadline' in error)
+                    counted[1] += 1
                 if 'connection refused' in error:
                     connection_refused += 1
                 elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
@@ -713,6 +720,7 @@ def analyse_raw(path):
         result['invalid'].append(
             f'k6 원시 기록을 끝까지 읽지 못해 응답 없음을 판정할 수 없다({type(read_error).__name__}: {read_error})')
         return result
+    result['timeouts_by_kind'] = timeouts_by_kind
     longest = longest_wait_without_response(requests)
     if longest > NO_RESPONSE_SECONDS:
         result['server_failures'].append(
@@ -1043,17 +1051,8 @@ def render_markdown(args, preset, label, runs, env):
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
     else:
-        lines += ['| 요청 종류 | 건수 | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|']
-        clipped = False
-        for kind in KINDS:
-            stats = [run['metrics']['durations_ms'].get(kind) for run in valid]
-            if not any(stats):
-                continue
-            stats = [s for s in stats if s]
-            percentiles = [[s[key] for s in stats] for key in ['med', 'p(95)', 'p(99)']]
-            clipped = clipped or any(v >= REQUEST_TIMEOUT_MS for values in percentiles for v in values)
-            lines.append(f'| {kind} | {spread([s["count"] for s in stats], 0)} | '
-                         + ' | '.join(spread(values, fmt=duration_text) for values in percentiles) + ' |')
+        table, clipped = duration_lines(valid)
+        lines += table
         if clipped:
             lines.append(f'\n{TIMEOUT_NOTE}')
         m = [run['metrics'] for run in valid]
@@ -1195,7 +1194,36 @@ def spread(values, digits=1, fmt=None):
 
 
 TIMEOUT_NOTE = (f'"{REQUEST_TIMEOUT_MS // 1000}초 이상"은 k6 요청 제한 시간({REQUEST_TIMEOUT_MS // 1000}초)에 걸린 값이다. '
-                '서버가 그만큼 걸려 답한 것이 아니라 그 안에 답하지 못한 요청이 그 백분위까지 찼다는 뜻이다')
+                '서버가 그만큼 걸려 답한 것이 아니라 그 안에 답하지 못한 요청이 그 백분위 위를 채웠다는 뜻이다. '
+                'k6 응답 시간은 연결을 기다린 시간을 빼고 재므로, 제한 시간에 걸린 요청도 10초보다 짧게 기록될 수 있어 '
+                '요청 종류마다 제한 시간에 걸린 요청의 비율로 가린다')
+PERCENTILES = [('med', 50), ('p(95)', 95), ('p(99)', 99)]
+
+
+def clipped_value(run, kind, key, percent, value):
+    """제한 시간에 걸린 요청이 백분위 위 꼬리(100 - percent %)를 채우면 그 백분위는 서버 응답 시간이 아니다.
+    실제로 걸린 시간으로 줄 세우면 제한 시간에 걸린 요청이 맨 뒤에 오기 때문이다. 그때는 제한 시간으로 바꿔 돌려준다."""
+    timeouts, total = ((run.get('timeouts_by_kind') or {}).get(kind) or [0, 0])
+    if total and timeouts * 100 >= (100 - percent) * total:
+        return max(value, REQUEST_TIMEOUT_MS)
+    return value
+
+
+def duration_lines(valid):
+    """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 건수는 그 종류의 요청이
+    없던 반복을 0으로 넣고, 백분위는 응답 시간이 있는 반복으로만 낸다."""
+    lines, clipped = ['| 요청 종류 | 건수 | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
+    for kind in KINDS:
+        with_stats = [(run, run['metrics']['durations_ms'].get(kind)) for run in valid]
+        if not any(stats for _, stats in with_stats):
+            continue
+        counts = [stats['count'] if stats else 0 for _, stats in with_stats]
+        percentiles = [[clipped_value(run, kind, key, percent, stats[key]) for run, stats in with_stats if stats]
+                       for key, percent in PERCENTILES]
+        clipped = clipped or any(v >= REQUEST_TIMEOUT_MS for values in percentiles for v in values)
+        lines.append(f'| {kind} | {spread(counts, 0)} | '
+                     + ' | '.join(spread(values, fmt=duration_text) for values in percentiles) + ' |')
+    return lines, clipped
 
 
 def duration_text(ms):
