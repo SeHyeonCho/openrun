@@ -18,7 +18,7 @@ FULL_SETUP = {'dataset': {'showtimeId': 1}, 'rushStart': 1_000, 'rushEnd': 61_00
 
 
 def new_run(server_failures=()):
-    return {'sessions': 6, 'k6_cpu_max_ratio': 0.1, 'invalid': [], 'server_failures': list(server_failures),
+    return {'id': 'run-1', 'sessions': 6, 'k6_cpu_max_ratio': 0.1, 'invalid': [], 'server_failures': list(server_failures),
             'aggregated_at': '2026-12-03T00:00:00+00:00'}
 
 
@@ -27,10 +27,11 @@ def summary_with(setup):
 
 
 class JudgeSummaryTest(unittest.TestCase):
-    """k6 요약으로 무효를 판정하고 확정 중복을 센다(부하 측정 명세 4절)."""
+    """k6 요약으로 무효를 판정하고 세 불변식을 센다(부하 측정 명세 4절)."""
 
     def setUp(self):
         patches = [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
+                   mock.patch.object(run, 'invariant_counts', return_value=(0, 0, None)),
                    mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
                    mock.patch.object(run, 'record_rush_window',
                                      side_effect=lambda r, *a: r.__setitem__('rush_start', 'recorded'))]
@@ -44,17 +45,20 @@ class JudgeSummaryTest(unittest.TestCase):
         return result, run.final_verdict(result)
 
     def test_ok_when_dataset_and_rush_exist(self):
-        """측정 데이터와 러시 시각이 모두 있으면 확정 중복을 세고 ok다"""
+        """측정 데이터와 러시 시각이 모두 있으면 세 불변식을 세고 ok다"""
         result, verdict = self.judge(summary_with(FULL_SETUP))
         self.assertEqual('ok', verdict)
         self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertEqual(0, result['hold_overlaps'])
+        self.assertEqual(0, result['buyers_over_limit'])
         self.assertEqual('recorded', result['rush_start'])
 
     def test_invalid_without_showtime_even_with_rush(self):
-        """공연 ID가 없으면 러시 시각이 있어도 확정 중복을 세지 못해 무효다"""
+        """공연 ID가 없으면 러시 시각이 있어도 불변식을 세지 못해 무효다"""
         result, verdict = self.judge(summary_with({'dataset': {}, 'rushStart': 1_000, 'rushEnd': 61_000}))
         self.assertEqual('invalid', verdict)
         self.assertNotIn('confirmed_duplicates', result)
+        self.assertNotIn('hold_overlaps', result)
         self.assertEqual('recorded', result['rush_start'])
 
     def test_server_failure_wins_over_missing_showtime(self):
@@ -393,6 +397,508 @@ class StopK6WithAppTest(unittest.TestCase):
         running.kill.assert_called_once()
         running.wait.assert_called_once()
         finished.kill.assert_not_called()
+
+
+AGGREGATED = run.parse_time('2026-12-07 10:10:00')
+
+
+def order_seat(order_id, buyer_id, status, created, seat_id, updated='2026-12-07 10:09:00', held='2026-12-07 10:02:00'):
+    return [str(order_id), str(buyer_id), status, f'2026-12-07 {created}', updated, held, str(seat_id)]
+
+
+class InvariantCountTest(unittest.TestCase):
+    """보유 구간(부하 측정 명세 5.1절)으로 선점 중첩과 1인 한도 초과를 센다."""
+
+    def count(self, rows, limit=4):
+        return run.count_invariant_violations(rows, AGGREGATED, limit)
+
+    def test_overlapping_holds_on_same_seat(self):
+        """기한 안 선점과 확정이 같은 좌석을 함께 잡고 있으면 선점 중첩 한 건이다"""
+        rows = [order_seat(1, 10, 'HELD', '10:00:00', 7, held='2026-12-07 10:05:00'),
+                order_seat(2, 11, 'CONFIRMED', '10:01:00', 7)]
+        self.assertEqual((1, 0), self.count(rows))
+
+    def test_overlap_counts_pairs(self):
+        """한 좌석을 세 주문이 함께 잡으면 겹친 쌍 세 건이다"""
+        rows = [order_seat(n, 10 + n, 'CONFIRMED', f'10:0{n}:00', 7) for n in range(1, 4)]
+        self.assertEqual((3, 0), self.count(rows))
+
+    def test_buyer_over_limit(self):
+        """한 구매자가 같은 시각에 다섯 좌석(한도 4)을 가지면 그 구매자 한 명이 한도 초과다"""
+        rows = ([order_seat(1, 10, 'CONFIRMED', '10:00:00', seat) for seat in [1, 2, 3]]
+                + [order_seat(2, 10, 'HELD', '10:01:00', seat, held='2026-12-07 10:03:00') for seat in [4, 5]])
+        self.assertEqual((0, 1), self.count(rows))
+
+    def test_buyer_at_limit_is_fine(self):
+        """같은 시각에 가진 좌석이 한도와 같으면 초과가 아니다"""
+        rows = [order_seat(1, 10, 'CONFIRMED', '10:00:00', seat) for seat in [1, 2, 3, 4]]
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_expired_hold_ends_at_held_until(self):
+        """만료된 선점은 updated_at이 늦어도 기한에서 끝나, 기한 뒤 같은 좌석의 선점과 겹치지 않는다"""
+        rows = [order_seat(1, 10, 'EXPIRED', '10:00:00', 7, updated='2026-12-07 10:04:00', held='2026-12-07 10:02:00'),
+                order_seat(2, 11, 'CONFIRMED', '10:02:30', 7)]
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_cancelled_hold_ends_at_updated_at(self):
+        """취소한 선점은 updated_at에서 끝나, 그 뒤 같은 좌석과 같은 구매자의 선점이 겹치지 않는다"""
+        rows = ([order_seat(1, 10, 'CANCELLED', '10:00:00', seat, updated='2026-12-07 10:00:30',
+                            held='2026-12-07 10:02:00') for seat in [1, 2, 3, 4]]
+                + [order_seat(2, 10, 'CONFIRMED', '10:01:00', seat) for seat in [1, 2, 3, 4]])
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_touching_spans_do_not_overlap(self):
+        """한 구간이 끝나는 시각에 다른 구간이 시작하면 좌석도 구매자 한도도 겹치지 않는다"""
+        rows = ([order_seat(1, 10, 'EXPIRED', '10:00:00', seat, held='2026-12-07 10:02:00') for seat in [1, 2, 3]]
+                + [order_seat(2, 10, 'CONFIRMED', '10:02:00', seat) for seat in [3, 4, 5]])
+        self.assertEqual((0, 0), self.count(rows))
+
+    def test_hold_still_valid_runs_to_aggregation(self):
+        """기한이 집계 시각 뒤인 선점은 집계 시각까지 잡고 있는 것으로 센다"""
+        rows = [order_seat(1, 10, 'HELD', '10:09:00', 7, held='2026-12-07 10:11:00'),
+                order_seat(2, 11, 'HELD', '10:09:30', 7, held='2026-12-07 10:11:30')]
+        self.assertEqual((1, 0), self.count(rows))
+
+    def test_no_orders(self):
+        """주문이 없으면 0건이다"""
+        self.assertEqual((0, 0), self.count([]))
+
+    def test_rows_saved_for_recount(self):
+        """측정마다 데이터를 지우므로 센 주문·좌석 행을 측정 폴더에 남긴다"""
+        rows = [order_seat(1, 10, 'CONFIRMED', '10:00:00', 7)]
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
+            self.assertEqual((0, 0, None), run.invariant_counts(1, '2026-12-07T10:10:00+00:00', run_dir))
+            with open(os.path.join(run_dir, 'order_seats.tsv')) as f:
+                lines = f.read().splitlines()
+        self.assertEqual('\t'.join(run.ORDER_SEAT_COLUMNS), lines[0])
+        self.assertEqual('\t'.join(rows[0]), lines[1])
+
+
+class InvariantVerdictTest(unittest.TestCase):
+    """결과 요약의 불변식 3번 판정(부하 측정 명세 5.2절)."""
+
+    def runs(self, *counts, verdicts=None):
+        verdicts = verdicts or ['ok'] * len(counts)
+        return [dict(zip(run.INVARIANTS, c), n=n, verdict=v) for n, (c, v) in enumerate(zip(counts, verdicts), 1)]
+
+    def test_kept_when_all_zero(self):
+        """무효가 아닌 반복이 모두 0건이면 지킨 것이다"""
+        self.assertTrue(run.invariant_verdict(self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0))).startswith('지킴'))
+
+    def test_broken_by_any_invariant(self):
+        """한 반복에서 하나라도 한 건이 있으면 어긴 것이다"""
+        runs = self.runs((0, 0, 0), (0, 1, 0), (0, 0, 2))
+        verdict = run.invariant_verdict(runs)
+        self.assertTrue(verdict.startswith('어김'), verdict)
+        self.assertIn('위반 반복: 2, 3', verdict)
+
+    def test_server_failure_ends_judgement_first(self):
+        """서버 실패가 한 번이라도 있으면 3번 판정은 거기서 끝나 불변식을 판정하지 않는다(명세 5.2절).
+        그래도 위반한 반복은 그 전략을 비교에서 빼므로 함께 적는다"""
+        zero = run.invariant_verdict(self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0), verdicts=['ok', 'server_failure', 'ok']))
+        self.assertTrue(zero.startswith('판정 안 함'))
+        self.assertIn('서버 실패', zero)
+        self.assertNotIn('지킴', zero)
+        self.assertNotIn('위반', zero)
+        broken = run.invariant_verdict(self.runs((0, 0, 0), (0, 1, 0), (0, 0, 0), verdicts=['ok', 'server_failure', 'ok']))
+        self.assertTrue(broken.startswith('판정 안 함'))
+        self.assertIn('위반 반복: 2', broken)
+
+    def test_invalid_runs_are_not_judged(self):
+        """무효인 반복의 건수는 판정에 넣지 않고, 무효가 아닌 3번으로 판정한다"""
+        runs = self.runs((0, 0, 0), (1, 0, 0), (0, 0, 0), (0, 0, 0), verdicts=['ok', 'invalid', 'ok', 'ok'])
+        self.assertTrue(run.invariant_verdict(runs).startswith('지킴'))
+
+    def test_fewer_than_three_runs_are_not_kept(self):
+        """무효가 아닌 반복이 3번이 안 되면 모두 0건이어도 지켰다고 하지 않는다"""
+        for runs in [self.runs((0, 0, 0)), self.runs((0, 0, 0), (1, 0, 0), (0, 0, 0), verdicts=['ok', 'invalid', 'ok'])]:
+            verdict = run.invariant_verdict(runs)
+            self.assertTrue(verdict.startswith('판정 안 함'), verdict)
+            self.assertIn('3번', verdict)
+        broken = run.invariant_verdict(self.runs((0, 2, 0)))
+        self.assertIn('위반 반복: 1', broken)
+
+    def test_violation_in_invalid_run_is_reported(self):
+        """무효인 반복은 3번 판정에서 빼지만, 그 반복에서 센 위반은 전략을 비교에서 빼는 근거라 함께 적는다"""
+        runs = self.runs((0, 0, 0), (0, 0, 0), (0, 0, 0), (1, 0, 0), verdicts=['ok', 'ok', 'ok', 'invalid'])
+        verdict = run.invariant_verdict(runs)
+        self.assertTrue(verdict.startswith('지킴'), verdict)
+        self.assertIn('위반 반복: 4(무효)', verdict)
+
+    def test_uncounted_run_is_not_kept(self):
+        """세지 못한 반복이 있으면 지켰다고 하지 않는다"""
+        runs = self.runs((0, 0, 0), (0, None, 0), (0, 0, 0))
+        self.assertIn('세지 못한 반복', run.invariant_verdict(runs))
+
+    def test_invariant_rows_kept_when_all_runs_invalid(self):
+        """반복이 모두 무효여도 반복마다 센 불변식 건수와 판정하지 않은 이유는 남긴다"""
+        args = mock.Mock(seat_type='RESERVED')
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
+                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
+        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+        runs = [{'n': n, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
+                 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['선점 중첩·1인 한도를 세지 못했다(OSError)'],
+                 'id': f'r{n}', 'metrics': None, 'confirmed_duplicates': 1 if n == 2 else 0, 'hold_overlaps': None,
+                 'buyers_over_limit': None} for n in (1, 2, 3)]
+        text = run.render_markdown(args, preset, 'baseline', runs, env)
+        self.assertIn('무효가 아닌 반복이 없어 지표를 내지 않는다', text)
+        self.assertIn('| 확정 중복 | 0, 1, 0 (반복마다) |', text)
+        self.assertIn('위반 반복: 2(무효)', text)
+
+
+class InvariantCountFailureTest(unittest.TestCase):
+    """새로 센 불변식을 세거나 행을 남기다 실패해도 측정 전체는 멈추지 않고, 그 반복을 무효로 남긴다."""
+
+    def setUp(self):
+        for patch in [mock.patch.object(run, 'confirmed_duplicates', return_value=0),
+                      mock.patch.object(run, 'sold_out_seconds', return_value=41.0),
+                      mock.patch.object(run, 'record_rush_window')]:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def judge(self, mysql):
+        result = new_run()
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(run, 'OUT_DIR', out), \
+                mock.patch.object(run, 'mysql', side_effect=mysql):
+            run.judge_summary(result, summary_with(FULL_SETUP), PRESET)
+        return result
+
+    def test_query_failure_leaves_run_invalid(self):
+        """불변식 쿼리가 실패하면 두 불변식은 세지 못함으로 두고 무효로 남기며, 확정 중복은 그대로 둔다"""
+        result = self.judge(run.subprocess.CalledProcessError(1, 'docker'))
+        self.assertIsNone(result['hold_overlaps'])
+        self.assertIsNone(result['buyers_over_limit'])
+        self.assertEqual(0, result['confirmed_duplicates'])
+        self.assertTrue(any('세지 못했다' in reason for reason in result['invalid']))
+
+    def test_save_failure_leaves_run_invalid(self):
+        """센 행을 파일로 남기지 못해도(측정 폴더 없음) 예외로 멈추지 않고, 이미 센 건수는 남긴 채 무효로 남긴다"""
+        rows = [['1', '7', 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '3']]
+        result = new_run()
+        result['id'] = 'missing/run'
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(run, 'OUT_DIR', out), \
+                mock.patch.object(run, 'mysql', side_effect=[rows, [['4']]]):
+            run.judge_summary(result, summary_with(FULL_SETUP), PRESET)
+        self.assertEqual(0, result['hold_overlaps'])
+        self.assertEqual(0, result['buyers_over_limit'])
+        self.assertTrue(any('남기지 못했다' in reason for reason in result['invalid']))
+
+
+class PartialRowsFileTest(unittest.TestCase):
+    """센 행을 남기다 실패하면 반쯤 쓴 파일을 남기지 않는다(다시 셀 때 완전한 기록으로 오해하지 않게)."""
+
+    def test_partial_file_removed_on_write_failure(self):
+        """행을 쓰다 실패하면 파일을 지우고, 먼저 센 건수와 저장 실패를 함께 돌려준다"""
+        good = ['1', '7', 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '3']
+        broken = ['2', None, 'CONFIRMED', '2026-12-03 00:00:00', '2026-12-03 00:00:00', '2026-12-03 00:02:00', '4']
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run, 'mysql', side_effect=[[good, broken], [['4']]]):
+            overlaps, over_limit, save_error = run.invariant_counts(1, '2026-12-03T00:10:00+00:00', run_dir)
+            self.assertFalse(os.path.exists(os.path.join(run_dir, 'order_seats.tsv')))
+        self.assertEqual((0, 0), (overlaps, over_limit))
+        self.assertIsInstance(save_error, TypeError)
+
+
+class DurationLinesTest(unittest.TestCase):
+    """응답 시간 표의 건수와 제한 시간에 걸린 백분위."""
+
+    def stats(self, count, med=40.0, p95=80.0, p99=90.0):
+        return {'count': count, 'med': med, 'p(95)': p95, 'p(99)': p99, 'max': p99}
+
+    def test_count_includes_runs_without_requests(self):
+        """요청이 없던 반복은 건수 0으로 넣고, 백분위에서만 뺀다"""
+        valid = [{'metrics': {'durations_ms': {'poll': self.stats(242)}}}, {'metrics': {'durations_ms': {}}},
+                 {'metrics': {'durations_ms': {'poll': self.stats(82)}}}]
+        lines, _ = run.duration_lines(valid)
+        poll = [line for line in lines if line.startswith('| poll |')][0]
+        self.assertTrue(poll.startswith('| poll | 82 (0~242) | 40.0 (40.0~40.0) |'), poll)
+
+    def test_tables_state_their_counting_range(self):
+        """응답 시간 표는 측정 전체, 보낸 요청 표는 러시·소진 뒤를 센다고 표 머리와 설명에 밝힌다"""
+        lines, _ = run.duration_lines([{'metrics': {'durations_ms': {'hold': self.stats(1)}}}])
+        self.assertEqual('| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', lines[0])
+        failures = run.failure_lines([{'requests_by_kind': {'hold': {'sent': 1, '5xx': 0, 'no_response': 0}}}])
+        self.assertIn('| 요청 종류 | 보낸 요청(러시·소진 뒤) | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |', failures)
+        self.assertIn(run.SENT_RANGE_NOTE, '\n'.join(failures))
+
+    def test_warmup_only_kinds_left_out(self):
+        """응답 시간 표는 명세 5.1절의 요청 종류만 적고, 준비 구간의 측정용 로그인과 준비 조회는 넣지 않는다"""
+        valid = [{'metrics': {'durations_ms': {'login': self.stats(720), 'warmup': self.stats(61),
+                                               'hold': self.stats(5)}}}]
+        lines, _ = run.duration_lines(valid)
+        self.assertFalse(any(line.startswith('| login |') or line.startswith('| warmup |') for line in lines))
+        self.assertTrue(any(line.startswith('| hold |') for line in lines))
+
+    def test_timeout_share_fills_percentile(self):
+        """제한 시간에 걸린 요청 비율이 백분위 꼬리를 채우면, 기록된 값이 10초보다 짧아도 "10초 이상"으로 적는다"""
+        valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=9995.7, p99=9999.0)}},
+                  'timeouts_by_kind': {'hold': [10, 100]}}]
+        lines, clipped = run.duration_lines(valid)
+        hold = [line for line in lines if line.startswith('| hold |')][0]
+        self.assertEqual('| hold | 100 (100~100) | 40.0 (40.0~40.0) | 10초 이상 (10초 이상~10초 이상) | '
+                         '10초 이상 (10초 이상~10초 이상) |', hold)
+        self.assertTrue(clipped)
+
+    def test_small_timeout_share_keeps_lower_percentiles(self):
+        """제한 시간에 걸린 요청이 2%면 p99만 "10초 이상"이고 p95는 숫자로 둔다"""
+        valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=120.0, p99=9990.0)}},
+                  'timeouts_by_kind': {'hold': [2, 100]}}]
+        lines, _ = run.duration_lines(valid)
+        hold = [line for line in lines if line.startswith('| hold |')][0]
+        self.assertIn('| 120.0 (120.0~120.0) | 10초 이상 (10초 이상~10초 이상) |', hold)
+
+    def test_raw_counts_timeouts_per_kind(self):
+        """k6 원시 기록에서 요청 종류마다 제한 시간에 걸린 요청과 전체 요청을 센다"""
+        rows = [('hold', '200', ''), ('hold', '0', 'request timeout'), ('hold', '0', 'connection reset by peer'),
+                ('poll', '200', ''), ('setup', '0', 'request timeout')]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'raw.csv.gz')
+            with run.gzip.open(path, 'wt', newline='') as f:
+                writer = run.csv.writer(f)
+                writer.writerow(['metric_name', 'timestamp', 'metric_value', 'status', 'error', 'extra_tags'])
+                for i, (kind, status, error) in enumerate(rows):
+                    writer.writerow(['http_req_duration', 1000 + i, 5, status, error, f'kind={kind}'])
+            result = run.analyse_raw(path)
+        self.assertEqual({'hold': [1, 3], 'poll': [0, 1]}, result['timeouts_by_kind'])
+
+
+class NoResponseTest(unittest.TestCase):
+    """서버 실패로 보는 "30초 동안 응답 없음"(부하 측정 명세 4절)은 보낸 요청이 남아 있는 동안만 센다."""
+
+    def test_responses_keep_wait_short(self):
+        """요청이 계속 남아 있어도 응답이 이어지면 가장 긴 기다림은 응답 사이 간격이다"""
+        requests = [(0, 5, 200), (1, 12, 200), (4, 20, 200)]
+        self.assertEqual(8, run.longest_wait_without_response(requests))
+
+    def test_idle_time_without_requests_is_not_counted(self):
+        """보낸 요청이 없는 시간(확정 전 기다림)은 세지 않는다"""
+        requests = [(0, 1, 200), (100, 101, 200)]
+        self.assertEqual(1, run.longest_wait_without_response(requests))
+
+    def test_timed_out_requests_do_not_reset_wait(self):
+        """응답 없이 끝난 요청(상태 0)은 기다림을 끊지 않아, 그동안 응답이 없으면 계속 늘어난다"""
+        requests = [(0, 10, 0), (5, 15, 0), (12, 40, 200)]
+        self.assertEqual(40, run.longest_wait_without_response(requests))
+        self.assertGreater(run.longest_wait_without_response(requests), run.NO_RESPONSE_SECONDS)
+
+    def test_no_requests(self):
+        """요청이 없으면 0초다"""
+        self.assertEqual(0, run.longest_wait_without_response([]))
+
+
+RUSH_START_MS = int(run.parse_time('2026-12-07 10:00:00').timestamp() * 1000)
+
+
+class SoldOutTest(unittest.TestCase):
+    """매진 시간(부하 측정 명세 5.1절)은 보유 구간으로 셌을 때 잡혀 있는 좌석이 처음 S석이 된 시각이다."""
+
+    def sold_out(self, rows, seats=3):
+        with mock.patch.object(run, 'mysql', return_value=rows):
+            return run.sold_out_seconds(1, seats, RUSH_START_MS, '2026-12-07T10:10:00+00:00')
+
+    def test_sold_out_when_held_seats_reach_total(self):
+        """확정 2석과 선점 1석이 함께 잡혀 있게 된 시각이 매진이다"""
+        rows = [['CONFIRMED', '2026-12-07 10:00:05', '2026-12-07 10:00:30', '2026-12-07 10:02:05', '2'],
+                ['HELD', '2026-12-07 10:00:10.5', '2026-12-07 10:00:10.5', '2026-12-07 10:02:10.5', '1']]
+        self.assertEqual(10.5, self.sold_out(rows))
+
+    def test_expired_and_cancelled_seats_are_released(self):
+        """만료(기한)와 취소(updated_at)로 풀린 좌석은 그 뒤에 세지 않아 매진이 늦어진다"""
+        rows = [['EXPIRED', '2026-12-07 10:00:01', '2026-12-07 10:05:00', '2026-12-07 10:02:01', '1'],
+                ['CANCELLED', '2026-12-07 10:00:02', '2026-12-07 10:00:20', '2026-12-07 10:02:02', '1'],
+                ['CONFIRMED', '2026-12-07 10:00:30', '2026-12-07 10:00:40', '2026-12-07 10:02:30', '1'],
+                ['CONFIRMED', '2026-12-07 10:02:01', '2026-12-07 10:02:10', '2026-12-07 10:04:01', '1'],
+                ['CONFIRMED', '2026-12-07 10:03:00', '2026-12-07 10:03:10', '2026-12-07 10:05:00', '1']]
+        self.assertEqual(180.0, self.sold_out(rows))
+
+    def test_not_sold_out(self):
+        """끝까지 S석에 닿지 않으면 None(매진 안 됨)이다"""
+        rows = [['CONFIRMED', '2026-12-07 10:00:05', '2026-12-07 10:00:30', '2026-12-07 10:02:05', '2']]
+        self.assertIsNone(self.sold_out(rows))
+        self.assertEqual('매진 안 됨', run.sold_out_text({'sold_out_seconds': None}))
+
+
+def counter(count):
+    return {'values': {'count': count}}
+
+
+def k6_summary(hold_5xx, hold_no_response, hold_sent=100, poll_sent=50, hold_p99=105.0):
+    metrics = {
+        'sent_requests{phase:rush,kind:hold}': counter(hold_sent - 10),
+        'sent_requests{phase:after,kind:hold}': counter(10),
+        'sent_requests{phase:rush,kind:poll}': counter(poll_sent),
+        'sent_requests{phase:rush,group:hold}': counter(hold_sent - 10),
+        'sent_requests{phase:after,group:hold}': counter(10),
+        'sent_requests{phase:rush,group:read}': counter(poll_sent),
+        'failed_requests{kind:hold}': counter(hold_5xx + hold_no_response),
+        'failed_requests{kind:hold,reason:5xx}': counter(hold_5xx),
+        'failed_requests{kind:hold,reason:no_response}': counter(hold_no_response),
+        'http_req_duration{kind:hold}': {'values': {'count': hold_sent, 'med': 40.0, 'p(95)': 82.0,
+                                                    'p(99)': hold_p99, 'max': hold_p99 + 1}},
+    }
+    return {'metrics': metrics}
+
+
+class FailureByKindTest(unittest.TestCase):
+    """결과 요약은 5xx와 응답 없음을 전체와 요청 종류마다 따로 적는다(부하 측정 명세 5.1절)."""
+
+    def test_metrics_split_5xx_and_no_response_per_kind(self):
+        """k6 요약의 reason 태그로 요청 종류마다 5xx와 응답 없음을 나누고, 보낸 요청은 러시와 소진 뒤를 합친다"""
+        metrics = run.metrics_of(k6_summary(hold_5xx=2, hold_no_response=3), 60)
+        self.assertEqual({'sent': 100, '5xx': 2, 'no_response': 3}, metrics['requests_by_kind']['hold'])
+        self.assertEqual({'sent': 50, '5xx': 0, 'no_response': 0}, metrics['requests_by_kind']['poll'])
+        self.assertEqual(5, metrics['failed'])
+
+    def test_failure_table_rows(self):
+        """전체 줄과 보낸 요청이 있는 종류만 표에 나오고, 비율은 그 종류의 보낸 요청으로 나눈다"""
+        metrics = [run.metrics_of(k6_summary(hold_5xx=2, hold_no_response=3), 60)]
+        text = '\n'.join(run.failure_lines(metrics))
+        self.assertIn('| 전체 | 150 (150~150) | 2 (2~2) | 1.333 (1.333~1.333)% | 3 (3~3) | 2.0 (2.0~2.0)% |', text)
+        self.assertIn('| hold | 100 (100~100) | 2 (2~2) | 2.0 (2.0~2.0)% | 3 (3~3) | 3.0 (3.0~3.0)% |', text)
+        self.assertIn('| poll | 50 (50~50) | 0 (0~0) | 0.0 (0.0~0.0)% |', text)
+        self.assertNotIn('| confirm |', text)
+
+    def test_old_summary_without_reason_tags(self):
+        """reason 태그가 없던 예전 요약에는 종류별 표를 내지 않는다"""
+        self.assertEqual([], run.failure_lines([{}]))
+
+
+class ClippedPercentileTest(unittest.TestCase):
+    """요청 제한 시간(10초)에 걸린 백분위는 서버 응답 시간과 구분해 적는다."""
+
+    def render(self, hold_p99):
+        args = mock.Mock(seat_type='RESERVED')
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
+                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
+        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+        metrics = run.metrics_of(k6_summary(hold_5xx=0, hold_no_response=0, hold_p99=hold_p99), 60)
+        runs = [{'n': 1, 'verdict': 'ok', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
+                 'aggregated_at': 'e', 'server_failures': [], 'invalid': [], 'id': 'r1', 'metrics': metrics}]
+        return run.render_markdown(args, preset, 'baseline', runs, env)
+
+    def test_timeout_percentile_marked(self):
+        """제한 시간 이상인 백분위는 "10초 이상"으로 적고 그 뜻을 표 아래에 밝힌다"""
+        text = self.render(10_003.8)
+        self.assertIn('| hold | 100 (100~100) | 40.0 (40.0~40.0) | 82.0 (82.0~82.0) | 10초 이상 (10초 이상~10초 이상) |', text)
+        self.assertIn(run.TIMEOUT_NOTE, text)
+
+    def test_normal_percentile_kept(self):
+        """제한 시간보다 짧으면 숫자 그대로 적고 설명을 붙이지 않는다"""
+        text = self.render(9_999.9)
+        self.assertIn('9999.9 (9999.9~9999.9) |', text)
+        self.assertNotIn(run.TIMEOUT_NOTE, text)
+
+
+class PeakTextTest(unittest.TestCase):
+    """서버 지표 표의 건수는 increase 외삽으로 소수가 나와 반올림하고, 다른 값은 그대로 적는다."""
+
+    def test_counts_rounded(self):
+        """새 행 잠금 대기 4.4건은 4로, 1.6건은 2로 적고 라벨에 근삿값이라고 밝힌다"""
+        self.assertEqual('4', run.peak_text('mysql_lock_waits', 4.4))
+        self.assertEqual('2', run.peak_text('pool_timeouts', 1.6))
+        labels = {key: label for key, label, _ in run.RUSH_PEAKS}
+        self.assertIn('근삿값', labels['mysql_lock_waits'])
+        self.assertIn('근삿값', labels['pool_timeouts'])
+
+    def test_other_values_kept(self):
+        """건수가 아닌 값(p99, CPU)은 반올림하지 않는다"""
+        self.assertEqual('0.97', run.peak_text('pool_acquire_p99_ms', 0.97))
+        self.assertEqual('-', run.peak_text('app_cpu', None))
+
+
+class CodeTextTest(unittest.TestCase):
+    """결과 요약만 보고 측정한 코드를 main에서 찾을 수 있게 브랜치·이슈와 작업 트리 상태를 적는다."""
+
+    def test_branch_issue_and_dirty_runs(self):
+        """브랜치 이름의 이슈 번호를 적고, 커밋하지 않은 변경이 있던 반복을 밝힌다"""
+        runs = [{'n': 1, 'commit': 'abcdef123', 'branch': 'test/92-invariant-checks', 'dirty': False},
+                {'n': 2, 'commit': 'abcdef123', 'branch': 'test/92-invariant-checks', 'dirty': True}]
+        self.assertEqual('`abcdef1`(브랜치 `test/92-invariant-checks`, 이슈 #92 를 닫은 PR에서 열린다). '
+                         '커밋하지 않은 변경이 있는 작업 트리에서 잰 반복: 2', run.code_text(runs))
+
+    def test_commits_differ_between_runs(self):
+        """반복 사이에 커밋이 바뀌면 모두 적는다"""
+        runs = [{'n': 1, 'commit': 'bbbbbbb1', 'branch': 'main'}, {'n': 2, 'commit': 'aaaaaaa1', 'branch': 'main'}]
+        self.assertEqual('`aaaaaaa`, `bbbbbbb`(브랜치 `main`)', run.code_text(runs))
+
+    def test_old_runs_without_branch(self):
+        """브랜치를 기록하지 않은 예전 반복은 커밋만 적는다"""
+        self.assertEqual('`abcdef1`', run.code_text([{'n': 1, 'commit': 'abcdef123'}]))
+
+
+CPUINFO_X86 = 'processor\t: 0\nmodel name\t: AMD EPYC 7B13\nflags\t\t: fpu\n\nprocessor\t: 1\nmodel name\t: AMD EPYC 7B13\n'
+CPUINFO_ARM = 'processor\t: 0\nBogoMIPS\t: 50.00\nCPU part\t: 0xd0c\n'
+
+
+def linux_command(command):
+    """Linux에서 sysctl은 없고(앞 단계에서 걸러짐), 나머지 명령은 평소처럼 답한다."""
+    joined = ' '.join(command)
+    if 'PrintFlagsFinal' in joined:
+        return '   size_t MaxHeapSize = 2147483648 {product} {ergonomic}'
+    if command[0] == 'docker':
+        return '4 8216887296'
+    if command[0] == 'k6':
+        return 'k6 v2.4.0 (go1.24, linux/amd64)'
+    return 'openjdk version "21.0.9" 2025-10-21'
+
+
+class EnvironmentTest(unittest.TestCase):
+    """측정 환경 기록(부하 측정 명세 4절)은 macOS가 아니어도 실패하지 않고, 읽지 못한 값은 "확인 못 함"으로 남긴다."""
+
+    def setUp(self):
+        patches = [mock.patch.object(run.platform, 'system', return_value='Linux'),
+                   mock.patch.object(run.platform, 'mac_ver', return_value=('', ('', '', ''), '')),
+                   mock.patch.object(run.platform, 'release', return_value='6.8.0'),
+                   mock.patch.object(run, 'command_output', side_effect=linux_command),
+                   mock.patch.object(run, 'mysql', return_value=[['8.4.7', '50', '134217728']])]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def environment(self, cpuinfo):
+        opener = mock.mock_open(read_data=cpuinfo) if cpuinfo is not None else mock.Mock(side_effect=OSError('none'))
+        with mock.patch('builtins.open', opener):
+            return run.environment()
+
+    def test_linux_x86_reads_proc_cpuinfo(self):
+        """Linux x86은 /proc/cpuinfo의 model name을 쓰고 sysctl 값(성능·효율 코어)은 비워 둔다"""
+        env = self.environment(CPUINFO_X86)
+        self.assertEqual('AMD EPYC 7B13', env['cpu'])
+        self.assertIsNone(env['performance_cores'])
+        self.assertEqual('Linux 6.8.0', env['os'])
+        self.assertEqual(2048, env['max_heap_mb'])
+        self.assertEqual('k6 v2.4.0', env['k6'])
+        self.assertIsInstance(env['memory_gb'], int)
+
+    def test_unknown_values_rendered_as_unknown(self):
+        """CPU 이름이 없는 Arm이나 /proc/cpuinfo를 못 읽어도 결과 요약을 쓰고, 그 칸은 "확인 못 함"이다"""
+        for cpuinfo in [CPUINFO_ARM, None]:
+            env = self.environment(cpuinfo)
+            self.assertIsNone(env['cpu'])
+            args = mock.Mock(seat_type='RESERVED')
+            preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+            runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234',
+                     'started_at': 's', 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1'}]
+            text = run.render_markdown(args, preset, 'baseline', runs, env)
+            self.assertIn('- 장비: 확인 못 함, ', text)
+            self.assertNotIn('None', text)
+
+    def test_shutdown_over_limit_is_written_out(self):
+        """정상 종료가 제한 시간을 넘은 반복은 None이 아니라 넘었다고 적는다"""
+        self.assertEqual('60초 넘음', run.shutdown_text({'shutdown_seconds': None}))
+        self.assertEqual('3.2초', run.shutdown_text({'shutdown_seconds': 3.2}))
+        self.assertEqual('-', run.shutdown_text({}))
+
+    def test_sysctl_not_called_off_macos(self):
+        """macOS가 아니면 sysctl을 부르지 않는다"""
+        with mock.patch.object(run.subprocess, 'run') as called:
+            self.assertIsNone(run.sysctl_value('hw.memsize'))
+        called.assert_not_called()
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):

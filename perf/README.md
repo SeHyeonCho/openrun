@@ -29,7 +29,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 2. `bootJar`로 만든 실행 jar를 `local,loadtest` 프로필로 띄운다. `build/libs`의 실행 jar가 하나가 아니면 어느 코드를 재는지 정할 수 없어 측정 전에 멈춘다(`./gradlew clean bootJar` 뒤 다시 실행). 앱은 `127.0.0.1`에만 열고 k6와 준비 확인도 그 주소로 붙는다. 모든 주소에 열면 측정 중에 다른 프로세스가 `127.0.0.1:8080`을 따로 잡아(`SO_REUSEADDR`) 키를 담은 연결을 받을 수 있고, 앱 감시는 앱이 계속 듣고 있어 이를 알아채지 못한다. 앱이 8080에서 응답하면, 그 포트를 듣는 프로세스가 띄운 앱인지 확인한 뒤에 키를 담은 요청을 보낸다. 다른 프로세스면 멈춘다. k6를 띄우기 직전에 듣는 프로세스를 다시 확인한다. 측정 중에는 지표 수집과 따로, k6를 띄우자마자 한 번, 그 뒤로는 확인을 마칠 때마다 1초 쉬고 띄운 앱이 살아 있고 8080을 듣고 있는지 확인해 아니면 k6를 멈춘다(이 감시가 예외로 멈춰도 k6를 멈춘다). 측정이 예외·중단이나 종료 신호(SIGTERM·SIGHUP)로 끝나도 k6와 앱을 끈다. 앱과 k6는 띄우는 순간 정리 대상에 담고, 띄우는 동안과 정리하는 동안 받은 종료 신호(Ctrl+C 포함)는 그 일을 마친 뒤 처리한다. 실행할 때 무시하도록 둔 신호(`nohup`의 SIGHUP 등)는 측정 도구도 그대로 무시한다. SIGKILL처럼 잡을 수 없는 종료에서는 k6와 앱이 남을 수 있다. 그때는 다시 재기 전에 남은 앱과 k6를 끈다. 같은 장비의 다른 프로세스를 끄지 않게 PID를 찾아 `ps -p <PID> -o pid,command`로 확인한 뒤 그 PID만 `kill`한다. 앱은 8080을 잡기 전에 남았을 수도 있어 포트가 아니라 명령줄로 찾는다. 앱은 `pgrep -f 'spring.profiles.active=local,loadtest'`로 찾아 측정 전용 프로필로 띄운 jar인지, k6는 `pgrep -f 'perf/k6/hold-session.js'`로 찾아 이 측정 스크립트를 돌리는지 본다. 남은 k6가 다음 측정의 새 앱에 요청을 보내면 서버 지표에 이전 부하가 섞인다. 확인 한 번은 lsof 조회 시간 제한(5초)까지 걸릴 수 있어, 앱이 끝나거나 포트를 놓은 뒤 k6를 멈추기까지 k6가 보낸 요청은 막지 못한다. 그 시간은 진행 중인 확인(최대 5초), 간격(1초), 다음 확인(최대 5초)을 더해 최대 11초쯤이다. 뒤에 오는 측정 전용 프로필이 `local`의 SQL 로그를 끈다. 요청마다 SQL을 쓰는 비용이 응답 시간에 섞이지 않게 하려는 것이다
 3. k6(`perf/k6/hold-session.js`)가 측정 데이터를 준비하고 준비 구간 1분, 러시 W, 소진 뒤 3분 동안 부하를 넣는다. 세션은 준비 구간에 측정용 로그인을 끝내고, 러시에서 정해진 시각에 도착한다
 4. 앱에 종료 신호를 보내 정상 종료(최대 60초)를 기다린다. 앱이 끝난 시각이 집계 시각이다
-5. DB에서 확정 중복과 매진 시간을 세고, 서버 실패·무효를 판정한다(명세 4절)
+5. DB에서 세 불변식(확정 중복, 선점 중첩, 1인 한도 초과)과 매진 시간을 세고, 서버 실패·무효를 판정한다(명세 4절, 5.1절). 센 주문·좌석 행은 `perf/out/<측정 ID>/order_seats.tsv`에 남는다
 
 ## 서버 지표 보기
 
@@ -39,4 +39,4 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 - 관리 포트는 같은 네트워크의 다른 장비가 지표를 보지 못하게 `127.0.0.1`에만 연다. macOS Docker Desktop은 `host.docker.internal`로 호스트 루프백에 닿는다. Linux는 Docker 안에서 호스트 루프백에 닿지 않으므로 `python3 perf/run.py ... --management-address 172.17.0.1`처럼 Docker 브리지 주소(`docker network inspect bridge`의 Gateway)로 연다
 - Prometheus 데이터는 `perf/out/prometheus/`에 1년 보관한다(커밋하지 않는다). 측정 중 메모리가 빠듯하면 Grafana만 꺼 두고(`docker compose stop grafana`) 측정 뒤에 켜서 봐도 된다
 
-판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 판정과 서버 지표 기록은 `python3 -m unittest discover -s perf -p 'test_*.py'`로 확인한다(앱·k6·MySQL·Prometheus 없이 돈다. CI `build`에서도 돈다). 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.
+판정은 `server_failure`, `invalid`, `ok` 가운데 하나다. 결과 요약의 불변식 3번 판정은 명세 5.2절 순서대로, 무효가 아닌 반복이 3번일 때만 하고 서버 실패가 있으면 하지 않는다. 판정하지 않아도, 반복이 모두 무효여도 반복마다 센 건수와 위반한 반복(무효인 반복 포함)은 남긴다. 위반이 한 번이라도 있으면 그 전략은 비교에서 뺀다(명세 5.2절). 판정, 세 불변식 세기, 환경 기록, 결과 요약, 서버 지표 기록은 `python3 -m unittest discover -s perf -p 'test_*.py'`로 확인한다(앱·k6·MySQL·Prometheus 없이 돈다. CI `build`에서도 돈다). 원시 기록(`perf/out/<측정>/`의 k6 원시 기록, 앱 로그, k6 로그)은 커밋하지 않는다.

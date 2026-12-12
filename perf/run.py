@@ -2,7 +2,8 @@
 
 순서(부하 측정 명세 2.3절): 앱을 측정 전용 프로필로 새로 띄운다 → k6(perf/k6/hold-session.js)가 측정 데이터를
 준비하고 부하를 넣는다 → 측정 끝 뒤 앱에 종료 신호를 보내 정상 종료를 기다린다 → 앱이 끝난 시각(집계 시각)에
-DB로 확정 중복과 매진 시간을 센다 → 서버 실패·무효를 판정하고(4절) 결과를 남긴다(7절).
+DB로 세 불변식(확정 중복, 선점 중첩, 1인 한도 초과)과 매진 시간을 센다 → 서버 실패·무효를 판정하고(4절)
+결과를 남긴다(7절).
 
 예: python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3
 """
@@ -52,12 +53,14 @@ JVM_OPTIONS = []
 POOL_SIZE = 10
 TOMCAT_THREADS = 200
 NO_RESPONSE_SECONDS = 30
+REQUEST_TIMEOUT_MS = 10_000  # perf/k6/hold-session.js의 REQUEST_TIMEOUT
 MEASURED_GROUPS = ['read', 'hold', 'write']
 SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
+MEASURED_KINDS = REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 
 # 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
 # 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
@@ -73,7 +76,8 @@ RUSH_PEAKS = [
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
     ('pool_acquire_p99_ms', '연결 획득 시간 p99(ms)',
      f'histogram_quantile(0.99, sum by (le) (increase(hikaricp_connections_acquire_seconds_bucket{{{APP}}}[{{w}}s]))) * 1000'),
-    ('pool_timeouts', '연결 획득 시간 초과(건)', f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
+    ('pool_timeouts', '연결 획득 시간 초과(건, 근삿값)',
+     f'sum(increase(hikaricp_connections_timeout_total{{{APP}}}[{{w}}s]))'),
     ('tomcat_busy', 'Tomcat 사용 중 스레드 최대(200개 중)', f'max(max_over_time(tomcat_threads_busy_threads{{{APP}}}[{{w}}s]))'),
     ('tomcat_connections', 'Tomcat 열린 연결 최대(8,192개 중)',
      f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
@@ -84,8 +88,11 @@ RUSH_PEAKS = [
      'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
     ('mysql_lock_waiting', 'MySQL 기다리는 행 잠금 최대',
      'max(max_over_time(mysql_global_status_innodb_row_lock_current_waits{job="mysql"}[{w}s]))'),
-    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건)', 'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
+    ('mysql_lock_waits', 'MySQL 새 행 잠금 대기(건, 근삿값)',
+     'sum(increase(mysql_global_status_innodb_row_lock_waits{job="mysql"}[{w}s]))'),
 ]
+# increase는 구간 끝까지 늘려 계산해 정수 카운터도 소수가 나온다. 건수는 반올림해 적고 근삿값이라고 밝힌다
+COUNT_PEAK_KEYS = {'pool_timeouts', 'mysql_lock_waits'}
 APP_PEAK_KEYS = [key for key, _, query in RUSH_PEAKS if APP in query]
 
 # 부하 측정 명세 1.2절·2.2절의 시나리오 값. b(세션 배수)는 스트레스 부하에서 5/3이다
@@ -161,6 +168,7 @@ def main():
         sys.exit('경계 탐색은 --r, 민감도는 --r와 --w가 필요하다')
     require_java()
     require_mysql()
+    env = environment() if args.record else None
     jar = build_jar()
     label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
     runs = []
@@ -168,7 +176,7 @@ def main():
         print(f'== {label} {args.seat_type} {n}/{args.repeat}', flush=True)
         runs.append(run_once(args, preset, jar, label, n))
     if args.record:
-        write_results(args, preset, label, runs)
+        write_results(args, preset, label, runs, env)
     print(json.dumps([summary_line(run) for run in runs], ensure_ascii=False, indent=2))
 
 
@@ -251,7 +259,8 @@ def run_once(args, preset, jar, label, n):
     sessions = round(preset['seats'] * preset['r'] * preset['b'])
     if preset.get('buyers_override'):
         sessions = max(buyers, round(buyers * preset['b']))
-    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'commit': git_head(), 'seats': preset['seats'],
+    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'commit': git_head(), 'branch': git_branch(),
+           'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
 
@@ -297,6 +306,7 @@ def run_once(args, preset, jar, label, n):
     summary = load_json(os.path.join(run_dir, 'summary.json'))
     run['metrics'] = metrics_of(summary, preset['w']) if summary else None
     raw = analyse_raw(os.path.join(run_dir, 'raw.csv.gz'))
+    run['timeouts_by_kind'] = raw.get('timeouts_by_kind')
     run['server_failures'] += raw['server_failures']
     run['invalid'] += raw['invalid']
     judge_summary(run, summary, preset)
@@ -309,7 +319,7 @@ def run_once(args, preset, jar, label, n):
 
 
 def judge_summary(run, summary, preset):
-    """k6 요약으로 무효를 판정하고 확정 중복·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
+    """k6 요약으로 무효를 판정하고 세 불변식·매진 시간·러시 구간을 센다. 측정 데이터 준비 결과(공연 ID)와
     러시 시각은 따로 본다. 어느 하나라도 없으면 측정 준비가 명세대로 되지 않은 것이라 무효다."""
     if not summary:
         run['invalid'].append('k6 요약이 없거나 읽지 못했다(k6가 끝까지 돌지 못했다)')
@@ -321,11 +331,22 @@ def judge_summary(run, summary, preset):
     if showtime_id:
         run['showtime_id'] = showtime_id
         run['confirmed_duplicates'] = confirmed_duplicates(showtime_id)
+        try:
+            run['hold_overlaps'], run['buyers_over_limit'], save_error = invariant_counts(
+                showtime_id, run['aggregated_at'], os.path.join(OUT_DIR, run['id']))
+            if save_error:
+                # 건수는 믿을 수 있지만 다시 셀 근거가 없어 판정에는 쓰지 않는다. 위반이 있으면 그래도 남는다
+                run['invalid'].append(f'센 주문·좌석 행을 파일로 남기지 못했다({type(save_error).__name__}). '
+                                      '건수는 센 대로 남긴다')
+        except Exception as e:
+            # 세거나 센 행을 남기지 못해도 이미 얻은 결과와 다음 반복은 지킨다. 판정할 수 없으니 이 반복은 무효다
+            run['hold_overlaps'] = run['buyers_over_limit'] = None
+            run['invalid'].append(f'선점 중첩·1인 한도를 세지 못했다({type(e).__name__})')
         if has_rush:
             run['sold_out_seconds'] = sold_out_seconds(showtime_id, preset['seats'], setup['rushStart'],
                                                        run['aggregated_at'])
     else:
-        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 확정 중복을 세지 못했다(측정 데이터 준비 실패)')
+        run['invalid'].append('k6 요약에 측정 데이터 준비 결과(공연 ID)가 없어 불변식을 세지 못했다(측정 데이터 준비 실패)')
     if has_rush:
         record_rush_window(run, setup['rushStart'], setup['rushEnd'], preset['w'])
     else:
@@ -674,6 +695,7 @@ def analyse_raw(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
         return result
     requests, connection_refused, connection_closed, client_errors, read_error = [], 0, 0, {}, None
+    timeouts_by_kind = {}
     try:
         with gzip.open(path, 'rt', newline='') as f:
             for row in csv.DictReader(f):
@@ -684,6 +706,11 @@ def analyse_raw(path):
                 status = int(row['status'] or 0)
                 requests.append((start, end, status))
                 error = (row.get('error') or '').lower()
+                kind = dict(urllib.parse.parse_qsl(row.get('extra_tags') or '')).get('kind')
+                if kind:
+                    counted = timeouts_by_kind.setdefault(kind, [0, 0])
+                    counted[0] += status == 0 and ('timeout' in error or 'deadline' in error)
+                    counted[1] += 1
                 if 'connection refused' in error:
                     connection_refused += 1
                 elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
@@ -702,6 +729,7 @@ def analyse_raw(path):
         result['invalid'].append(
             f'k6 원시 기록을 끝까지 읽지 못해 응답 없음을 판정할 수 없다({type(read_error).__name__}: {read_error})')
         return result
+    result['timeouts_by_kind'] = timeouts_by_kind
     longest = longest_wait_without_response(requests)
     if longest > NO_RESPONSE_SECONDS:
         result['server_failures'].append(
@@ -775,6 +803,11 @@ def metrics_of(summary, rush_seconds):
             durations[kind] = {k: round(values[k], 1) for k in ['count', 'med', 'p(95)', 'p(99)', 'max']}
     failures_by_kind = {kind: value(f'failed_requests{{kind:{kind}}}') for kind in KINDS
                         if value(f'failed_requests{{kind:{kind}}}')}
+    requests_by_kind = {kind: {'sent': sum(value(f'sent_requests{{phase:{phase},kind:{kind}}}')
+                                           for phase in ['rush', 'after']),
+                               '5xx': value(f'failed_requests{{kind:{kind},reason:5xx}}'),
+                               'no_response': value(f'failed_requests{{kind:{kind},reason:no_response}}')}
+                        for kind in MEASURED_KINDS}
     return {
         'durations_ms': durations,
         'sent': sent,
@@ -782,6 +815,7 @@ def metrics_of(summary, rush_seconds):
         'failed': failed,
         'failure_ratio': failed / total_sent if total_sent else 0,
         'failures_by_kind': failures_by_kind,
+        'requests_by_kind': requests_by_kind,
         'unexpected': value('unexpected_responses'),
         'hold_results': {result: value(f'hold_results{{result:{result}}}') for result in
                          ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']},
@@ -813,6 +847,72 @@ def confirmed_duplicates(showtime_id):
     return int(rows[0][0])
 
 
+def hold_end(status, updated_at, held_until, aggregated):
+    """부하 측정 명세 5.1절의 보유 구간이 끝나는 시각. 확정은 집계 시각, 취소는 updated_at(취소 뒤 고치지 않음),
+    만료와 선점은 기한(기한 안 선점은 집계 시각)이다."""
+    if status == 'CONFIRMED':
+        return aggregated
+    if status == 'CANCELLED':
+        return parse_time(updated_at)
+    return min(parse_time(held_until), aggregated)
+
+
+ORDER_SEAT_COLUMNS = ['order_id', 'buyer_id', 'status', 'created_at', 'updated_at', 'held_until', 'seat_id']
+
+
+def invariant_counts(showtime_id, aggregated_at, run_dir):
+    """(선점 중첩 건수, 1인 한도를 넘은 구매자 수, 행 저장 실패 예외 또는 None). 측정마다 측정 데이터를 지우므로
+    주문·좌석 행을 run_dir/order_seats.tsv로 남겨, 세는 방식을 바꿨을 때 다시 셀 수 있게 한다. 먼저 세고 나서
+    저장하므로, 저장만 실패해도 이미 센 건수는 돌려준다."""
+    rows = mysql(f"""
+        SELECT o.id, o.buyer_id, o.status, o.created_at, o.updated_at, o.held_until, os.seat_id
+        FROM orders o JOIN order_seat os ON os.order_id = o.id
+        WHERE o.showtime_id = {int(showtime_id)}""")
+    limit = int(mysql(f'SELECT max_seats_per_user FROM showtime WHERE id = {int(showtime_id)}')[0][0])
+    overlaps, over_limit = count_invariant_violations(rows, parse_time(aggregated_at), limit)
+    path = os.path.join(run_dir, 'order_seats.tsv')
+    save_error = None
+    try:
+        with open(path, 'w') as f:
+            f.write('\t'.join(ORDER_SEAT_COLUMNS) + '\n')
+            f.writelines('\t'.join(row) + '\n' for row in rows)
+    except BaseException as e:
+        # 반쯤 쓴 파일은 다시 셀 때 완전한 기록으로 읽히고 디스크 공간도 차지하므로 지운다
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        if not isinstance(e, Exception):
+            raise
+        save_error = e
+    return overlaps, over_limit, save_error
+
+
+def count_invariant_violations(rows, aggregated, limit):
+    """rows는 ORDER_SEAT_COLUMNS 순서의 (주문, 구매자, 상태, created_at, updated_at, held_until, 좌석)이다.
+    선점 중첩은 같은 좌석에서 보유 구간이 겹친 주문 쌍의 수, 1인 한도 초과는 같은 시각에 가진 좌석 수가
+    한도를 넘은 적이 있는 구매자 수다. 한 구간이 끝나는 시각에 다른 구간이 시작하면 겹치지 않는다."""
+    by_seat, by_buyer = {}, {}
+    for order_id, buyer_id, status, created_at, updated_at, held_until, seat_id in rows:
+        span = (parse_time(created_at), hold_end(status, updated_at, held_until, aggregated))
+        by_seat.setdefault(seat_id, []).append(span)
+        orders = by_buyer.setdefault(buyer_id, {})
+        orders[order_id] = (span, orders.get(order_id, (span, 0))[1] + 1)
+    overlaps = sum(1 for spans in by_seat.values() for i, a in enumerate(spans) for b in spans[i + 1:]
+                   if a[0] < b[1] and b[0] < a[1])
+    over_limit = sum(1 for orders in by_buyer.values() if peak_held(orders.values()) > limit)
+    return overlaps, over_limit
+
+
+def peak_held(spans_with_counts):
+    """((시작, 끝), 좌석 수) 목록에서 같은 시각에 잡혀 있던 좌석 수의 최댓값. 같은 시각이면 끝을 먼저 센다."""
+    events = sorted([(start, count) for (start, _), count in spans_with_counts]
+                    + [(end, -count) for (_, end), count in spans_with_counts])
+    held = peak = 0
+    for _, delta in events:
+        held += delta
+        peak = max(peak, held)
+    return peak
+
+
 def sold_out_seconds(showtime_id, seats, rush_start_ms, aggregated_at):
     """부하 측정 명세 5.1절의 보유 구간으로 셌을 때 잡혀 있는 좌석이 처음 S석이 된 시각(러시 시작 기준)."""
     rows = mysql(f"""
@@ -823,13 +923,7 @@ def sold_out_seconds(showtime_id, seats, rush_start_ms, aggregated_at):
     aggregated = parse_time(aggregated_at)
     events = []
     for status, created, updated, held_until, count in rows:
-        start, held = parse_time(created), parse_time(held_until)
-        if status == 'CONFIRMED':
-            end = aggregated
-        elif status == 'CANCELLED':
-            end = parse_time(updated)
-        else:
-            end = min(held, aggregated)
+        start, end = parse_time(created), hold_end(status, updated, held_until, aggregated)
         events.append((start, int(count)))
         events.append((end, -int(count)))
     held_now = 0
@@ -851,45 +945,100 @@ def parse_time(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
+UNKNOWN = '확인 못 함'
+
+
+def command_output(command):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except OSError:
+        return ''
+    return result.stdout.strip() or result.stderr.strip()
+
+
+def sysctl_value(key):
+    """macOS sysctl 값. macOS가 아니거나 읽지 못하면 None."""
+    if platform.system() != 'Darwin':
+        return None
+    try:
+        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True)
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def cpu_model():
+    """macOS는 sysctl, Linux는 /proc/cpuinfo의 model name(Arm은 Hardware·Model)에서 읽는다."""
+    if platform.system() == 'Darwin':
+        return sysctl_value('machdep.cpu.brand_string')
+    try:
+        with open('/proc/cpuinfo') as f:
+            found = {}
+            for line in f:
+                key, _, value = line.partition(':')
+                if value.strip():
+                    found.setdefault(key.strip(), value.strip())
+    except OSError:
+        return None
+    return found.get('model name') or found.get('Hardware') or found.get('Model')
+
+
+def memory_gb():
+    try:
+        return round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024 ** 3)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def as_int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
 def environment():
-    def run(command):
-        try:
-            result = subprocess.run(command, capture_output=True, text=True)
-        except OSError:
-            return ''
-        return (result.stdout.strip() or result.stderr.strip())
+    """부하 측정 명세 4절의 기록할 환경. 측정을 시작하기 전에 한 번 읽어, 읽는 데 실패하면 측정 전에 드러나게 한다.
+    장비 값은 읽지 못하면 None으로 두고 결과 요약에 "확인 못 함"으로 적는다."""
     mysql_settings = mysql('SELECT VERSION(), @@innodb_lock_wait_timeout, @@innodb_buffer_pool_size')[0]
-    flags = run([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
+    flags = command_output([java_command(), *JVM_OPTIONS, '-XX:+PrintFlagsFinal', '-version'])
     heap = re.search(r'\bMaxHeapSize\s*=\s*(\d+)', flags)
-    docker = run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
+    docker = command_output(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}']).split()
+    docker_memory = as_int(docker[1]) if len(docker) == 2 else None
+    java = command_output([java_command(), '-version']).splitlines()
     return {
-        'cpu': run(['sysctl', '-n', 'machdep.cpu.brand_string']),
+        'cpu': cpu_model(),
         'cores': os.cpu_count(),
-        'performance_cores': run(['sysctl', '-n', 'hw.perflevel0.physicalcpu']),
-        'efficiency_cores': run(['sysctl', '-n', 'hw.perflevel1.physicalcpu']),
+        'performance_cores': as_int(sysctl_value('hw.perflevel0.physicalcpu')),
+        'efficiency_cores': as_int(sysctl_value('hw.perflevel1.physicalcpu')),
         'k6_and_server_same_machine': True,
         'jvm_options': JVM_OPTIONS,
         'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
         'pool_size': POOL_SIZE,
         'tomcat_threads': TOMCAT_THREADS,
-        'docker_cpus': docker[0] if len(docker) == 2 else None,
-        'docker_memory_gb': round(int(docker[1]) / 1024 ** 3, 1) if len(docker) == 2 else None,
-        'memory_gb': round(int(run(['sysctl', '-n', 'hw.memsize']) or 0) / 1024 ** 3),
+        'docker_cpus': as_int(docker[0]) if len(docker) == 2 else None,
+        'docker_memory_gb': round(docker_memory / 1024 ** 3, 1) if docker_memory else None,
+        'memory_gb': memory_gb(),
         'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
-        'java': run([java_command(), '-version']).splitlines()[0],
-        'k6': run(['k6', 'version']).split(' (')[0],
+        'java': java[0] if java else None,
+        'k6': command_output(['k6', 'version']).split(' (')[0] or None,
         'mysql': mysql_settings[0],
         'innodb_lock_wait_timeout': mysql_settings[1],
         'innodb_buffer_pool_mb': int(mysql_settings[2]) // 1024 // 1024,
     }
 
 
-def write_results(args, preset, label, runs):
+def known(value, suffix=''):
+    return UNKNOWN if value is None else f'{value}{suffix}'
+
+
+def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
     base = f'{date}-{label}-{args.seat_type.lower()}-{STRATEGY}'
+    text = render_markdown(args, preset, label, runs, env)
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
-        f.write(render_markdown(args, preset, label, runs, environment()))
+        f.write(text)
     print(f'결과: docs/perf/results/{base}.md')
 
 
@@ -900,42 +1049,36 @@ def render_markdown(args, preset, label, runs, env):
     lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
-             f'- 커밋: `{runs[0]["commit"][:7]}`, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
+             f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
              '상대 비교에 쓴다', '', '## 환경', '',
-             f'- 장비: {env["cpu"]}, {env["cores"]}코어{core_detail}, 메모리 {env["memory_gb"]}GB, {env["os"]}. '
+             f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
+             f'{env["os"]}. '
              'k6와 서버가 같은 장비',
-             f'- 앱: {env["java"]}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {env["max_heap_mb"]}MB), '
+             f'- 앱: {known(env["java"])}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {known(env["max_heap_mb"], "MB")}), '
              f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
-             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {env["docker_cpus"]}개·메모리 {env["docker_memory_gb"]}GB), '
+             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {known(env["docker_cpus"], "개")}·'
+             f'메모리 {known(env["docker_memory_gb"], "GB")}), '
              f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {env["k6"]}',
+             f'- k6: {known(env["k6"])}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
     for run in runs:
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
-                     f'{run.get("k6_memory_max_mb", 0):.0f}MB | {run.get("shutdown_seconds")}초 |')
+                     f'{run.get("k6_memory_max_mb", 0):.0f}MB | {shutdown_text(run)} |')
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
+        lines += ['', '| 지표 | 값 |', '|---|---|'] + invariant_lines(runs)
     else:
-        def spread(values, digits=1):
-            values = [v for v in values if v is not None]
-            if not values:
-                return '-'
-            return f'{round(statistics.median(values), digits)} ({round(min(values), digits)}~{round(max(values), digits)})'
-
-        lines += ['| 요청 종류 | 건수 | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|']
-        for kind in KINDS:
-            stats = [run['metrics']['durations_ms'].get(kind) for run in valid]
-            if not any(stats):
-                continue
-            stats = [s for s in stats if s]
-            lines.append(f'| {kind} | {spread([s["count"] for s in stats], 0)} | {spread([s["med"] for s in stats])} | '
-                         f'{spread([s["p(95)"] for s in stats])} | {spread([s["p(99)"] for s in stats])} |')
+        table, clipped = duration_lines(valid)
+        lines += table
+        if clipped:
+            lines.append(f'\n{TIMEOUT_NOTE}')
         m = [run['metrics'] for run in valid]
+        lines += failure_lines(m)
         lines += ['', '| 지표 | 값 |', '|---|---|',
                   f'| 실패 비율(5xx + 응답 없음) | {spread([x["failure_ratio"] * 100 for x in m], 3)}% |',
                   f'| 예상 밖 응답 | {spread([x["unexpected"] for x in m], 0)} |',
@@ -943,9 +1086,8 @@ def render_markdown(args, preset, label, runs, env):
                   f'| 실제 부하: 러시 선점 요청/초 | {spread([x["actual_load"]["rush_hold_per_second"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 조회 RPS | {spread([x["actual_load"]["after_read_rps"] for x in m])} |',
                   f'| 실제 부하: 소진 뒤 선점 요청/초 | {spread([x["actual_load"]["after_hold_per_second"] for x in m], 2)} |',
-                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |',
-                  f'| 확정 중복 | {", ".join(str(run.get("confirmed_duplicates")) for run in runs)} (반복마다) |',
-                  '| 선점 중첩·1인 한도 초과 | 불변식 점검기 이슈에서 보유 구간으로 다시 센다 |']
+                  f'| 매진 시간(초) | {", ".join(sold_out_text(run) for run in valid)} (반복마다) |']
+        lines += invariant_lines(runs)
         lines += ['', '| 선점 결과 | 건수(중앙값) |', '|---|---|']
         for result in ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']:
             lines.append(f'| {result} | {spread([x["hold_results"][result] for x in m], 0)} |')
@@ -1013,7 +1155,7 @@ def rush_peak_lines(runs):
               '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
     for key, label, _ in RUSH_PEAKS:
         values = [run['server_peaks'].get(key) for run in collected]
-        lines.append(f'| {label} | ' + ' | '.join('-' if v is None else f'{v:g}' for v in values) + ' |')
+        lines.append(f'| {label} | ' + ' | '.join(peak_text(key, v) for v in values) + ' |')
     return lines
 
 
@@ -1026,6 +1168,134 @@ def collection_status(run):
     return '수집' if coverage is None else f'수집({coverage[0]}/{coverage[1]})'
 
 
+INVARIANTS = ['confirmed_duplicates', 'hold_overlaps', 'buyers_over_limit']
+REQUIRED_RUNS = 3  # 부하 측정 명세 5.2절의 3번 판정
+
+
+def per_run(runs, key):
+    return ', '.join('-' if run.get(key) is None else str(run[key]) for run in runs)
+
+
+def invariant_verdict(runs):
+    """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 3번으로 판정하고, 1단계(서버 실패)에서 어겼으면 판정하지
+    않는다. 위반은 무효인 반복까지 모든 반복에서 찾아 함께 적는다. 한 번이라도 있으면 그 전략은 비교에서 빼기 때문이다."""
+    judged = [run for run in runs if run['verdict'] != 'invalid']
+    broken = [run for run in runs if any(run.get(key) for key in INVARIANTS)]
+    violations = ('. 위반 반복: ' + ', '.join(f'{run["n"]}(무효)' if run['verdict'] == 'invalid' else str(run['n'])
+                                          for run in broken)
+                  + '(위반이 한 번이라도 있으면 그 전략은 비교에서 뺀다)') if broken else ''
+    if len(judged) != REQUIRED_RUNS:
+        return f'판정 안 함(무효가 아닌 반복 {len(judged)}번, {REQUIRED_RUNS}번 필요){violations}'
+    failed = [run['n'] for run in judged if run['verdict'] == 'server_failure']
+    if failed:
+        return (f'판정 안 함(서버 실패에서 3번 판정이 끝남, 반복 {", ".join(str(n) for n in failed)}). '
+                f'반복마다 센 건수는 위에 있다{violations}')
+    if any(run in broken for run in judged):
+        return f'어김{violations}'
+    uncounted = [run['n'] for run in judged if any(run.get(key) is None for key in INVARIANTS)]
+    if uncounted:
+        return '세지 못한 반복이 있어 판정하지 않는다(반복 ' + ', '.join(str(n) for n in uncounted) + f'){violations}'
+    return f'지킴(무효가 아닌 {REQUIRED_RUNS}번 모두 0건){violations}'
+
+
+def invariant_lines(runs):
+    """세 불변식 건수와 3번 판정. 무효인 반복까지 모든 반복을 적어, 성능 지표를 내지 못해도 남긴다."""
+    return [f'| 확정 중복 | {per_run(runs, "confirmed_duplicates")} (반복마다) |',
+            f'| 선점 중첩(겹친 주문 쌍) | {per_run(runs, "hold_overlaps")} (반복마다) |',
+            f'| 1인 한도 초과(구매자 수) | {per_run(runs, "buyers_over_limit")} (반복마다) |',
+            f'| 불변식 3번 판정 | {invariant_verdict(runs)} |']
+
+
+def shutdown_text(run):
+    if 'shutdown_seconds' not in run:
+        return '-'
+    seconds = run['shutdown_seconds']
+    return f'{SHUTDOWN_LIMIT_SECONDS}초 넘음' if seconds is None else f'{seconds}초'
+
+
+def spread(values, digits=1, fmt=None):
+    """중앙값 (최솟값~최댓값). fmt를 주면 세 값을 그것으로 적는다."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return '-'
+    fmt = fmt or (lambda v: str(round(v, digits)))
+    return f'{fmt(statistics.median(values))} ({fmt(min(values))}~{fmt(max(values))})'
+
+
+TIMEOUT_NOTE = (f'"{REQUEST_TIMEOUT_MS // 1000}초 이상"은 k6 요청 제한 시간({REQUEST_TIMEOUT_MS // 1000}초)에 걸린 값이다. '
+                '서버가 그만큼 걸려 답한 것이 아니라 그 안에 답하지 못한 요청이 그 백분위 위를 채웠다는 뜻이다. '
+                'k6 응답 시간은 연결을 기다린 시간을 빼고 재므로, 제한 시간에 걸린 요청도 10초보다 짧게 기록될 수 있어 '
+                '요청 종류마다 제한 시간에 걸린 요청의 비율로 가린다')
+PERCENTILES = [('med', 50), ('p(95)', 95), ('p(99)', 99)]
+
+
+def clipped_value(run, kind, key, percent, value):
+    """제한 시간에 걸린 요청이 백분위 위 꼬리(100 - percent %)를 채우면 그 백분위는 서버 응답 시간이 아니다.
+    실제로 걸린 시간으로 줄 세우면 제한 시간에 걸린 요청이 맨 뒤에 오기 때문이다. 그때는 제한 시간으로 바꿔 돌려준다."""
+    timeouts, total = ((run.get('timeouts_by_kind') or {}).get(kind) or [0, 0])
+    if total and timeouts * 100 >= (100 - percent) * total:
+        return max(value, REQUEST_TIMEOUT_MS)
+    return value
+
+
+def duration_lines(valid):
+    """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 요청 종류는 명세 5.1절의
+    응답 시간 지표와 실패 표와 같게(MEASURED_KINDS) 준비 구간의 측정용 로그인과 준비 조회를 뺀다. 건수는 그 종류의 요청이
+    없던 반복을 0으로 넣고, 백분위는 응답 시간이 있는 반복으로만 낸다."""
+    lines, clipped = ['| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
+    for kind in MEASURED_KINDS:
+        with_stats = [(run, run['metrics']['durations_ms'].get(kind)) for run in valid]
+        if not any(stats for _, stats in with_stats):
+            continue
+        counts = [stats['count'] if stats else 0 for _, stats in with_stats]
+        percentiles = [[clipped_value(run, kind, key, percent, stats[key]) for run, stats in with_stats if stats]
+                       for key, percent in PERCENTILES]
+        clipped = clipped or any(v >= REQUEST_TIMEOUT_MS for values in percentiles for v in values)
+        lines.append(f'| {kind} | {spread(counts, 0)} | '
+                     + ' | '.join(spread(values, fmt=duration_text) for values in percentiles) + ' |')
+    return lines, clipped
+
+
+def duration_text(ms):
+    return f'{REQUEST_TIMEOUT_MS // 1000}초 이상' if ms >= REQUEST_TIMEOUT_MS else str(round(ms, 1))
+
+
+def failure_lines(metrics):
+    """부하 측정 명세 5.1절의 5xx 비율과 응답 없음 비율, 전체와 요청 종류마다(무효가 아닌 반복의 중앙값)."""
+    def ratio(failed, sent):
+        return failed / sent * 100 if sent else None
+
+    def row(label, per_run):
+        sent = [r['sent'] for r in per_run]
+        return (f'| {label} | {spread(sent, 0)} | {spread([r["5xx"] for r in per_run], 0)} | '
+                f'{spread([ratio(r["5xx"], r["sent"]) for r in per_run], 3)}% | '
+                f'{spread([r["no_response"] for r in per_run], 0)} | '
+                f'{spread([ratio(r["no_response"], r["sent"]) for r in per_run], 3)}% |')
+
+    by_kind = [x.get('requests_by_kind') or {} for x in metrics]
+    if not any(by_kind):
+        return []
+    lines = ['', '| 요청 종류 | 보낸 요청(러시·소진 뒤) | 5xx | 5xx 비율 | 응답 없음 | 응답 없음 비율 |',
+             '|---|---|---|---|---|---|']
+    totals = [{key: sum(r[key] for r in kinds.values()) for key in ['sent', '5xx', 'no_response']} for kinds in by_kind]
+    lines.append(row('전체', totals))
+    for kind in MEASURED_KINDS:
+        per_run = [kinds.get(kind, {'sent': 0, '5xx': 0, 'no_response': 0}) for kinds in by_kind]
+        if any(r['sent'] for r in per_run):
+            lines.append(row(kind, per_run))
+    return lines + ['', SENT_RANGE_NOTE]
+
+
+SENT_RANGE_NOTE = ('보낸 요청은 러시와 소진 뒤에 보낸 것만 센다(실패 비율의 분모). 5xx·응답 없음과 응답 시간 표의 건수는 '
+                   '측정 전체에서 세므로, 러시 시작 직전에 보낸 요청이 있으면 1~2건 다를 수 있다.')
+
+
+def peak_text(key, value):
+    if value is None:
+        return '-'
+    return str(round(value)) if key in COUNT_PEAK_KEYS else f'{value:g}'
+
+
 def sold_out_text(run):
     seconds = run.get('sold_out_seconds')
     return '매진 안 됨' if seconds is None else str(seconds)
@@ -1036,7 +1306,8 @@ def summary_line(run):
     hold = (m.get('durations_ms') or {}).get('hold') or {}
     return {'run': run['id'], 'verdict': run['verdict'], 'server_failures': run['server_failures'],
             'invalid': run['invalid'], 'hold_p99_ms': hold.get('p(99)'), 'failure_ratio': m.get('failure_ratio'),
-            'confirmed_duplicates': run.get('confirmed_duplicates'), 'sold_out_seconds': run.get('sold_out_seconds')}
+            'confirmed_duplicates': run.get('confirmed_duplicates'), 'hold_overlaps': run.get('hold_overlaps'),
+            'buyers_over_limit': run.get('buyers_over_limit'), 'sold_out_seconds': run.get('sold_out_seconds')}
 
 
 def load_json(path):
@@ -1047,6 +1318,34 @@ def load_json(path):
             return json.load(f)
     except ValueError:
         return None
+
+
+def code_text(runs):
+    """측정한 코드를 main에서 다시 찾는 단서. squash merge 뒤 브랜치 커밋은 main 이력에 없고 PR에서만 열리므로,
+    브랜치 이름의 이슈 번호로 그 이슈를 닫은 PR을 찾게 한다."""
+    commits = sorted({run['commit'][:7] for run in runs})
+    text = ', '.join(f'`{commit}`' for commit in commits)
+    branch = runs[0].get('branch')
+    if branch:
+        issue = re.match(r'[a-z]+/(\d+)-', branch)
+        text += f'(브랜치 `{branch}`' + (f', 이슈 #{issue.group(1)} 를 닫은 PR에서 열린다' if issue else '') + ')'
+    dirty = [run['n'] for run in runs if run.get('dirty')]
+    if dirty:
+        text += '. 커밋하지 않은 변경이 있는 작업 트리에서 잰 반복: ' + ', '.join(str(n) for n in dirty)
+    return text
+
+
+def git_branch():
+    branch = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=ROOT, capture_output=True,
+                            text=True).stdout.strip()
+    return None if branch in ('', 'HEAD') else branch
+
+
+def git_dirty():
+    """측정 결과 요약(docs/perf/results)은 같은 작업에서 앞서 쓴 결과라 빼고 본다."""
+    out = subprocess.run(['git', 'status', '--porcelain', '--', '.', ':(exclude)docs/perf/results'], cwd=ROOT,
+                         capture_output=True, text=True).stdout
+    return bool(out.strip())
 
 
 def git_head():

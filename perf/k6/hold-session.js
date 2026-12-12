@@ -43,6 +43,12 @@ const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'] };
 for (const kind of KINDS) {
     thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
     thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
+    for (const reason of ['5xx', 'no_response']) {
+        thresholds[`failed_requests{kind:${kind},reason:${reason}}`] = ['count>=0'];
+    }
+    for (const phase of ['rush', 'after']) {
+        thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
+    }
 }
 for (const phase of ['warmup', 'rush', 'after']) {
     for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
@@ -339,7 +345,7 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraPara
     }
     const now = Date.now();
     const phase = now < ctx.data.rushStart ? 'warmup' : now < ctx.data.rushEnd ? 'rush' : 'after';
-    sentRequests.add(1, { phase, group: groupOf(kind) });
+    sentRequests.add(1, { phase, group: groupOf(kind), kind });
     const headers = Object.assign({}, extraHeaders);
     if (method !== 'GET') {
         headers['Content-Type'] = 'application/json';
@@ -357,7 +363,7 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraPara
     const code = LOADTEST_TOKEN_HEADER in extraHeaders ? null : problemCode(res);
     const unexpected = !failed && !isExpected(kind, res.status, code);
     if (failed) {
-        failedRequests.add(1, { kind });
+        failedRequests.add(1, { kind, reason: res.status === 0 ? 'no_response' : '5xx' });
     }
     if (unexpected) {
         unexpectedResponses.add(1, { kind, status: String(res.status), code: code || '' });
