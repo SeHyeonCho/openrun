@@ -52,6 +52,9 @@ JAVA_MAJOR = 21
 JVM_OPTIONS = []
 POOL_SIZE = 10
 TOMCAT_THREADS = 200
+# 앱 기본 설정(application.yml)과 같은 값을 명시해 넘겨, 측정 조건을 측정 도구가 정하고 결과에 남긴다
+CONNECTION_TIMEOUT_MS = 2000
+LOCK_WAIT_SECONDS = 2
 NO_RESPONSE_SECONDS = 30
 REQUEST_TIMEOUT_MS = 10_000  # perf/k6/hold-session.js의 REQUEST_TIMEOUT
 MEASURED_GROUPS = ['read', 'hold', 'write']
@@ -485,6 +488,8 @@ def start_app(children, jar, run_dir, management_address, token):
                     [java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
                      f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
                      f'--server.tomcat.threads.max={TOMCAT_THREADS}', f'--server.address={APP_ADDRESS}',
+                     f'--spring.datasource.hikari.connection-timeout={CONNECTION_TIMEOUT_MS}',
+                     f'--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_SECONDS}',
                      f'--management.server.address={management_address}'], cwd=ROOT,
                     stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
     return wait_until_ready(app, run_dir)
@@ -1016,6 +1021,8 @@ def environment():
         'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
         'pool_size': POOL_SIZE,
         'tomcat_threads': TOMCAT_THREADS,
+        'connection_timeout_ms': CONNECTION_TIMEOUT_MS,
+        'lock_wait_seconds': LOCK_WAIT_SECONDS,
         'docker_cpus': as_int(docker[0]) if len(docker) == 2 else None,
         'docker_memory_gb': round(docker_memory / 1024 ** 3, 1) if docker_memory else None,
         'memory_gb': memory_gb(),
@@ -1056,10 +1063,12 @@ def render_markdown(args, preset, label, runs, env):
              f'{env["os"]}. '
              'k6와 서버가 같은 장비',
              f'- 앱: {known(env["java"])}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {known(env["max_heap_mb"], "MB")}), '
-             f'커넥션 풀 최대 {env["pool_size"]}, Tomcat 최대 스레드 {env["tomcat_threads"]}, SQL 로그 끔(측정 전용 프로필)',
+             f'커넥션 풀 최대 {env["pool_size"]}, 커넥션 대기 상한 {env["connection_timeout_ms"] / 1000:g}초, '
+             f'잠금 대기 상한 {env["lock_wait_seconds"]}초(앱 세션), Tomcat 최대 스레드 {env["tomcat_threads"]}, '
+             'SQL 로그 끔(측정 전용 프로필)',
              f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {known(env["docker_cpus"], "개")}·'
              f'메모리 {known(env["docker_memory_gb"], "GB")}), '
-             f'innodb_lock_wait_timeout {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
+             f'DB 기본 잠금 대기(innodb_lock_wait_timeout) {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
              f'- k6: {known(env["k6"])}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
