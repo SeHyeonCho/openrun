@@ -10,6 +10,7 @@ import com.openrun.reservation.booking.domain.OrderOwner;
 import com.openrun.reservation.booking.domain.OrderRepository;
 import com.openrun.reservation.booking.domain.OrderSeat;
 import com.openrun.reservation.booking.domain.OrderSeatRepository;
+import com.openrun.reservation.booking.domain.ReservedSeatLock;
 import com.openrun.reservation.booking.domain.Seat;
 import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.Showtime;
@@ -38,6 +39,7 @@ public class OrderService {
     private final OrderRepository orderRepository;
     private final OrderSeatRepository orderSeatRepository;
     private final ShowtimeBuyerLock showtimeBuyerLock;
+    private final ReservedSeatLock reservedSeatLock;
     private final OrderEntryNumberRepository orderEntryNumberRepository;
     private final EntrySequence entrySequence;
     private final HoldRequestRepository holdRequestRepository;
@@ -117,7 +119,7 @@ public class OrderService {
 
         List<Seat> seats = request.choosesQuantity()
                 ? seatRepository.findHoldableGeneralSeatsForUpdate(showtime.getId(), now, request.quantity())
-                : seatRepository.findAllByIdForUpdate(request.seatIds());
+                : reservedSeatLock.lock(request.seatIds());
         rejectIfSalesClosed(showtime, clock.instant());
         if (request.choosesQuantity()) {
             rejectShortGeneralSeats(seats, request.quantity());
