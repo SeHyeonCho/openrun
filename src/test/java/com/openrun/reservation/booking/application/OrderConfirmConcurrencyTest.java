@@ -8,6 +8,8 @@ import com.openrun.reservation.MutableClockConfiguration;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
+import com.openrun.reservation.booking.domain.ReservedSeatLock;
+import com.openrun.reservation.booking.domain.ReservedSeatLockStrategy;
 import com.openrun.reservation.booking.domain.Seat;
 import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.SeatType;
@@ -38,7 +40,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class, MutableClockConfiguration.class})
-class OrderConfirmConcurrencyTest {
+abstract class OrderConfirmConcurrencyTest {
+
+    @Autowired
+    private ReservedSeatLock reservedSeatLock;
+
+    protected abstract String seatLockName();
+
+    @Test
+    @DisplayName("고른 지정석 좌석 잠금 방식으로 동시성 테스트를 돌린다")
+    void runsWithChosenSeatLock() {
+        assertThat(((ReservedSeatLockStrategy) reservedSeatLock).name()).isEqualTo(seatLockName());
+    }
 
     private static final Instant OPENED_AT = Instant.parse("2026-11-04T10:00:00Z");
     private static final Instant HELD_UNTIL = OPENED_AT.plus(Duration.ofMinutes(10));

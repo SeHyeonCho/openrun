@@ -6,6 +6,8 @@ import com.openrun.reservation.DatabaseCleaner;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
+import com.openrun.reservation.booking.domain.ReservedSeatLock;
+import com.openrun.reservation.booking.domain.ReservedSeatLockStrategy;
 import com.openrun.reservation.booking.domain.Seat;
 import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.SeatType;
@@ -32,7 +34,18 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 @SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
-class OrderHoldConcurrencyTest {
+abstract class OrderHoldConcurrencyTest {
+
+    @Autowired
+    private ReservedSeatLock reservedSeatLock;
+
+    protected abstract String seatLockName();
+
+    @Test
+    @DisplayName("고른 지정석 좌석 잠금 방식으로 동시성 테스트를 돌린다")
+    void runsWithChosenSeatLock() {
+        assertThat(((ReservedSeatLockStrategy) reservedSeatLock).name()).isEqualTo(seatLockName());
+    }
 
     private static final int THREADS = 50;
 
