@@ -65,6 +65,22 @@ class ShapeTest(unittest.TestCase):
         self.assertProblem('\n'.join(moved), 'CI 줄')
         self.assertEqual(pr_body.problems('\n'.join(lines[:ci] + lines[ci + 1:])), [])
 
+    def test_headings_inside_code_blocks_are_not_sections(self):
+        body = merged_body(94).replace('## ✨ 변경 사항\n', '## ✨ 변경 사항\n```\n## 재현 절차\n```\n~~~~\n```\n## 안쪽\n~~~~\n')
+        self.assertEqual(pr_body.problems(body), [])
+
+    def test_trailing_spaces_in_headings(self):
+        body = merged_body(94).replace('## 🧪 테스트 증명\n', '## 🧪 테스트 증명  \n')
+        self.assertEqual(pr_body.problems(body), [])
+
+    def test_build_command_must_share_a_block_with_its_output(self):
+        body = merged_body(102)
+        lines = body.split('\n')
+        command = lines.index('$ ./gradlew build --rerun-tasks')
+        opening = max(i for i in range(command) if lines[i].startswith('```'))
+        outside = lines[:opening] + ['```', '```', '$ ./gradlew build --rerun-tasks', '```'] + lines[command + 1:]
+        self.assertProblem('\n'.join(outside), '코드 블록')
+
     def test_template_comment(self):
         self.assertProblem(merged_body(94).replace('## ✨ 변경 사항\n', '## ✨ 변경 사항\n<!-- 무엇을 -->\n'), 'HTML 주석')
 
