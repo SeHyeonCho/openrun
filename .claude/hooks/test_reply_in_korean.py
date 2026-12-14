@@ -29,6 +29,10 @@ class ReplyInKoreanTest(unittest.TestCase):
             '```bash\nls\n```\nDone. Next I will run the build.',
             '| a | b |\n|---|---|\nThe table above shows results.',
             '`scripts/verify-pr.sh` passed on the current commit.',
+            '````markdown\n```\n````\nDone.',
+            '~~~\n```\n~~~\nDone.',
+            'The build passed. 빌드가 통과했습니다.',
+            '- Fixed the hook\n- 훅을 고쳤습니다',
         ]:
             with self.subTest(message=message):
                 self.assertEqual(stop(message), 'block')
@@ -41,6 +45,8 @@ class ReplyInKoreanTest(unittest.TestCase):
             '```\nBUILD SUCCESSFUL\n```\n빌드가 통과했습니다.',
             '- `foo.py`\n두 파일을 고쳤습니다.',
             '[PR #102](https://github.com/o/r/pull/102)를 열었습니다.',
+            'PR #102\n를 머지했습니다.',
+            '````\n```\nEnglish inside\n```\n````\n안쪽 코드 블록까지 건너뛰었습니다.',
         ]:
             with self.subTest(message=message):
                 self.assertIsNone(stop(message))
