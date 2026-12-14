@@ -8,6 +8,7 @@
 4. 이름 패턴으로 프로세스를 끄는 pkill, killall. 띄운 프로세스는 PID나 포트로 찾아 끈다
 5. 받아 고친 본문 파일을 비었는지 확인하지 않고 올리는 gh pr edit·gh issue edit(--body-file, -F).
    같은 명령 안에서 `test -s <그 파일>`이 && 로만 이어져 앞서 있어야 한다
+6. PR 전 검증(scripts/verify-pr.sh)을 지금 커밋에서 통과한 기록이 없거나, 커밋하지 않은 변경이 있을 때의 gh pr create
 
 
 명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고, 따옴표 밖의 셸 연산자로만 명령을 나눈다.
@@ -26,6 +27,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 
 WRAPPERS = {'sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'xargs', 'nohup', 'time', 'nice', 'timeout', 'caffeinate'}
@@ -54,9 +56,15 @@ MESSAGES = {
                   'GitHub 응답이 멈추면 작업 전체가 기다리게 됩니다. 쓰기 명령이 시간 초과로 끊기면 다시 보내기 전에 결과를 조회하세요.',
     'kill-by-name': '{detail}는 이름이 맞는 모든 프로세스를 끄므로 다른 세션의 서버까지 꺼질 수 있습니다. '
                     '띄울 때 기록한 PID나 `lsof -ti tcp:<포트>`로 찾은 프로세스만 kill로 끄세요.',
+    'pr-unverified': 'PR 전 검증 기록이 지금 커밋과 맞지 않습니다({detail}). '
+                     '커밋한 뒤 scripts/verify-pr.sh를 실행해 통과시키고 PR을 여세요(빌드 --rerun-tasks와 bootRun 확인).',
     'body-unchecked': '받아 고친 본문 파일을 비었는지 확인하지 않고 올리려 했습니다({detail}). '
                       '받기 → 고치기 → `test -s <파일>` → `gh … edit --body-file <파일>`을 && 로 이어 한 명령으로 실행하세요.',
 }
+
+
+# 훅이 받은 작업 디렉터리. PR 전 검증 기록을 찾을 저장소를 정한다
+CWD = None
 
 
 class Blocked(Exception):
@@ -499,6 +507,34 @@ def check_argv(argv, depth):
     elif command == 'gh':
         if args[:1] == ['api'] and any('resolveReviewThread' in a for a in args):
             raise Blocked('resolveReviewThread', 'review-thread')
+        if args[:2] == ['pr', 'create']:
+            check_pr_verified()
+
+
+def git_output(*args):
+    try:
+        result = subprocess.run(['git', *args], cwd=CWD, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise Blocked('git을 실행하지 못함', 'pr-unverified')
+    if result.returncode != 0:
+        raise Blocked('git으로 저장소를 확인하지 못함', 'pr-unverified')
+    return result.stdout
+
+
+def check_pr_verified():
+    """scripts/verify-pr.sh가 남긴 기록의 커밋이 지금 커밋이고, 작업 트리가 깨끗해야 PR을 연다.
+    기록을 읽지 못하는 등 판정할 수 없으면 막는다."""
+    head = git_output('rev-parse', 'HEAD').strip()
+    if git_output('status', '--porcelain').strip():
+        raise Blocked('커밋하지 않은 변경이 있음', 'pr-unverified')
+    record = os.path.join(git_output('rev-parse', '--absolute-git-dir').strip(), 'openrun-pr-check')
+    try:
+        with open(record, encoding='utf-8') as f:
+            first = f.readline().strip()
+    except OSError:
+        raise Blocked('검증 기록이 없음', 'pr-unverified')
+    if first != f'commit {head}':
+        raise Blocked(f'기록 {first[7:14] or "없음"}, 지금 {head[:7]}', 'pr-unverified')
 
 
 def check_env_split(args):
@@ -602,10 +638,13 @@ FALLBACK = re.compile(
 
 
 def main():
+    global CWD
     try:
-        command = json.load(sys.stdin).get('tool_input', {}).get('command', '')
+        payload = json.load(sys.stdin)
+        command = payload.get('tool_input', {}).get('command', '')
     except ValueError:
         return 0
+    CWD = payload.get('cwd') or None
     try:
         check_text(command)
     except Blocked as blocked:

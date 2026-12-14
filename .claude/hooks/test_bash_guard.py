@@ -5,7 +5,9 @@
 """
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bash-guard.sh')
@@ -156,10 +158,55 @@ class BodyUploadTest(HookCase):
             '[ -s "$B" ] && timeout 30 gh pr edit 1 --body-file "$B"',
             "python3 - b.md <<'EOF' && test -s b.md && timeout 30 gh issue edit 1 --body-file b.md\nprint(1)\nEOF",
             'timeout 30 gh pr edit 1 --add-label x',
-            'timeout 30 gh pr create --body-file b.md --title t',
         ]:
             with self.subTest(command=command):
                 self.assertAllowed(command)
+
+
+class PrVerifiedTest(HookCase):
+    """PR은 지금 커밋에서 PR 전 검증(scripts/verify-pr.sh)을 통과한 뒤에만 연다(#9, #31)."""
+
+    CREATE = 'timeout 30 gh pr create --title t --body-file b.md'
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo)
+        for args in (['init', '-q'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 't'],
+                     ['commit', '-q', '--allow-empty', '-m', 'first']):
+            subprocess.run(['git', *args], cwd=self.repo, check=True)
+
+    def git(self, *args):
+        return subprocess.run(['git', *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write_record(self, commit):
+        with open(os.path.join(self.repo, '.git', 'openrun-pr-check'), 'w', encoding='utf-8') as f:
+            f.write(f'commit {commit}\n요약\n')
+
+    def test_blocks_without_record(self):
+        self.assertIn('verify-pr', self.assertBlocked(self.CREATE, self.repo))
+
+    def test_blocks_when_record_is_for_another_commit(self):
+        old = self.git('rev-parse', 'HEAD')
+        self.write_record(old)
+        self.git('commit', '-q', '--allow-empty', '-m', 'second')
+        self.assertBlocked(self.CREATE, self.repo)
+        self.assertBlocked(f'git push -u origin x && {self.CREATE}', self.repo)
+
+    def test_blocks_with_uncommitted_changes(self):
+        self.write_record(self.git('rev-parse', 'HEAD'))
+        with open(os.path.join(self.repo, 'new.txt'), 'w') as f:
+            f.write('x')
+        self.assertBlocked(self.CREATE, self.repo)
+
+    def test_blocks_outside_a_repository(self):
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside)
+        self.assertBlocked(self.CREATE, outside)
+
+    def test_allows_when_record_matches_head(self):
+        self.write_record(self.git('rev-parse', 'HEAD'))
+        self.assertAllowed(self.CREATE, self.repo)
+        self.assertAllowed('timeout 30 gh pr view 1', self.repo)
 
 
 if __name__ == '__main__':
