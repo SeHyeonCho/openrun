@@ -504,16 +504,16 @@ def main():
         check_text(command)
     except Blocked as blocked:
         if str(blocked) == 'resolveReviewThread':
-            print('[block-destructive] 리뷰 스레드는 직접 해결 처리하지 않습니다(CLAUDE.md 코드 리뷰). '
+            print('[bash-guard] 리뷰 스레드는 직접 해결 처리하지 않습니다(CLAUDE.md 코드 리뷰). '
                   'CodeRabbit이 답글과 새 커밋을 보고 해결하게 하세요.', file=sys.stderr)
         else:
-            print(f'[block-destructive] 커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {blocked}', file=sys.stderr)
+            print(f'[bash-guard] 커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {blocked}', file=sys.stderr)
             print('필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요.', file=sys.stderr)
         return 2
     except Exception:
         # 해석하다 예상하지 못한 오류가 나면, 막을 명령 이름이 글자로라도 있을 때 막는다
         if FALLBACK.search(command):
-            print('[block-destructive] 명령을 해석하지 못했고, 지울 수 있는 명령 이름이 들어 있어 막았습니다. '
+            print('[bash-guard] 명령을 해석하지 못했고, 지울 수 있는 명령 이름이 들어 있어 막았습니다. '
                   '스크립트를 파일로 써서 실행하세요.', file=sys.stderr)
             return 2
     return 0
