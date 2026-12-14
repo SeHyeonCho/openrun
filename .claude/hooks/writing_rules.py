@@ -7,6 +7,8 @@
 4. 저장소 밖 자료(외부 리뷰 보고서, 개인 노트, AI 메모리)를 가리키는 말. 읽는 사람이 열어 볼 수 없는 근거다
 5. CodeRabbit에게 쓰는 답글(리뷰 답글 /replies, @coderabbitai를 부르는 댓글)의 존댓말 어미와 평가하는 첫마디("맞는 지적" 등)
 6. 이슈·PR 본문과 댓글의 "때문이다". 결정 문장은 이유를 앞에 두고 "~해서 ~하기로 했다"로 쓴다
+7. 템플릿과 이전 PR의 모양을 벗어난 PR 본문(무엇을 보는지는 pr_body.py). gh pr create는 본문을 넘겨야 하고,
+   PR 본문은 gh pr edit로만 고친다(gh api로 pulls/<번호>의 body를 바꾸면 검사를 거치지 않는다)
 
 글은 명령 문자열과, 명령이 넘기는 본문 파일(--body-file, -F, --input, --notes-file, --file, -F body=@파일)에서 읽는다.
 판정할 수 없으면 막는다: 쓰기 명령인데 명령을 해석하지 못하거나, 본문 파일을 읽지 못하거나, 본문을 표준 입력(-)으로 넘기는 경우.
@@ -19,7 +21,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bash_guard import Word, lex  # noqa: E402
+from bash_guard import Word, lex, name  # noqa: E402
+import pr_body  # noqa: E402
 
 WRITE_COMMAND = re.compile(
     r'\bgh\s+(issue|pr)\s+(create|edit|comment|review)\b'
@@ -95,6 +98,32 @@ def staged_additions(cwd):
     return '\n'.join(line[1:] for line in result.stdout.splitlines() if line.startswith('+') and not line.startswith('+++'))
 
 
+def read_file(path, cwd):
+    if path == '-':
+        raise Denied('본문을 표준 입력으로 넘기면 글을 검사할 수 없다. 본문을 파일로 쓰고 그 파일을 넘긴다')
+    full = path if os.path.isabs(path) else os.path.join(cwd, path)
+    try:
+        with open(full, encoding='utf-8') as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        raise Denied(f'본문 파일을 읽지 못해 글을 검사할 수 없다({path}). 파일이 있는지 확인한다')
+
+
+def pr_bodies(tokens, cwd):
+    """gh pr create·gh pr edit가 올리는 PR 본문. 본문을 바꾸지 않는 gh pr edit는 건너뛴다."""
+    bodies = []
+    for i, token in enumerate(tokens):
+        if name(token) != 'gh' or tokens[i + 1:i + 2] != ['pr'] or tokens[i + 2:i + 3] not in (['create'], ['edit']):
+            continue
+        args = tokens[i + 3:]
+        texts = option_values(args, ['--body', '-b'])
+        texts += [read_file(path, cwd) for path in option_values(args, ['--body-file', '-F'])]
+        if not texts and tokens[i + 2] == 'create':
+            raise Denied('gh pr create는 본문을 --body-file로 넘긴다. 편집기나 --fill로 쓴 본문은 모양을 검사할 수 없다')
+        bodies += texts
+    return bodies
+
+
 def check(command, cwd):
     if not WRITE_COMMAND.search(command):
         return
@@ -108,6 +137,14 @@ def check(command, cwd):
     for title in option_values(tokens, ['--title', '-t']):
         if STAGE_CODE.search(title):
             raise Denied(f'제목에 단계 코드를 그대로 썼다("{title}"). 무엇인지 드러나는 말로 쓴다')
+
+    if re.search(r'\bgh\s+api\b', command) and re.search(r'pulls/\d+(?![\d/])', command) \
+            and re.search(r'body=|--input', command):
+        raise Denied('PR 본문은 gh api가 아니라 gh pr edit --body-file로 고친다(본문 모양 검사를 거치게)')
+    for body in pr_bodies(tokens, cwd):
+        shape = pr_body.problems(body)
+        if shape:
+            raise Denied('PR 본문이 템플릿·이전 PR 모양과 다르다: ' + '; '.join(shape))
 
     if GITHUB_TEXT.search(command):
         outside = [word for word in OUTSIDE_SOURCES if word in text]

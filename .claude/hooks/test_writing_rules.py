@@ -103,7 +103,7 @@ class DecisionSentenceTest(WritingCase):
 
     def test_denies_because_ending(self):
         body = self.write('b.md', '## 💭 결정 · 고민 사항\n- 설정으로 고른다. 같은 빌드에서 비교하기 때문이다\n')
-        self.assertDenied(f'timeout 30 gh pr create --title t --body-file {body}', '때문이다')
+        self.assertDenied(f'timeout 30 gh issue create --title t --body-file {body}', '때문이다')
 
     def test_allows_reason_first(self):
         body = self.write('b.md', '## 💭 결정 · 고민 사항\n- 같은 빌드에서 비교하려고 설정으로 고르기로 했다\n')
