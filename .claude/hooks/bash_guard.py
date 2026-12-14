@@ -54,7 +54,7 @@ MESSAGES = {
                      'CodeRabbit이 답글과 새 커밋을 보고 해결하게 하세요.',
     'gh-timeout': 'gh는 `timeout 30 gh …`(긴 목록·graphql은 timeout 60)처럼 시간 제한을 붙여 실행합니다. '
                   'GitHub 응답이 멈추면 작업 전체가 기다리게 됩니다. 쓰기 명령이 시간 초과로 끊기면 다시 보내기 전에 결과를 조회하세요.',
-    'kill-by-name': '{detail}는 이름이 맞는 모든 프로세스를 끄므로 다른 세션의 서버까지 꺼질 수 있습니다. '
+    'kill-by-name': 'pkill·killall은 이름이 맞는 모든 프로세스를 끄므로 다른 세션의 서버까지 꺼질 수 있습니다. '
                     '띄울 때 기록한 PID나 `lsof -ti tcp:<포트>`로 찾은 프로세스만 kill로 끄세요.',
     'pr-unverified': 'PR 전 검증 기록이 지금 커밋과 맞지 않습니다({detail}). '
                      '커밋한 뒤 scripts/verify-pr.sh를 실행해 통과시키고 PR을 여세요(빌드 --rerun-tasks와 bootRun 확인).',
