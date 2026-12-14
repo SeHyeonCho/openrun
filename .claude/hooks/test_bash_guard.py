@@ -96,9 +96,28 @@ class GhTimeoutTest(HookCase):
             'timeout gh pr view 1',
             'timeout 30 echo x && gh pr view 1',
             'xargs gh pr view',
+            'env "gh" issue list',
+            'nohup "gh" pr view 1',
+            'timeout 0 gh issue list',
+            'timeout 0s gh issue list',
+            'timeout 0.0 gh issue list',
+            'timeout -k 5 0 gh issue list',
         ]:
             with self.subTest(command=command):
                 self.assertIn('timeout', self.assertBlocked(command))
+
+    def test_blocks_options_before_subcommand(self):
+        for command in [
+            'timeout 30 gh --repo o/r pr view 1',
+            'timeout 30 gh -R o/r issue list',
+            'timeout 30 gh pr -R o/r create --title t --body-file b.md',
+            'timeout 30 gh pr --repo=o/r edit 1 --body-file b.md',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn('하위 명령', self.assertBlocked(command))
+        for command in ['timeout 30 gh --version', 'timeout 30 gh --help', 'timeout 30 gh pr view 1 -R o/r']:
+            with self.subTest(command=command):
+                self.assertAllowed(command)
 
     def test_allows_gh_with_timeout(self):
         for command in [
@@ -147,6 +166,8 @@ class BodyUploadTest(HookCase):
             'test -s a.md && timeout 30 gh issue edit 1 -F b.md',
             'test -s b.md && timeout 30 gh pr edit 1 --body-file=c.md',
             'timeout 30 gh pr edit 1 --body-file -',
+            'test -s b.md && : > b.md && timeout 30 gh issue edit 1 -F b.md',
+            'test -s b.md && python3 fix.py b.md && timeout 30 gh pr edit 1 --body-file b.md',
         ]:
             with self.subTest(command=command):
                 self.assertIn('test -s', self.assertBlocked(command))
@@ -206,7 +227,15 @@ class PrVerifiedTest(HookCase):
     def test_allows_when_record_matches_head(self):
         self.write_record(self.git('rev-parse', 'HEAD'))
         self.assertAllowed(self.CREATE, self.repo)
+        self.assertAllowed(f'git push -u origin x && {self.CREATE}', self.repo)
         self.assertAllowed('timeout 30 gh pr view 1', self.repo)
+
+    def test_blocks_commands_that_move_before_pr_create(self):
+        self.write_record(self.git('rev-parse', 'HEAD'))
+        for before in ['git switch other', 'git checkout other', 'git commit --allow-empty -m x', 'cd /tmp',
+                       'git -C /tmp/other status && cd ..', 'pushd sub']:
+            with self.subTest(before=before):
+                self.assertIn('같은 명령', self.assertBlocked(f'{before} && {self.CREATE}', self.repo))
 
 
 if __name__ == '__main__':

@@ -3,12 +3,15 @@
 막는 것
 1. 커밋하지 않은 작업을 지우는 명령(git clean, git checkout --, git reset --hard, rm -rf 등)
 2. 리뷰 스레드를 직접 해결 처리하는 호출(resolveReviewThread)
-3. 시간 제한 없이 실행하는 gh. `timeout <시간> gh …`처럼 timeout 바로 뒤에서만 실행한다
-   (which gh, command -v gh, type gh처럼 위치만 찾는 것은 허용한다)
+3. 시간 제한 없이 실행하는 gh. `timeout <0보다 큰 시간> gh …`처럼 timeout 바로 뒤에서만 실행한다
+   (which gh, command -v gh, type gh처럼 위치만 찾는 것은 허용한다). 감싸는 명령(env, nohup 등) 뒤의 gh도 본다.
+   gh의 하위 명령 앞에 옵션을 두면(gh --repo x pr create) 무엇을 하는지 판정하지 않고 막는다
 4. 이름 패턴으로 프로세스를 끄는 pkill, killall. 띄운 프로세스는 PID나 포트로 찾아 끈다
 5. 받아 고친 본문 파일을 비었는지 확인하지 않고 올리는 gh pr edit·gh issue edit(--body-file, -F).
-   같은 명령 안에서 `test -s <그 파일>`이 && 로만 이어져 앞서 있어야 한다
-6. PR 전 검증(scripts/verify-pr.sh)을 지금 커밋에서 통과한 기록이 없거나, 커밋하지 않은 변경이 있을 때의 gh pr create
+   올리는 명령 바로 앞 명령이 그 파일의 `test -s`이고 && 로 이어져 있어야 한다(사이에 다른 명령이 있으면 안 된다)
+6. PR 전 검증(scripts/verify-pr.sh)을 지금 커밋에서 통과한 기록이 없거나, 커밋하지 않은 변경이 있을 때의 gh pr create.
+   같은 명령 안에 작업 디렉터리나 체크아웃을 바꿀 수 있는 명령(cd, pushd, popd, push·status·log·diff·show·rev-parse 밖의 git)이
+   있어도 막는다. 훅은 실행 전 상태만 보므로, 앞 명령이 바꾼 뒤의 커밋을 확인할 수 없다
 
 
 명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고, 따옴표 밖의 셸 연산자로만 명령을 나눈다.
@@ -43,10 +46,15 @@ OPERATORS = sorted(['<<<', '<<-', '&>>', '&&', '||', ';;', ';&', '>>', '<<', '>&
 WORD_BREAK = ' \t\r\n' + OPERATOR_CHARS + '()'
 
 
-DURATION = re.compile(r'^[0-9]+(\.[0-9]+)?[smhd]?$')
+DURATION = re.compile(r'^([0-9]+(\.[0-9]+)?)[smhd]?$')
 SIGNAL = re.compile(r'^(SIG)?[A-Z0-9]+$')
 # 받아 고친 본문을 올리는 명령. 비었는지 확인하지 않으면 빈 본문이 올라갈 수 있다(PR #96)
 BODY_EDIT = {('pr', 'edit'), ('issue', 'edit')}
+# 하위 명령이 두 단계인 gh 명령. 두 번째 자리에 옵션이 오면 무엇을 하는지 판정하지 않는다
+GH_GROUPS = {'pr', 'issue', 'release', 'run', 'repo', 'label', 'workflow', 'gist', 'secret', 'variable', 'cache',
+             'ruleset', 'project', 'codespace', 'extension', 'alias', 'config', 'search', 'auth'}
+# gh pr create와 같은 명령에 있어도 되는 git 하위 명령(작업 디렉터리·체크아웃을 바꾸지 않는다)
+GIT_READ_ONLY = {'push', 'status', 'log', 'diff', 'show', 'rev-parse'}
 MESSAGES = {
     'destructive': '커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {detail}\n'
                    '필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요.',
@@ -59,12 +67,19 @@ MESSAGES = {
     'pr-unverified': 'PR 전 검증 기록이 지금 커밋과 맞지 않습니다({detail}). '
                      '커밋한 뒤 scripts/verify-pr.sh를 실행해 통과시키고 PR을 여세요(빌드 --rerun-tasks와 bootRun 확인).',
     'body-unchecked': '받아 고친 본문 파일을 비었는지 확인하지 않고 올리려 했습니다({detail}). '
-                      '받기 → 고치기 → `test -s <파일>` → `gh … edit --body-file <파일>`을 && 로 이어 한 명령으로 실행하세요.',
+                      '받기와 고치기를 먼저 실행하고, 다음 명령에서 '
+                      '`test -s <파일> && timeout 30 gh … edit --body-file <파일>`로 올리세요(test -s는 올리는 명령 바로 앞).',
+    'gh-option-first': 'gh의 하위 명령 앞에 옵션을 두면 무엇을 하는지 판정할 수 없어 막았습니다({detail}). '
+                       '`timeout 30 gh pr view 1 -R o/r`처럼 옵션은 하위 명령 뒤에 두세요.',
+    'pr-moving': 'gh pr create와 같은 명령에 작업 디렉터리나 체크아웃을 바꿀 수 있는 명령({detail})이 있어 막았습니다. '
+                 '훅은 실행 전 커밋으로 검증 기록을 보므로, 그 명령을 먼저 따로 실행하고 PR을 여세요.',
 }
 
 
 # 훅이 받은 작업 디렉터리. PR 전 검증 기록을 찾을 저장소를 정한다
 CWD = None
+# 명령 전체에서 본 것. gh pr create와 위치를 바꾸는 명령이 함께 있는지 끝에 판정한다
+SEEN = {'pr_create': False, 'moves': []}
 
 
 class Blocked(Exception):
@@ -377,12 +392,27 @@ def commands_with_links(items):
         yield words, link
 
 
+def gh_args(args):
+    """gh 뒤의 인자를 돌려준다. 하위 명령 앞이나 두 단계 하위 명령 사이에 옵션이 있으면 판정하지 않고 막는다.
+    gh --version, gh --help처럼 옵션 하나만 있는 호출은 허용한다."""
+    if args[:1] and args[0].startswith('-'):
+        if len(args) == 1 and args[0] in ('--version', '--help', '-h'):
+            return args
+        raise Blocked(f'gh {args[0]}', 'gh-option-first')
+    if args[:1] and args[0] in GH_GROUPS and args[1:2] and args[1].startswith('-') and args[1:] not in (['--help'], ['-h']):
+        raise Blocked(f'gh {args[0]} {args[1]}', 'gh-option-first')
+    return args
+
+
 def body_file_of(values):
     """gh pr edit·gh issue edit가 올리는 본문 파일. 명령이 아니면 None, 본문을 파일로 올리지 않으면 ''."""
     for start, value in enumerate(values):
-        if name(value) != 'gh' or tuple(values[start + 1:start + 3]) not in BODY_EDIT:
+        if name(value) != 'gh':
             continue
-        args = values[start + 3:]
+        sub = gh_args(values[start + 1:])
+        if tuple(sub[:2]) not in BODY_EDIT:
+            continue
+        args = sub[2:]
         for k, arg in enumerate(args):
             if arg in ('--body-file', '-F'):
                 return args[k + 1] if k + 1 < len(args) else '-'
@@ -395,18 +425,19 @@ def body_file_of(values):
 
 
 def check_body_uploads(items):
-    """본문 파일을 올리는 gh … edit 앞에, 같은 파일의 `test -s`가 && 로만 이어져 있는지 본다."""
-    checked = set()
+    """본문 파일을 올리는 gh … edit 바로 앞 명령이, 같은 파일의 `test -s`이고 && 로 이어져 있는지 본다.
+    사이에 다른 명령이 있으면 그 명령이 파일을 비울 수 있어 인정하지 않는다."""
+    checked = None
     for values, link in commands_with_links(items):
-        if link != '&&':
-            checked = set()
-        if values[:2] == ['test', '-s'] and len(values) == 3:
-            checked.add(values[2])
-        elif values[:2] == ['[', '-s'] and values[3:] == [']']:
-            checked.add(values[2])
         path = body_file_of(values)
-        if path and path not in checked:
+        if path and (link != '&&' or checked != path):
             raise Blocked(path, 'body-unchecked')
+        if values[:2] == ['test', '-s'] and len(values) == 3:
+            checked = values[2]
+        elif values[:2] == ['[', '-s'] and values[3:] == [']']:
+            checked = values[2]
+        else:
+            checked = None
 
 
 def shell_reads_stdin(values):
@@ -460,7 +491,7 @@ def gh_has_timeout(values, start):
     before = values[:start]
     if before[-1:] in (['which'], ['type']) or before[-2:] == ['command', '-v']:
         return True
-    if not before or not DURATION.match(before[-1]):
+    if not before or not positive_duration(before[-1]):
         return False
     j = len(before) - 2
     while j >= 0 and name(before[j]) != 'timeout':
@@ -468,6 +499,12 @@ def gh_has_timeout(values, start):
             return False
         j -= 1
     return j >= 0
+
+
+def positive_duration(value):
+    """timeout의 시간 값이 0보다 큰지 본다. 0(0s, 0.0)은 시간 제한을 끈다."""
+    match = DURATION.match(value)
+    return bool(match) and float(match.group(1)) > 0
 
 
 def check_argv(argv, depth):
@@ -483,8 +520,11 @@ def check_argv(argv, depth):
     if command == 'env':
         check_env_split(args)
     if command in WRAPPERS:
-        # 감싸는 명령의 옵션 값까지 정확히 알 수 없으므로, 뒤의 모든 위치를 명령의 시작으로 보고 검사한다
+        # 감싸는 명령의 옵션 값까지 정확히 알 수 없으므로, 뒤의 모든 위치를 명령의 시작으로 보고 검사한다.
+        # 따옴표로 쓴 gh도 감싸는 명령이 실행하므로 시간 제한을 본다
         for start in range(1, len(argv)):
+            if name(argv[start]) == 'gh' and not gh_has_timeout(argv, start):
+                raise Blocked('gh', 'gh-timeout')
             check_argv(argv[start:], depth)
         return
     if command in SHELLS:
@@ -496,8 +536,13 @@ def check_argv(argv, depth):
     if command == 'eval':
         check_text(' '.join(args), depth + 1)
         return
+    if command in ('cd', 'pushd', 'popd'):
+        SEEN['moves'].append(command)
     if command == 'git':
         check_git(args)
+        sub = git_subcommand(args)
+        if sub is None or sub not in GIT_READ_ONLY:
+            SEEN['moves'].append(f'git {sub or ""}'.strip())
     elif command == 'rm':
         check_rm(args)
     elif command == 'find':
@@ -505,10 +550,20 @@ def check_argv(argv, depth):
     elif command in ('pkill', 'killall'):
         raise Blocked(command, 'kill-by-name')
     elif command == 'gh':
+        args = gh_args(args)
         if args[:1] == ['api'] and any('resolveReviewThread' in a for a in args):
             raise Blocked('resolveReviewThread', 'review-thread')
         if args[:2] == ['pr', 'create']:
+            SEEN['pr_create'] = True
             check_pr_verified()
+
+
+def git_subcommand(args):
+    """git 전역 옵션(-C 경로, -c 설정 등) 뒤의 하위 명령. 없으면 None."""
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        i += 2 if args[i] in GIT_VALUE_OPTIONS else 1
+    return args[i] if i < len(args) else None
 
 
 def git_output(*args):
@@ -647,6 +702,8 @@ def main():
     CWD = payload.get('cwd') or None
     try:
         check_text(command)
+        if SEEN['pr_create'] and SEEN['moves']:
+            raise Blocked(', '.join(sorted(set(SEEN['moves']))), 'pr-moving')
     except Blocked as blocked:
         print('[bash-guard] ' + MESSAGES[blocked.kind].format(detail=blocked), file=sys.stderr)
         return 2
