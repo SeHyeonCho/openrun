@@ -62,7 +62,7 @@ class DestructiveCommandTest(HookCase):
                 self.assertBlocked(command)
 
     def test_blocks_resolving_review_threads(self):
-        stderr = self.assertBlocked("gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"x\"}) { thread { id } } }'")
+        stderr = self.assertBlocked("timeout 60 gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"x\"}) { thread { id } } }'")
         self.assertIn('리뷰 스레드', stderr)
 
     def test_allows_everyday_commands(self):
@@ -75,6 +75,88 @@ class DestructiveCommandTest(HookCase):
             'rm build/tmp.txt',
             './gradlew build --rerun-tasks',
             'echo "git clean 은 막힌다"',
+        ]:
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+
+class GhTimeoutTest(HookCase):
+    """gh는 시간 제한을 붙여 실행한다. 응답이 멈추면 작업이 끊긴다(PR #77)."""
+
+    def test_blocks_gh_without_timeout(self):
+        for command in [
+            'gh pr view 1',
+            'cd /x && gh issue list',
+            'echo $(gh pr view 1 --json body)',
+            'bash -c "gh pr checks 1"',
+            'GH_PAGER= gh api repos/{owner}/{repo}',
+            'nohup gh run watch 1',
+            'timeout gh pr view 1',
+            'timeout 30 echo x && gh pr view 1',
+            'xargs gh pr view',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn('timeout', self.assertBlocked(command))
+
+    def test_allows_gh_with_timeout(self):
+        for command in [
+            'timeout 30 gh pr view 1',
+            'timeout 60 gh api graphql -f query=x',
+            'timeout -k 5 30s gh pr checks 1',
+            'timeout --signal=KILL 30 gh issue list',
+            'GH_PAGER= timeout 30 gh api repos/{owner}/{repo}',
+            'cd /x && timeout 30 gh issue view 1 && timeout 30 gh pr list',
+            'echo $(timeout 30 gh pr view 1 --json body)',
+            'bash -c "timeout 30 gh pr checks 1"',
+            'which gh',
+            'command -v gh',
+            'echo "gh pr view 는 막힌다"',
+            'test -s b.md && timeout 30 gh issue edit 1 -F b.md',
+        ]:
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+
+class KillByNameTest(HookCase):
+    """이름으로 끄면 다른 세션의 프로세스까지 꺼진다."""
+
+    def test_blocks_kill_by_name(self):
+        for command in ['pkill -f vite', 'killall java', 'sudo pkill node', 'bash -c "pkill -f bootRun"']:
+            with self.subTest(command=command):
+                self.assertIn('PID', self.assertBlocked(command))
+
+    def test_allows_kill_by_pid(self):
+        for command in ['kill 1234', 'kill $(lsof -ti tcp:8080)', 'pgrep -f bootRun']:
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+
+class BodyUploadTest(HookCase):
+    """받아 고친 본문을 비었는지 확인하지 않고 올리면 빈 본문이 올라갈 수 있다(PR #96)."""
+
+    def test_blocks_unchecked_body_upload(self):
+        for command in [
+            'timeout 30 gh pr edit 1 --body-file body.md',
+            'timeout 30 gh pr view 1 --json body --jq .body > b.md && timeout 30 gh pr edit 1 --body-file b.md',
+            'test -s other.md && timeout 30 gh pr edit 1 --body-file b.md',
+            'test -s b.md; timeout 30 gh pr edit 1 --body-file b.md',
+            'test -s b.md || timeout 30 gh pr edit 1 --body-file b.md',
+            'test -s b.md && echo ok\ntimeout 30 gh pr edit 1 --body-file b.md',
+            'test -s a.md && timeout 30 gh issue edit 1 -F b.md',
+            'test -s b.md && timeout 30 gh pr edit 1 --body-file=c.md',
+            'timeout 30 gh pr edit 1 --body-file -',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn('test -s', self.assertBlocked(command))
+
+    def test_allows_checked_body_upload_and_other_edits(self):
+        for command in [
+            'timeout 30 gh pr view 1 --json body --jq .body > b.md && python3 fix.py b.md && test -s b.md'
+            ' && timeout 30 gh pr edit 1 --body-file b.md',
+            '[ -s "$B" ] && timeout 30 gh pr edit 1 --body-file "$B"',
+            "python3 - b.md <<'EOF' && test -s b.md && timeout 30 gh issue edit 1 --body-file b.md\nprint(1)\nEOF",
+            'timeout 30 gh pr edit 1 --add-label x',
+            'timeout 30 gh pr create --body-file b.md --title t',
         ]:
             with self.subTest(command=command):
                 self.assertAllowed(command)

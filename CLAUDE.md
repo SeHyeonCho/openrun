@@ -84,7 +84,7 @@ type은 아래 여섯 개만 쓴다. 이슈 제목, 브랜치, 커밋, PR 제목
 ### 의존성 갱신 PR
 
 - GitHub Actions 버전은 Dependabot이 매달 확인하고, 바뀐 액션을 PR 하나로 묶어 연다. Gradle(`/`)과 npm(`/frontend`)은 버전 갱신을 받지 않고(`open-pull-requests-limit: 0`), 알려진 취약점을 고치는 보안 갱신만 생태계마다 PR 하나로 묶어 연다(`.github/dependabot.yml`). 라벨(🔧 Chore)과 담당자는 설정이 붙인다
-- 취약점 알림은 저장소 설정의 Dependabot alerts, Dependabot security updates, 그리고 Gradle 의존성을 빌드해 올리는 Automatic dependency submission이 켜져 있어야 온다. Spring Boot가 버전을 정하는 Gradle 간접 의존성(Tomcat, Jackson 등)의 알림에는 Dependabot이 PR을 열지 못하므로, 알림을 보면 이슈를 만들어 Spring Boot 패치 버전을 올린다. 이때 Dependabot이 보안 갱신을 시도한 실행은 Actions에 실패로 남는다. 알림이 없다는 것만으로는 확인한 것이 아니다. 의존성 그래프가 지금 `main`의 Gradle 의존성을 담고 있어야 알림이 그 상태를 검사한 것이다. `gh api 'repos/{owner}/{repo}/dependency-graph/sbom'`에 나온 `tomcat-embed-core` 같은 Spring Boot 관리 의존성의 버전이 `main`에서 `./gradlew dependencies`로 푼 버전과 같은지 본다. 다르면 Automatic dependency submission이 아직 반영되지 않은 것이라, Actions의 "Automatic Dependency Submission (Gradle)" 실행을 확인하고 반영될 때까지 알림을 믿지 않는다
+- 취약점 알림은 저장소 설정의 Dependabot alerts, Dependabot security updates, 그리고 Gradle 의존성을 빌드해 올리는 Automatic dependency submission이 켜져 있어야 온다. Spring Boot가 버전을 정하는 Gradle 간접 의존성(Tomcat, Jackson 등)의 알림에는 Dependabot이 PR을 열지 못하므로, 알림을 보면 이슈를 만들어 Spring Boot 패치 버전을 올린다. 이때 Dependabot이 보안 갱신을 시도한 실행은 Actions에 실패로 남는다. 알림이 없다는 것만으로는 확인한 것이 아니다. 의존성 그래프가 지금 `main`의 Gradle 의존성을 담고 있어야 알림이 그 상태를 검사한 것이다. `timeout 30 gh api 'repos/{owner}/{repo}/dependency-graph/sbom'`에 나온 `tomcat-embed-core` 같은 Spring Boot 관리 의존성의 버전이 `main`에서 `./gradlew dependencies`로 푼 버전과 같은지 본다. 다르면 Automatic dependency submission이 아직 반영되지 않은 것이라, Actions의 "Automatic Dependency Submission (Gradle)" 실행을 확인하고 반영될 때까지 알림을 믿지 않는다
 - 앱에 들어가지 않는 빌드 도구의 의존성(Gradle 플러그인이 끌어오는 라이브러리 등)에만 걸린 알림은, 그 기능을 쓰지 않으면 버전을 강제로 올리지 않고 "취약한 코드를 쓰지 않음"으로 닫는다. 닫기 전에 어느 경로로 들어왔는지와 그 기능을 쓰지 않는다는 근거를 보여 주고 사용자 승인을 받는다
 - Dependabot PR 제목은 영어라 `conventional-title` 검사를 통과하지 못한다. 머지 전에 제목을 `chore: GitHub Actions 버전 갱신 (<바뀐 액션 요약>)`, `chore: <패키지> 보안 갱신 (<권고 요약>)`처럼 한국어로 고치고, 진행 중인 마일스톤을 단다
 - CodeRabbit은 봇이 연 PR을 리뷰하지 않으므로 사람이 확인한다. 릴리스 노트에 깨지는 변경이 있는지, `build`가 통과하는지 확인하고 사용자 승인을 받아 Squash Merge한다. 액션은 바뀐 커밋 해시가 버전 주석의 태그 커밋과 같은지, 보안 갱신은 올린 버전이 PR이 가리키는 권고를 고친 버전인지도 본다. 서버 의존성이 바뀌면 부하 측정 조건이 바뀌므로(`docs/perf/load-test.md` 4절), 전후를 비교하는 동안에는 머지를 미룰 수 있다
@@ -113,7 +113,7 @@ type은 아래 여섯 개만 쓴다. 이슈 제목, 브랜치, 커밋, PR 제목
 ## 마일스톤
 
 - GitHub 마일스톤(P0~P7)이 로드맵의 진실의 원천이다. 각 단계의 범위와 릴리스 버전은 마일스톤 설명에 있다. 이 파일에 복사하지 않고 필요할 때 조회한다:
-  `gh api 'repos/{owner}/{repo}/milestones' --jq '.[] | "\(.title)\n  \(.description)"'`
+  `timeout 30 gh api 'repos/{owner}/{repo}/milestones' --jq '.[] | "\(.title)\n  \(.description)"'`
 - 모든 이슈와 PR은 마일스톤 하나에 속한다
 - 작업 중인 이슈의 마일스톤 범위를 넘는 구현을 하지 않는다. 다음 단계에 필요한 기능이나 인프라(메시지 브로커, 서비스 분리 등)를 미리 넣지 않고, 필요하면 별도 이슈로 제안한다
 - P0~P6은 모듈러 모놀리스로 진행하고, 서비스 분리는 P7에서 측정으로 필요할 때만 한다. 분리하면 전후를 같은 조건의 수치로 비교한다
@@ -129,10 +129,10 @@ type은 아래 여섯 개만 쓴다. 이슈 제목, 브랜치, 커밋, PR 제목
 5. 기록: 선택한 방식, 이유, 버린 대안. 마일스톤을 대표하는 결정은 `docs/adr/NNNN-<제목>.md`로 남긴다
 
 마일스톤을 닫을 때는 README의 수치와 설명을 그 시점 기준으로 갱신하고, 마일스톤 설명의 버전으로 GitHub 릴리스(태그 포함)를 만든다. 릴리스 노트에는 그 단계의 측정 수치(TPS, p99, 초과 판매 건수)를 적는다. 측정을 다음 단계로 넘긴 마일스톤은 잰 수치만 적고, 재지 않은 수치에는 어느 단계에서 재는지 적는다(v0.1.0은 초과 판매 0건을 동시성 테스트 결과로 적고 TPS·p99는 P1에서 잰다고 적었다):
-`gh release create <버전> --title "<버전> · <마일스톤 제목>" --generate-notes`
+`timeout 30 gh release create <버전> --title "<버전> · <마일스톤 제목>" --generate-notes`
 
 측정 원본(k6 요약 JSON)은 저장소에 커밋하지 않으므로(`docs/perf/load-test.md` 7절), 그 단계에서 커밋한 결과 요약이 가리키는 측정 폴더의 `summary.json`을 측정 ID 폴더째 묶어 같은 릴리스에 올린다:
-`tar czf <버전>-k6-summaries.tar.gz -C perf/out <측정 ID>/summary.json ...` 후 `gh release upload <버전> <버전>-k6-summaries.tar.gz`
+`tar czf <버전>-k6-summaries.tar.gz -C perf/out <측정 ID>/summary.json ...` 후 `timeout 30 gh release upload <버전> <버전>-k6-summaries.tar.gz`
 
 ## 동시성 · 설계 원칙
 

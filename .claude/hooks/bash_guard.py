@@ -1,4 +1,14 @@
-"""PreToolUse(Bash) 훅 본체: 커밋하지 않은 작업을 지우는 명령과 리뷰 스레드를 직접 해결 처리하는 호출을 막는다.
+"""PreToolUse(Bash) 훅 본체: 작업 규칙(CLAUDE.md)을 어기는 셸 명령을 실행 전에 막는다.
+
+막는 것
+1. 커밋하지 않은 작업을 지우는 명령(git clean, git checkout --, git reset --hard, rm -rf 등)
+2. 리뷰 스레드를 직접 해결 처리하는 호출(resolveReviewThread)
+3. 시간 제한 없이 실행하는 gh. `timeout <시간> gh …`처럼 timeout 바로 뒤에서만 실행한다
+   (which gh, command -v gh, type gh처럼 위치만 찾는 것은 허용한다)
+4. 이름 패턴으로 프로세스를 끄는 pkill, killall. 띄운 프로세스는 PID나 포트로 찾아 끈다
+5. 받아 고친 본문 파일을 비었는지 확인하지 않고 올리는 gh pr edit·gh issue edit(--body-file, -F).
+   같은 명령 안에서 `test -s <그 파일>`이 && 로만 이어져 앞서 있어야 한다
+
 
 명령 문자열을 셸처럼 읽어 단어마다 따옴표 안이었는지를 기억하고, 따옴표 밖의 셸 연산자로만 명령을 나눈다.
 셸 문법을 모두 해석할 수는 없으므로 "의심되면 막는다"를 원칙으로 한다.
@@ -31,8 +41,28 @@ OPERATORS = sorted(['<<<', '<<-', '&>>', '&&', '||', ';;', ';&', '>>', '<<', '>&
 WORD_BREAK = ' \t\r\n' + OPERATOR_CHARS + '()'
 
 
+DURATION = re.compile(r'^[0-9]+(\.[0-9]+)?[smhd]?$')
+SIGNAL = re.compile(r'^(SIG)?[A-Z0-9]+$')
+# 받아 고친 본문을 올리는 명령. 비었는지 확인하지 않으면 빈 본문이 올라갈 수 있다(PR #96)
+BODY_EDIT = {('pr', 'edit'), ('issue', 'edit')}
+MESSAGES = {
+    'destructive': '커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {detail}\n'
+                   '필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요.',
+    'review-thread': '리뷰 스레드는 직접 해결 처리하지 않습니다(CLAUDE.md 코드 리뷰). '
+                     'CodeRabbit이 답글과 새 커밋을 보고 해결하게 하세요.',
+    'gh-timeout': 'gh는 `timeout 30 gh …`(긴 목록·graphql은 timeout 60)처럼 시간 제한을 붙여 실행합니다. '
+                  'GitHub 응답이 멈추면 작업 전체가 기다리게 됩니다. 쓰기 명령이 시간 초과로 끊기면 다시 보내기 전에 결과를 조회하세요.',
+    'kill-by-name': '{detail}는 이름이 맞는 모든 프로세스를 끄므로 다른 세션의 서버까지 꺼질 수 있습니다. '
+                    '띄울 때 기록한 PID나 `lsof -ti tcp:<포트>`로 찾은 프로세스만 kill로 끄세요.',
+    'body-unchecked': '받아 고친 본문 파일을 비었는지 확인하지 않고 올리려 했습니다({detail}). '
+                      '받기 → 고치기 → `test -s <파일>` → `gh … edit --body-file <파일>`을 && 로 이어 한 명령으로 실행하세요.',
+}
+
+
 class Blocked(Exception):
-    pass
+    def __init__(self, detail, kind='destructive'):
+        super().__init__(detail)
+        self.kind = kind
 
 
 class Word:
@@ -292,6 +322,7 @@ def check_text(text, depth=0):
         if isinstance(item, Word):
             for inner in item.substitutions:
                 check_text(inner, depth + 1)
+    check_body_uploads(items)
     for pipeline in pipelines(items):
         values = [w.value for words, _ in pipeline for w in words]
         has_shell = any(name(v) in SHELLS for v in values)
@@ -307,13 +338,67 @@ def check_text(text, depth=0):
                         raise Blocked('파일을 표준 입력으로 받는 셸(내용을 확인할 수 없음)')
                     continue
                 if to_gh_api and 'resolveReviewThread' in body:
-                    raise Blocked('resolveReviewThread')
+                    raise Blocked('resolveReviewThread', 'review-thread')
                 if has_shell:
                     # 묶음 안의 셸이 이 입력을 받아 실행할 수 있다
                     check_text(body, depth + 1)
                 elif not quoted:
                     for inner in substitutions_in_text(body):
                         check_text(inner, depth + 1)
+
+
+def commands_with_links(items):
+    """명령마다 (단어 값 목록, 앞 명령과 잇는 연산자)를 차례로 돌려준다. 리다이렉트 뒤의 파일 이름은 건너뛴다."""
+    words, link, skip_target = [], None, False
+    for item in items:
+        if isinstance(item, Word):
+            if skip_target:
+                skip_target = False
+            else:
+                words.append(item.value)
+            continue
+        skip_target = False
+        if is_redirect(item):
+            skip_target = True
+            continue
+        if words:
+            yield words, link
+            words = []
+        link = item.value
+    if words:
+        yield words, link
+
+
+def body_file_of(values):
+    """gh pr edit·gh issue edit가 올리는 본문 파일. 명령이 아니면 None, 본문을 파일로 올리지 않으면 ''."""
+    for start, value in enumerate(values):
+        if name(value) != 'gh' or tuple(values[start + 1:start + 3]) not in BODY_EDIT:
+            continue
+        args = values[start + 3:]
+        for k, arg in enumerate(args):
+            if arg in ('--body-file', '-F'):
+                return args[k + 1] if k + 1 < len(args) else '-'
+            if arg.startswith('--body-file='):
+                return arg[len('--body-file='):]
+            if arg.startswith('-F') and len(arg) > 2:
+                return arg[2:]
+        return ''
+    return None
+
+
+def check_body_uploads(items):
+    """본문 파일을 올리는 gh … edit 앞에, 같은 파일의 `test -s`가 && 로만 이어져 있는지 본다."""
+    checked = set()
+    for values, link in commands_with_links(items):
+        if link != '&&':
+            checked = set()
+        if values[:2] == ['test', '-s'] and len(values) == 3:
+            checked.add(values[2])
+        elif values[:2] == ['[', '-s'] and values[3:] == [']']:
+            checked.add(values[2])
+        path = body_file_of(values)
+        if path and path not in checked:
+            raise Blocked(path, 'body-unchecked')
 
 
 def shell_reads_stdin(values):
@@ -356,7 +441,25 @@ def check_every_position(words, depth):
     values = [w.value for w in words]
     for start, word in enumerate(words):
         if start == 0 or not word.quoted:
+            if name(values[start]) == 'gh' and not gh_has_timeout(values, start):
+                raise Blocked('gh', 'gh-timeout')
             check_argv(values[start:], depth)
+
+
+def gh_has_timeout(values, start):
+    """values[start]의 gh가 timeout 바로 뒤에서 실행되는지 본다. 위치만 찾는 명령(which gh 등)의 인자도 허용한다.
+    timeout과 gh 사이에는 timeout의 옵션과 그 값, 그리고 마지막에 시간만 올 수 있다."""
+    before = values[:start]
+    if before[-1:] in (['which'], ['type']) or before[-2:] == ['command', '-v']:
+        return True
+    if not before or not DURATION.match(before[-1]):
+        return False
+    j = len(before) - 2
+    while j >= 0 and name(before[j]) != 'timeout':
+        if not (before[j].startswith('-') or DURATION.match(before[j]) or SIGNAL.match(before[j])):
+            return False
+        j -= 1
+    return j >= 0
 
 
 def check_argv(argv, depth):
@@ -391,9 +494,11 @@ def check_argv(argv, depth):
         check_rm(args)
     elif command == 'find':
         check_find(args, depth)
+    elif command in ('pkill', 'killall'):
+        raise Blocked(command, 'kill-by-name')
     elif command == 'gh':
         if args[:1] == ['api'] and any('resolveReviewThread' in a for a in args):
-            raise Blocked('resolveReviewThread')
+            raise Blocked('resolveReviewThread', 'review-thread')
 
 
 def check_env_split(args):
@@ -492,6 +597,7 @@ def check_find(args, depth):
 
 FALLBACK = re.compile(
     r'\bgit\b.*\b(clean|checkout|switch|restore|reset|stash)\b|(^|[\s/\\`\'"(;&|])rm\s|\bfind\b.*-delete|resolveReviewThread'
+    r'|\bgh\b|\bpkill\b|\bkillall\b'
 )
 
 
@@ -503,17 +609,12 @@ def main():
     try:
         check_text(command)
     except Blocked as blocked:
-        if str(blocked) == 'resolveReviewThread':
-            print('[bash-guard] 리뷰 스레드는 직접 해결 처리하지 않습니다(CLAUDE.md 코드 리뷰). '
-                  'CodeRabbit이 답글과 새 커밋을 보고 해결하게 하세요.', file=sys.stderr)
-        else:
-            print(f'[bash-guard] 커밋하지 않은 작업을 지울 수 있는 명령이라 막았습니다: {blocked}', file=sys.stderr)
-            print('필요하면 사용자가 직접 실행하거나, 지울 대상을 사용자에게 보여 주고 다른 방법을 정하세요.', file=sys.stderr)
+        print('[bash-guard] ' + MESSAGES[blocked.kind].format(detail=blocked), file=sys.stderr)
         return 2
     except Exception:
         # 해석하다 예상하지 못한 오류가 나면, 막을 명령 이름이 글자로라도 있을 때 막는다
         if FALLBACK.search(command):
-            print('[bash-guard] 명령을 해석하지 못했고, 지울 수 있는 명령 이름이 들어 있어 막았습니다. '
+            print('[bash-guard] 명령을 해석하지 못했고, 막는 명령 이름(git, rm, find, gh, pkill, killall 등)이 들어 있어 막았습니다. '
                   '스크립트를 파일로 써서 실행하세요.', file=sys.stderr)
             return 2
     return 0

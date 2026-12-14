@@ -21,7 +21,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
 
 ## 절차
 
-1. 브랜치 이름이 `<type>/<번호>-<요약>` 형식인지 확인하고, 번호로 이슈를 조회한다: `gh issue view <번호>`. 형식이 다르면 멈춘다.
+1. 브랜치 이름이 `<type>/<번호>-<요약>` 형식인지 확인하고, 번호로 이슈를 조회한다: `timeout 30 gh issue view <번호>`. 형식이 다르면 멈춘다.
 2. 커밋되지 않은 변경이 있으면 멈추고 알린다.
 3. 커밋 목록을 점검한다. 커밋 형식이 틀렸거나 이슈와 무관한 변경이 섞여 있으면 PR 전에 알린다. 히스토리 재작성은 승인을 받은 뒤에만 한다.
    - 바뀐 파일 목록(`git diff --name-only main...HEAD`)을 이슈 요구사항과 하나씩 대조해, 요구사항에 없는 파일이 섞이지 않았는지 본다
@@ -44,7 +44,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
    - 이번 확인에서 새로 켠 서비스도 그사이 잠금 밖의 세션이 쓰기 시작했을 수 있어, 끄기 전에 서비스 목록을 보여 주고 사용자에게 묻는다. 승인받은 서비스만 `docker compose stop <서비스>`로 끈다
    - 마지막에 `rmdir /tmp/openrun-bootrun.lock`으로 잠금을 푼다. 확인이 중간에 실패해도 서비스를 정리한 뒤 잠금을 푼다
 6. `.github/pull_request_template.md`를 읽고 본문을 채운다.
-   - 쓰기 전에 직전에 머지한 PR 본문을 `gh pr view <번호> --json body --jq .body`로 꺼내 섹션 모양을 맞춘다. 본문을 고치거나 줄인 뒤에도 다시 대조한다
+   - 쓰기 전에 직전에 머지한 PR 본문을 `timeout 30 gh pr view <번호> --json body --jq .body`로 꺼내 섹션 모양을 맞춘다. 본문을 고치거나 줄인 뒤에도 다시 대조한다
    - `📌 관련 이슈`: `Closes #<번호>`
    - `✨ 변경 사항`: `git diff main...HEAD`를 기준으로 무엇이 바뀌었는지 요약한다. 커밋 목록을 그대로 옮기지 않는다
    - `🧪 테스트 증명`: 4·5번에서 실제로 실행한 명령과 결과만 적는다. 빌드 출력 블록 다음은 CLAUDE.md의 순서를 따른다(CI 링크 → 테스트 수와 이번에 추가한 것 → 테스트별 상세 → `bootRun` 같은 수동 확인 → 출력에서 다듬은 부분). 테스트 수는 `build/test-results/test/*.xml`에서 센다. CI 링크는 PR을 연 뒤 빌드가 끝나면 넣는다
@@ -61,5 +61,5 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
 7. PR 제목은 이슈 제목을 그대로 쓰고, 라벨과 마일스톤은 이슈에서 복사한다. 담당자는 본인으로 지정한다.
 8. 초안(제목, 라벨, 마일스톤, 본문)을 보여주고 승인을 받은 뒤 진행한다.
    `git push -u origin <브랜치>`
-   `gh pr create --base main --title "<제목>" --body-file <임시 파일> --label "<라벨>" --milestone "<마일스톤 제목>" --assignee @me`
+   `timeout 30 gh pr create --base main --title "<제목>" --body-file <임시 파일> --label "<라벨>" --milestone "<마일스톤 제목>" --assignee @me`
 9. PR URL을 알려주고, CI와 CodeRabbit 리뷰가 끝나면 `/review-fix`로 처리하라고 안내한다. 머지는 사용자가 요청하면 CLAUDE.md의 머지 절차대로 한다.
