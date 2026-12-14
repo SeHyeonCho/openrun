@@ -62,6 +62,54 @@ class MovedRulesTest(WritingCase):
         self.assertAllowed('echo "#12에서"')
 
 
+class OutsideSourceTest(WritingCase):
+    """저장소 밖 자료를 근거로 쓰지 않는다(#90, #94)."""
+
+    def test_denies_outside_sources(self):
+        for body in ['리뷰 보고서의 이슈 초안을 따랐다', 'notes/session-handoff.md 참고', 'AI 메모리에 적어 둔 결정']:
+            with self.subTest(body=body):
+                self.assertDenied(f'timeout 30 gh pr comment 1 --body "{body}"', '저장소 밖')
+
+    def test_allows_server_memory_metrics(self):
+        self.assertAllowed('timeout 30 gh pr comment 1 --body "JVM 메모리 사용량이 늘었다"')
+
+    def test_commit_message_is_not_github_text(self):
+        subprocess.run(['git', 'init', '-q'], cwd=self.dir, check=True)
+        self.assertAllowed('git commit -m "docs: 리뷰 보고서 형식 정리"')
+
+    def test_denies_commit_outside_a_repository(self):
+        self.assertDenied('git commit -m "docs: 소개"', '스테이징')
+
+
+class ReplyToneTest(WritingCase):
+    """CodeRabbit 답글은 반말로, 평가하는 첫마디 없이 쓴다."""
+
+    REPLY = "timeout 30 gh api -X POST 'repos/o/r/pulls/1/comments/2/replies' -f body='{}'"
+
+    def test_denies_polite_or_evaluative_replies(self):
+        for body in ['반영했습니다. 커밋 abc', '확인해 주세요', '맞는 지적이야. 고쳤어', '좋은 제안이라 반영했어']:
+            with self.subTest(body=body):
+                self.assertDenied(self.REPLY.format(body), 'CodeRabbit')
+        self.assertDenied('timeout 30 gh pr comment 1 --body "@coderabbitai 다시 확인해 주세요"', '존댓말')
+
+    def test_allows_plain_replies(self):
+        self.assertAllowed(self.REPLY.format('같은 규칙이 명세 3절에도 있어서 함께 고쳤어(abc1234)'))
+        self.assertAllowed('timeout 30 gh pr comment 1 --body "@coderabbitai review"')
+        self.assertAllowed('timeout 30 gh pr comment 1 --body "확인했습니다"')
+
+
+class DecisionSentenceTest(WritingCase):
+    """결정 문장은 이유를 앞에 두고 "~해서 ~하기로 했다"로 쓴다."""
+
+    def test_denies_because_ending(self):
+        body = self.write('b.md', '## 💭 결정 · 고민 사항\n- 설정으로 고른다. 같은 빌드에서 비교하기 때문이다\n')
+        self.assertDenied(f'timeout 30 gh pr create --title t --body-file {body}', '때문이다')
+
+    def test_allows_reason_first(self):
+        body = self.write('b.md', '## 💭 결정 · 고민 사항\n- 같은 빌드에서 비교하려고 설정으로 고르기로 했다\n')
+        self.assertAllowed(f'timeout 30 gh issue edit 1 --body-file {body}')
+
+
 class CannotJudgeTest(WritingCase):
     """판정할 수 없으면 막는다."""
 

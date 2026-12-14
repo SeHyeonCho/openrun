@@ -4,6 +4,9 @@
 1. 이슈·PR 번호 뒤에 한글을 바로 붙임(`#12에서`). 링크가 걸리지 않는다
 2. 이슈·PR 제목에 단계 코드(P0~P7)만 씀
 3. 개인 목적 단어와 가설 꼬리표. 커밋이면 스테이징한 변경의 추가 줄도 본다(이 규칙을 정의한 훅 파일과 그 테스트는 뺀다)
+4. 저장소 밖 자료(외부 리뷰 보고서, 개인 노트, AI 메모리)를 가리키는 말. 읽는 사람이 열어 볼 수 없는 근거다
+5. CodeRabbit에게 쓰는 답글(리뷰 답글 /replies, @coderabbitai를 부르는 댓글)의 존댓말 어미와 평가하는 첫마디("맞는 지적" 등)
+6. 이슈·PR 본문과 댓글의 "때문이다". 결정 문장은 이유를 앞에 두고 "~해서 ~하기로 했다"로 쓴다
 
 글은 명령 문자열과, 명령이 넘기는 본문 파일(--body-file, -F, --input, --notes-file, --file, -F body=@파일)에서 읽는다.
 판정할 수 없으면 막는다: 쓰기 명령인데 명령을 해석하지 못하거나, 본문 파일을 읽지 못하거나, 본문을 표준 입력(-)으로 넘기는 경우.
@@ -28,6 +31,12 @@ BODY_OPTIONS = ['--body-file', '-F', '--input', '--notes-file', '--file']
 ATTACHED_NUMBER = re.compile(r'(?<![\w/])#\d+[가-힣]')
 STAGE_CODE = re.compile(r'(?<![A-Za-z0-9])P[0-9](?![A-Za-z0-9])')
 PERSONAL_WORDS = ['취업', '포트폴리오', '면접', '이력서', '채용', '(검증하지 않은 가설)']
+# "메모리"는 서버 지표(JVM 메모리)에도 쓰여 낱말 하나로는 막지 않고, 저장소 밖 자료를 가리키는 말만 막는다
+OUTSIDE_SOURCES = ['리뷰 보고서', '외부 리뷰', 'notes/', '면접 대비 노트', '학습수기', 'AI 메모리', 'Claude 메모리',
+                   'MEMORY.md', '세션 메모리']
+POLITE_ENDING = re.compile(r'(습니다|습니까|세요|해요|예요|에요)(?=[.!?)\s"\']|$)', re.M)
+EVALUATIVE = re.compile(r'(맞는|좋은|정확한|타당한|날카로운)\s*(지적|제안|포인트)')
+GITHUB_TEXT = re.compile(r'\bgh\s+(issue|pr|release|api)\b')
 # 규칙을 정의한 파일은 금지 낱말을 담고 있어, 커밋할 때 스테이징한 추가 줄 검사에서 뺀다
 RULE_FILES = ['.claude/hooks/writing_rules.py', '.claude/hooks/test_writing_rules.py']
 
@@ -99,6 +108,23 @@ def check(command, cwd):
     for title in option_values(tokens, ['--title', '-t']):
         if STAGE_CODE.search(title):
             raise Denied(f'제목에 단계 코드를 그대로 썼다("{title}"). 무엇인지 드러나는 말로 쓴다')
+
+    if GITHUB_TEXT.search(command):
+        outside = [word for word in OUTSIDE_SOURCES if word in text]
+        if outside:
+            raise Denied(f'저장소 밖 자료를 가리키는 말이 있다({", ".join(outside)}). '
+                         '읽는 사람이 열어 볼 수 없으니 저장소 안의 근거(코드, 명세 절, PR·이슈 번호, 측정 결과 파일)로 쓴다')
+        if '때문이다' in text:
+            raise Denied('"때문이다"로 끝내는 문장이 있다. 이유를 앞에 두고 "~해서 ~하기로 했다"로 쓴다')
+        if '/replies' in command or '@coderabbitai' in text:
+            polite = sorted(set(POLITE_ENDING.findall(text)))
+            if polite:
+                raise Denied(f'CodeRabbit에게 쓰는 답글에 존댓말 어미가 있다({", ".join(polite)}). '
+                             '반말로 "~해서 ~했어"처럼 쓴다')
+            evaluative = EVALUATIVE.search(text)
+            if evaluative:
+                raise Denied(f'CodeRabbit에게 쓰는 답글이 평가하는 말("{evaluative.group(0)}")을 쓴다. '
+                             '평가 없이 이유부터 "~해서 ~했어"로 쓴다')
 
     if re.search(r'\bgit\s+commit\b', command):
         text += '\n' + staged_additions(cwd)
