@@ -3,7 +3,8 @@
 #   1. 작업 트리가 깨끗한지 확인한다(커밋하지 않은 변경은 검증 대상이 아니다)
 #   2. main 이후 frontend/가 바뀌었으면 npm ci, npm test, npm run build
 #   3. ./gradlew build --rerun-tasks (이전 결과를 재사용하지 않는다)
-#   4. bootRun(local 프로필)으로 앱을 띄워 마이그레이션 검증과 Started를 확인하고, 데이터를 바꾸지 않는 요청 3개를 보낸 뒤 끈다
+#   4. bootRun(local 프로필)으로 앱을 띄워 마이그레이션 검증과 Started를 확인하고, 데이터를 바꾸지 않는 요청 3개
+#      (좌석 조회가 200인 회차를 찾아 그 좌석 조회, 없는 회차 좌석 조회 404, 없는 주문 조회 404)를 보낸 뒤 끈다
 # 기록은 .git/openrun-pr-check에 남고, gh pr create는 기록된 커밋이 지금 커밋일 때만 실행된다(.claude/hooks/bash_guard.py).
 # Compose 서비스는 켜거나 끄지 않는다. MySQL이 꺼져 있으면 멈춘다(켜고 끄는 일은 /open-pr 절차가 사용자에게 묻고 한다).
 #
@@ -105,11 +106,31 @@ grep -qE 'Started .* in ' "$logs/bootrun.log" || fail "180초 안에 앱이 뜨�
 migrations=$(grep -oE 'Successfully validated [0-9]+ migrations' "$logs/bootrun.log" | tail -1)
 [ -n "$migrations" ] || fail "마이그레이션 검증 줄이 없습니다: $logs/bootrun.log"
 
-checks=""
-for spec in '/api/showtimes/1/seats 200' '/api/showtimes/999999/seats 404' '/api/orders/does-not-exist 404'; do
+status() {
+    # 요청마다 10초 제한. 앱이 응답하지 않아도 실패로 끝나 정리(cleanup)로 이어진다
+    curl -s -o /dev/null --max-time 10 -w '%{http_code}' "http://localhost:$PORT$1" || true
+}
+
+# 샘플 데이터는 Started 뒤에 커밋될 수 있고(LocalSampleDataLoader), 회차 ID 1이 있다는 보장도 없다.
+# 좌석 조회가 200인 회차를 ID 1~200에서 찾고, 못 찾으면 60초 동안 다시 시도한다
+showtime=""
+deadline=$((SECONDS + 60))
+while [ -z "$showtime" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    for id in $(seq 1 200); do
+        if [ "$(status "/api/showtimes/$id/seats")" = 200 ]; then
+            showtime=$id
+            break
+        fi
+    done
+    [ -n "$showtime" ] || sleep 2
+done
+[ -n "$showtime" ] || fail "60초 안에 좌석 조회가 200인 회차를 찾지 못했습니다(회차 ID 1~200): $logs/bootrun.log"
+checks=", GET /api/showtimes/$showtime/seats 200"
+# 없는 회차는 회차 ID가 가질 수 없는 Long 최댓값으로 확인한다
+for spec in '/api/showtimes/9223372036854775807/seats 404' '/api/orders/does-not-exist 404'; do
     path=${spec% *}
     want=${spec#* }
-    got=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT$path")
+    got=$(status "$path")
     [ "$got" = "$want" ] || fail "GET $path 응답이 $want 이 아니라 $got 입니다"
     checks="$checks, GET $path $got"
 done
