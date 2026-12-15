@@ -42,7 +42,7 @@ class MovedRulesTest(WritingCase):
     def test_attached_number(self):
         self.assertDenied('timeout 30 gh pr comment 1 --body "#12에서 고쳤다"', '띄어')
         body = self.write('b.md', 'Closes #12\n#34를 보면 된다\n')
-        self.assertDenied(f'test -s {body} && timeout 30 gh pr edit 1 --body-file {body}', '띄어')
+        self.assertDenied(f'test -s {body} && timeout 30 gh issue edit 1 --body-file {body}', '띄어')
         self.assertAllowed('timeout 30 gh pr comment 1 --body "#12 에서 고쳤다"')
 
     def test_stage_code_in_title(self):
@@ -87,7 +87,8 @@ class ReplyToneTest(WritingCase):
     REPLY = "timeout 30 gh api -X POST 'repos/o/r/pulls/1/comments/2/replies' -f body='{}'"
 
     def test_denies_polite_or_evaluative_replies(self):
-        for body in ['반영했습니다. 커밋 abc', '확인해 주세요', '맞는 지적이야. 고쳤어', '좋은 제안이라 반영했어']:
+        for body in ['반영했습니다. 커밋 abc', '확인해 주세요', '맞는 지적이야. 고쳤어', '좋은 제안이라 반영했어',
+                     '수정했어요.', '누락입니다.', '다시 볼까요?']:
             with self.subTest(body=body):
                 self.assertDenied(self.REPLY.format(body), 'CodeRabbit')
         self.assertDenied('timeout 30 gh pr comment 1 --body "@coderabbitai 다시 확인해 주세요"', '존댓말')
@@ -96,6 +97,7 @@ class ReplyToneTest(WritingCase):
         self.assertAllowed(self.REPLY.format('같은 규칙이 명세 3절에도 있어서 함께 고쳤어(abc1234)'))
         self.assertAllowed('timeout 30 gh pr comment 1 --body "@coderabbitai review"')
         self.assertAllowed('timeout 30 gh pr comment 1 --body "확인했습니다"')
+        self.assertAllowed(self.REPLY.format('순서를 바꾸는 건 범위 밖이라 필요. 이슈로 남겼어'))
 
 
 class DecisionSentenceTest(WritingCase):
@@ -151,6 +153,63 @@ class CommitTest(WritingCase):
 
     def test_checks_message(self):
         self.assertDenied('git commit -m "fix: #3에서 난 오류"', '띄어')
+
+    def test_denies_git_global_options_before_commit(self):
+        self.assertDenied('git -C . commit -m "fix: #12에서 수정"', '전역 옵션')
+        self.assertDenied('git --git-dir=.git commit -m "fix: 수정"', '전역 옵션')
+
+    def test_reads_staged_changes_from_repository_root(self):
+        self.stage('README.md', '포트폴리오용 프로젝트\n')
+        os.makedirs(os.path.join(self.dir, 'frontend'))
+        payload = json.dumps({'tool_input': {'command': 'git commit -m "docs: 소개"'}, 'cwd': os.path.join(self.dir, 'frontend')})
+        result = subprocess.run([HOOK], input=payload, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_denies_staging_and_committing_in_one_command(self):
+        with open(os.path.join(self.dir, 'README.md'), 'w', encoding='utf-8') as f:
+            f.write('포트폴리오용 프로젝트\n')
+        for command in ['git add README.md && git commit -m "docs: 소개"',
+                        'git rm -q old.md && git commit -m "docs: 정리"',
+                        'git commit -am "docs: 소개"',
+                        'git commit --all -m "docs: 소개"',
+                        'git commit -m "docs: 소개" README.md',
+                        'git commit -m "docs: 소개" -- README.md',
+                        'git commit -i README.md -m "docs: 소개"']:
+            with self.subTest(command=command):
+                self.assertDenied(command, '스테이징')
+        self.assertAllowed('git status --short && git commit -q -m "docs: 소개"')
+
+    def test_denies_moving_before_commit(self):
+        self.assertDenied('cd frontend && git commit -m "fix: 수정"', 'cd')
+
+
+class CommandBoundaryTest(WritingCase):
+    """명령마다 그 명령의 옵션만 본다. 쓰기 명령은 셸 문자열·heredoc 안에 두지 않는다."""
+
+    def test_reads_options_of_each_command(self):
+        self.assertAllowed('timeout 30 gh pr edit 1 --add-label x && timeout 30 gh pr comment 1 --body "고쳤다"')
+
+    def test_denies_write_commands_inside_strings(self):
+        for command in ['bash -c "timeout 30 gh pr comment 1 --body 고쳤다"',
+                        "python3 - <<'EOF'\nprint('gh pr create 예시')\nEOF",
+                        'echo $(timeout 30 gh issue comment 1 --body x)']:
+            with self.subTest(command=command):
+                self.assertDenied(command, '직접')
+
+    def test_reads_field_body_file(self):
+        body = self.write('body.md', '#12에서 다룬다')
+        for option in ['--field body=@body.md', '--field=body=@body.md']:
+            with self.subTest(option=option):
+                self.assertDenied(f'timeout 30 gh api -X POST repos/o/r/issues/1/comments {option}', '띄어')
+
+    def test_denies_relative_body_file_after_cd(self):
+        self.write('body.md', '본문')
+        self.assertDenied('cd sub && test -s body.md && timeout 30 gh pr comment 1 --body-file body.md', '절대 경로')
+        path = os.path.join(self.dir, 'body.md')
+        self.assertAllowed(f'cd sub && timeout 30 gh pr comment 1 --body-file {path}')
+
+    def test_denies_options_before_gh_subcommand(self):
+        self.assertDenied('timeout 30 gh --repo o/r pr comment 1 --body "고쳤다"', '하위 명령')
 
 
 if __name__ == '__main__':
