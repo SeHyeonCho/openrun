@@ -51,10 +51,16 @@ class ReplyInKoreanTest(unittest.TestCase):
             with self.subTest(message=message):
                 self.assertIsNone(stop(message))
 
-    def test_allows_when_it_cannot_judge(self):
-        self.assertIsNone(stop(''))
-        self.assertIsNone(stop('```\nonly code\n```'))
+    def test_blocks_when_there_is_no_sentence_to_judge(self):
+        # 볼 문장이 없는 응답은 한국어 문장을 앞에 쓰면 풀리므로 막는다
+        for message in ['', '  \n', '```\nonly code\n```', '| a | b |\n|---|---|', '> quoted only']:
+            with self.subTest(message=message):
+                self.assertEqual(stop(message), 'block')
+
+    def test_allows_only_when_input_cannot_be_read(self):
+        # 입력을 읽지 못하면 어떤 응답으로도 풀 수 없어, 막으면 같은 응답을 되풀이하게 된다
         self.assertIsNone(decision(json.dumps({'hook_event_name': 'Stop'})))
+        self.assertIsNone(decision(json.dumps({'hook_event_name': 'Stop', 'last_assistant_message': None})))
         self.assertIsNone(decision('not json'))
 
 

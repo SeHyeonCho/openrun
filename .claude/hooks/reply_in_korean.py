@@ -5,9 +5,10 @@
 그 문장에 한글이 없으면 응답을 끝내지 못하게 하고 한국어로 다시 쓰게 한다.
 코드 블록은 pr_body.classify로 가른다(여는 구분자와 같은 문자로 같거나 긴 줄에서 닫힌다).
 
-다른 훅과 달리 판정할 수 없으면 통과시킨다(응답이 비었거나, 볼 문장이 없거나, 입력을 읽지 못한 경우).
-응답을 끝내지 못하게 하는 훅이 판정 못 하는 입력까지 막으면 같은 응답을 되풀이하게 된다.
-Claude Code는 연속으로 막힌 응답이 여덟 번이면 막음을 무시하고 끝낸다.
+응답이 비었거나 볼 문장이 없으면(코드 블록·표·인용만 있음) 막는다. 한국어 문장을 앞에 쓰면 풀린다.
+훅 입력을 읽지 못한 경우(JSON이 아니거나 last_assistant_message가 없음)만 통과시킨다. 어떤 응답으로도 풀 수 없어,
+막으면 같은 응답을 되풀이하게 된다(Claude Code는 연속으로 막힌 응답이 여덟 번이면 막음을 무시하고 끝낸다).
+이 예외는 이슈 #103 요구사항에 적었다.
 실수 방지 장치이고, 응답 전체가 한국어인지는 보지 않는다.
 """
 import json
@@ -52,13 +53,15 @@ def main():
     if not isinstance(message, str):
         return 0
     sentence = first_sentence(message)
-    if sentence is None or HANGUL.search(sentence):
+    if sentence is not None and HANGUL.search(sentence):
         return 0
-    print(json.dumps({
-        'decision': 'block',
-        'reason': '[한국어 응답] 응답의 첫 문장이 한국어가 아니다(CLAUDE.md "응답은 한국어로 한다"). '
-                  '같은 내용을 처음부터 한국어로 다시 쓴다. 코드, 명령, 파일 이름은 그대로 둔다.',
-    }, ensure_ascii=False))
+    if sentence is None:
+        reason = ('[한국어 응답] 응답에 볼 문장이 없다(비었거나 코드 블록·표·인용만 있음). '
+                  '무엇을 했고 무엇이 남았는지 한국어 문장으로 먼저 쓰고, 코드·표는 그 뒤에 둔다.')
+    else:
+        reason = ('[한국어 응답] 응답의 첫 문장이 한국어가 아니다(CLAUDE.md "응답은 한국어로 한다"). '
+                  '같은 내용을 처음부터 한국어로 다시 쓴다. 코드, 명령, 파일 이름은 그대로 둔다.')
+    print(json.dumps({'decision': 'block', 'reason': reason}, ensure_ascii=False))
     return 0
 
 
