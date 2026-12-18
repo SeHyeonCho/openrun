@@ -114,6 +114,22 @@ class HookTest(unittest.TestCase):
         for args in (['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 't'],
                      ['commit', '-q', '--allow-empty', '-m', 'first'], ['switch', '-q', '-c', 'chore/1-x']):
             subprocess.run(['git', *args], cwd=self.dir, check=True)
+        # gh pr diff만 흉내 내는 가짜 gh. 받은 인자를 남기고, .fake-gh-files 내용을 바뀐 파일 목록으로 출력한다
+        self.bin = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.bin)
+        fake = os.path.join(self.bin, 'gh')
+        with open(fake, 'w') as f:
+            f.write('#!/bin/sh\n'
+                    'echo "$*" > "$FAKE_GH_DIR/.fake-gh-args"\n'
+                    '[ "$1 $2" = "pr diff" ] || exit 1\n'
+                    '[ -e "$FAKE_GH_DIR/.fake-gh-fail" ] && exit 1\n'
+                    'cat "$FAKE_GH_DIR/.fake-gh-files" 2>/dev/null\n'
+                    'exit 0\n')
+        os.chmod(fake, 0o755)
+
+    def pr_files(self, *paths):
+        with open(os.path.join(self.dir, '.fake-gh-files'), 'w') as f:
+            f.write(''.join(p + '\n' for p in paths))
 
     def commit_frontend_change(self):
         os.makedirs(os.path.join(self.dir, 'frontend'))
@@ -140,7 +156,34 @@ class HookTest(unittest.TestCase):
 
     def run_hook(self, command):
         payload = json.dumps({'tool_input': {'command': command}, 'cwd': self.dir})
-        return subprocess.run([HOOK], input=payload, capture_output=True, text=True, timeout=30)
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ['PATH'], FAKE_GH_DIR=self.dir)
+        return subprocess.run([HOOK], input=payload, capture_output=True, text=True, timeout=30, env=env)
+
+    def test_body_edit_judges_frontend_by_the_edited_pr(self):
+        # 고치는 PR이 화면을 바꿨으면, 지금 브랜치가 화면을 안 바꿨어도 화면 결과가 있어야 한다
+        server_only = self.body_file(merged_body(100))
+        self.pr_files('src/main/A.java', 'frontend/src/a.ts')
+        result = self.run_hook(f'test -s {server_only} && timeout 30 gh pr edit 7 --body-file {server_only}')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('화면', result.stderr)
+        # 지금 브랜치가 화면을 바꿨어도 고치는 PR이 안 바꿨으면 서버 결과만으로 된다
+        self.commit_frontend_change()
+        self.pr_files('src/main/A.java')
+        result = self.run_hook(f'test -s {server_only} && timeout 30 gh pr edit 7 --body-file {server_only}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_body_edit_asks_the_same_pr_and_repo(self):
+        body = self.body_file(merged_body(100))
+        self.run_hook(f'test -s {body} && timeout 30 gh pr edit 7 --repo o/r --body-file {body}')
+        with open(os.path.join(self.dir, '.fake-gh-args')) as f:
+            self.assertEqual(f.read().split(), ['pr', 'diff', '7', '--name-only', '--repo', 'o/r'])
+
+    def test_body_edit_denied_when_pr_files_unknown(self):
+        body = self.body_file(merged_body(100))
+        open(os.path.join(self.dir, '.fake-gh-fail'), 'w').close()
+        result = self.run_hook(f'test -s {body} && timeout 30 gh pr edit 7 --body-file {body}')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('조회하지 못해', result.stderr)
 
     def body_file(self, text):
         with open(os.path.join(self.dir, 'b.md'), 'w', encoding='utf-8') as f:

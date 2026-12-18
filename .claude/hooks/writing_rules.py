@@ -27,7 +27,8 @@
 - cd·pushd·popd 뒤의 상대 경로 본문 파일과 커밋. 훅은 명령을 실행하기 전의 디렉터리에서 읽는다
 - 커밋할 내용을 같은 명령에서 바꾸는 커밋: 앞선 git add·rm·mv 등, commit -a·-i·-o·경로 지정. 훅은 실행 전의 인덱스를 읽는다
 - git 전역 옵션(-C, --git-dir 등) 뒤의 커밋. 어느 저장소의 인덱스인지 정하지 않는다
-- PR 본문인데 main 이후 화면(frontend/) 변경 여부를 판정하지 못함
+- PR 본문인데 화면(frontend/) 변경 여부를 판정하지 못함. gh pr create는 main 이후 지금 브랜치의 변경으로,
+  gh pr edit는 고치는 PR의 바뀐 파일(gh pr diff --name-only)로 판정한다
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담은 본문이나 다른 프로그램이 만들어 넘기는 본문은 보지 못한다.
 """
 import json
@@ -259,8 +260,27 @@ def staged_additions(cwd):
     return added_lines(result.stdout)
 
 
+def pr_frontend_changed(options, cwd):
+    """gh pr edit가 고치는 PR이 frontend/를 바꿨는지, 그 PR의 바뀐 파일(gh pr diff --name-only)로 본다.
+    지금 브랜치가 아니라 고치는 PR을 본다. PR 번호·주소·브랜치와 --repo는 그대로 넘긴다. 판정할 수 없으면 막는다."""
+    selector = options.get('', [])[2:]
+    if len(selector) > 1:
+        raise Denied(f'gh pr edit의 PR을 하나로 정하지 못해 화면 변경 여부를 판정할 수 없다({" ".join(selector)})')
+    command = ['gh', 'pr', 'diff', *selector, '--name-only']
+    for repo in values_of(options, '--repo', '-R'):
+        command += ['--repo', repo]
+    try:
+        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 0:
+        raise Denied('고치는 PR의 바뀐 파일을 조회하지 못해 화면 변경 여부를 판정할 수 없다(gh pr diff --name-only). '
+                     '네트워크와 PR 번호를 확인하고 다시 올린다')
+    return any(line.strip().startswith('frontend/') for line in result.stdout.splitlines())
+
+
 def frontend_changed(cwd):
-    """main 이후 frontend/가 바뀌었는지(scripts/verify-pr.sh와 같은 판단). 판정할 수 없으면 막는다."""
+    """gh pr create: main 이후 지금 브랜치에서 frontend/가 바뀌었는지(scripts/verify-pr.sh와 같은 판단). 판정할 수 없으면 막는다."""
     try:
         base = subprocess.run(['git', 'merge-base', 'main', 'HEAD'], cwd=cwd, capture_output=True, text=True, timeout=10)
         if base.returncode != 0:
@@ -359,7 +379,12 @@ def check(command, cwd):
             pr_texts = bodies + files
             if not pr_texts and args[1] == 'create':
                 raise Denied('gh pr create는 본문을 --body-file로 넘긴다. 편집기나 --fill로 쓴 본문은 모양을 검사할 수 없다')
-            changed = frontend_changed(cwd) if pr_texts else False
+            if not pr_texts:
+                changed = False
+            elif args[1] == 'create':
+                changed = frontend_changed(cwd)
+            else:
+                changed = pr_frontend_changed(options, cwd)
             for body in pr_texts:
                 shape = pr_body.problems(body, frontend_changed=changed)
                 if shape:
