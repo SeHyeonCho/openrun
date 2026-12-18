@@ -20,6 +20,8 @@
 - 쓰기 명령 글자가 있는데 해석한 명령에서 찾지 못함(셸 문자열·heredoc·명령 치환 안). 쓰기 명령은 직접 실행한다
 - 명령을 해석하지 못하거나, 본문 파일을 읽지 못하거나, 본문을 표준 입력(-)으로 넘김
 - gh 하위 명령 앞의 옵션(gh --repo x pr create)
+- 글이 아닌 값 옵션이 -로 시작하는 단어를 값으로 먹음(gh pr review 1 -r --body-file b.md). 값 옵션 표는 하위 명령을 가리지 않아,
+  그 하위 명령에서 값이 없는 옵션이면 뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름으로 쓴다
 - 본문 파일을 올리는 gh 명령과 같은 호출에 리다이렉션이 있거나, 그 파일의 `test -s`·`git push` 밖의 다른 명령이 있음.
   훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행한다
 - cd·pushd·popd 뒤의 상대 경로 본문 파일과 커밋. 훅은 명령을 실행하기 전의 디렉터리에서 읽는다
@@ -54,6 +56,10 @@ GH_VALUE_OPTIONS = {'--body', '-b', '--body-file', '-F', '--title', '-t', '--not
                     '--remove-assignee', '--add-reviewer', '--remove-reviewer', '--add-project', '--remove-project',
                     '--header', '--hostname', '--cache', '--preview', '--discussion-category', '--notes-start-tag',
                     '--subject-template', '--body-template', '--merge-method', '--state', '--limit', '--search'}
+# 글(본문·제목)을 받는 옵션. 값이 -로 시작해도 글이다(목록 항목 등). 그 밖의 값 옵션이 -로 시작하는 단어를 값으로 먹으면,
+# 하위 명령에서는 값이 없는 옵션(pr review -r, release create -p)일 수 있어 뒤의 본문 옵션을 놓친다. 판정할 수 없으니 막는다
+GH_TEXT_OPTIONS = {'--body', '-b', '--body-file', '-F', '--title', '-t', '--notes', '-n', '--notes-file', '--field', '-f',
+                   '--raw-field', '--input'}
 ATTACHED_NUMBER = re.compile(r'(?<![\w/])#\d+[가-힣]')
 STAGE_CODE = re.compile(r'(?<![A-Za-z0-9])P[0-9](?![A-Za-z0-9])')
 PERSONAL_WORDS = ['취업', '포트폴리오', '면접', '이력서', '채용', '(검증하지 않은 가설)']
@@ -79,9 +85,10 @@ class Denied(Exception):
     pass
 
 
-def parse_options(args, value_options):
+def parse_options(args, value_options, text_options=None):
     """인자를 한 번 읽어 {옵션: [값...]}을 돌려준다. 값을 받는 옵션은 다음 단어(또는 `=` 뒤, 붙여 쓴 짧은 옵션의 나머지)를 소비한다.
-    값이 없으면 '-'(표준 입력)로 둔다. `--` 뒤와 옵션이 아닌 단어는 '' 키에 모은다."""
+    값이 없으면 '-'(표준 입력)로 둔다. `--` 뒤와 옵션이 아닌 단어는 '' 키에 모은다.
+    text_options를 주면, 거기 없는 값 옵션이 -로 시작하는 다음 단어를 값으로 먹을 때 막는다."""
     options = {}
     i = 0
     while i < len(args):
@@ -93,7 +100,11 @@ def parse_options(args, value_options):
             key, value = arg.split('=', 1)
             options.setdefault(key, []).append(value)
         elif arg in value_options:
-            options.setdefault(arg, []).append(args[i + 1] if i + 1 < len(args) else '-')
+            value = args[i + 1] if i + 1 < len(args) else '-'
+            if text_options is not None and arg not in text_options and value.startswith('-') and value != '-':
+                raise Denied(f'값을 받는 옵션으로 읽은 {arg} 뒤에 옵션({value})이 와서, 하위 명령에서 값이 없는 옵션이면 '
+                             '뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름(--request-changes, --approve, --prerelease)으로 쓴다')
+            options.setdefault(arg, []).append(value)
             i += 1
         elif not arg.startswith('--') and arg.startswith('-') and len(arg) > 2 and arg[:2] in value_options:
             options.setdefault(arg[:2], []).append(arg[2:])
@@ -333,7 +344,7 @@ def check(command, cwd):
             texts += [read_file(path, cwd, moved) for path in values_of(options, '-F', '--file')]
             texts.append(staged_additions(cwd))
             continue
-        options = parse_options(args, GH_VALUE_OPTIONS)
+        options = parse_options(args, GH_VALUE_OPTIONS, GH_TEXT_OPTIONS)
         bodies, paths = gh_bodies(args, options)
         files = [read_file(path, cwd, moved) for path in paths]
         uploaded += paths

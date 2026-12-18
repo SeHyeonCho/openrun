@@ -207,6 +207,25 @@ class OptionParsingTest(WritingCase):
         self.write('draft=v2.md', '#12에서 다룬다')
         self.assertDenied('timeout 30 gh issue comment 1 --body-file ./draft=v2.md', '띄어')
 
+    def test_denies_value_option_followed_by_option(self):
+        # 하위 명령마다 값이 없는 짧은 옵션(pr review -r·-a, release create -p)이 공통 표에서는 값 옵션이라
+        # 뒤의 본문 옵션을 값으로 먹을 수 있다. 판정할 수 없으니 막는다
+        self.write('body.md', '#12에서 다룬다')
+        for command in ['timeout 30 gh pr review 1 -r --body-file body.md',
+                        'timeout 30 gh pr review 1 -a -F body.md',
+                        'timeout 30 gh pr review 1 -r --body-file=body.md',
+                        'timeout 30 gh release create v1 -p --notes-file body.md']:
+            with self.subTest(command=command):
+                self.assertDenied(command, '긴 이름')
+
+    def test_long_boolean_option_keeps_body_checked(self):
+        self.write('body.md', '#12에서 다룬다')
+        self.assertDenied('timeout 30 gh pr review 1 --request-changes --body-file body.md', '띄어')
+
+    def test_text_values_may_start_with_dash(self):
+        self.assertAllowed('timeout 30 gh pr comment 1 -b "- 목록 항목으로 쓴 본문"')
+        self.assertAllowed('timeout 30 gh issue edit 1 -l bug --body "고쳤다"')
+
 
 class BodyFileUploadTest(WritingCase):
     """본문 파일을 올리는 호출에는 그 파일의 test -s(와 git push)만 둔다. 훅은 실행 전 파일을 읽는다."""
