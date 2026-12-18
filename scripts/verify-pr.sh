@@ -107,22 +107,25 @@ migrations=$(grep -oE 'Successfully validated [0-9]+ migrations' "$logs/bootrun.
 [ -n "$migrations" ] || fail "마이그레이션 검증 줄이 없습니다: $logs/bootrun.log"
 
 status() {
-    # 요청마다 10초 제한. 앱이 응답하지 않아도 실패로 끝나 정리(cleanup)로 이어진다
-    curl -s -o /dev/null --max-time 10 -w '%{http_code}' "http://localhost:$PORT$1" || true
+    # 요청마다 최대 10초(두 번째 인자로 더 짧게 줄 수 있다). 앱이 응답하지 않아도 실패로 끝나 정리(cleanup)로 이어진다
+    curl -s -o /dev/null --max-time "${2:-10}" -w '%{http_code}' "http://localhost:$PORT$1" || true
 }
 
 # 샘플 데이터는 Started 뒤에 커밋될 수 있고(LocalSampleDataLoader), 회차 ID 1이 있다는 보장도 없다.
-# 좌석 조회가 200인 회차를 ID 1~200에서 찾고, 못 찾으면 60초 동안 다시 시도한다
+# 좌석 조회가 200인 회차를 ID 1~200에서 찾고, 못 찾으면 다시 시도한다. 전체 60초 기한은 요청마다 확인하고,
+# 요청 제한 시간도 남은 시간을 넘지 않게 줄인다
 showtime=""
 deadline=$((SECONDS + 60))
 while [ -z "$showtime" ] && [ "$SECONDS" -lt "$deadline" ]; do
     for id in $(seq 1 200); do
-        if [ "$(status "/api/showtimes/$id/seats")" = 200 ]; then
+        left=$((deadline - SECONDS))
+        [ "$left" -gt 0 ] || break
+        if [ "$(status "/api/showtimes/$id/seats" "$((left < 10 ? left : 10))")" = 200 ]; then
             showtime=$id
             break
         fi
     done
-    [ -n "$showtime" ] || sleep 2
+    [ -n "$showtime" ] || [ "$SECONDS" -ge "$deadline" ] || sleep 2
 done
 [ -n "$showtime" ] || fail "60초 안에 좌석 조회가 200인 회차를 찾지 못했습니다(회차 ID 1~200): $logs/bootrun.log"
 checks=", GET /api/showtimes/$showtime/seats 200"
