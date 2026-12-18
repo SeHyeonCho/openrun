@@ -4,7 +4,8 @@
 #   2. main 이후 frontend/가 바뀌었으면 npm ci, npm test, npm run build
 #   3. ./gradlew build --rerun-tasks (이전 결과를 재사용하지 않는다)
 #   4. bootRun(local 프로필)으로 앱을 띄워 마이그레이션 검증과 Started를 확인하고, 데이터를 바꾸지 않는 요청 3개
-#      (좌석 조회가 200인 회차를 찾아 그 좌석 조회, 없는 회차 좌석 조회 404, 없는 주문 조회 404)를 보낸 뒤 끈다
+#      (DB에 있는 회차의 좌석 조회 200, DB에 없다고 확인한 회차의 좌석 조회 404, 없는 주문 조회 404)를 보낸 뒤 끈다.
+#      회차 ID는 Compose MySQL에서 읽는다(계정은 컨테이너 안의 환경변수, .env는 읽지 않는다)
 # 기록은 .git/openrun-pr-check에 남고, gh pr create는 기록된 커밋이 지금 커밋일 때만 실행된다(.claude/hooks/bash_guard.py).
 # Compose 서비스는 켜거나 끄지 않는다. MySQL이 꺼져 있으면 멈춘다(켜고 끄는 일은 /open-pr 절차가 사용자에게 묻고 한다).
 #
@@ -111,26 +112,34 @@ status() {
     curl -s -o /dev/null --max-time "${2:-10}" -w '%{http_code}' "http://localhost:$PORT$1" || true
 }
 
-# 샘플 데이터는 Started 뒤에 커밋될 수 있고(LocalSampleDataLoader), 회차 ID 1이 있다는 보장도 없다.
-# 좌석 조회가 200인 회차를 ID 1~200에서 찾고, 못 찾으면 다시 시도한다. 전체 60초 기한은 요청마다 확인하고,
-# 요청 제한 시간도 남은 시간을 넘지 않게 줄인다
+db() {
+    # Compose MySQL에 묻고 값을 돌려준다. 계정은 컨테이너 안의 환경변수로 받아 .env를 읽지 않는다.
+    # 조회마다 최대 10초(두 번째 인자로 더 짧게 줄 수 있다)
+    timeout "${2:-10}" docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -B "$MYSQL_DATABASE" -e "$1"' sh "$1" \
+        2>/dev/null || true
+}
+
+# 회차 ID는 자동 생성이라 고정 범위로 찾지 않고 DB에서 고른다(측정 데이터를 지운 뒤에는 남은 회차 ID가 클 수 있다).
+# 샘플 데이터는 Started 뒤에 커밋될 수 있어(LocalSampleDataLoader) 회차가 생길 때까지 60초 안에서 기다린다
 showtime=""
 deadline=$((SECONDS + 60))
-while [ -z "$showtime" ] && [ "$SECONDS" -lt "$deadline" ]; do
-    for id in $(seq 1 200); do
-        left=$((deadline - SECONDS))
-        [ "$left" -gt 0 ] || break
-        if [ "$(status "/api/showtimes/$id/seats" "$((left < 10 ? left : 10))")" = 200 ]; then
-            showtime=$id
-            break
-        fi
-    done
-    [ -n "$showtime" ] || [ "$SECONDS" -ge "$deadline" ] || sleep 2
+while [ "$SECONDS" -lt "$deadline" ]; do
+    left=$((deadline - SECONDS))
+    showtime=$(db 'SELECT MIN(id) FROM showtime' "$((left < 10 ? left : 10))")
+    case "$showtime" in
+        '' | *[!0-9]*) showtime=""; sleep 2 ;;
+        *) break ;;
+    esac
 done
-[ -n "$showtime" ] || fail "60초 안에 좌석 조회가 200인 회차를 찾지 못했습니다(회차 ID 1~200): $logs/bootrun.log"
+[ -n "$showtime" ] || fail "60초 안에 DB에서 회차를 찾지 못했습니다(Compose mysql의 showtime 테이블): $logs/bootrun.log"
+got=$(status "/api/showtimes/$showtime/seats")
+[ "$got" = 200 ] || fail "DB에 있는 회차 $showtime 의 좌석 조회가 200이 아니라 $got 입니다: $logs/bootrun.log"
 checks=", GET /api/showtimes/$showtime/seats 200"
-# 없는 회차는 회차 ID가 가질 수 없는 Long 최댓값으로 확인한다
-for spec in '/api/showtimes/9223372036854775807/seats 404' '/api/orders/does-not-exist 404'; do
+# 없는 회차는 DB에 그 ID가 없다고 확인한 값으로 요청한다
+missing=9223372036854775807
+[ "$(db "SELECT COUNT(*) FROM showtime WHERE id = $missing")" = 0 ] \
+    || fail "회차 ID $missing 가 DB에 없다는 것을 확인하지 못해 없는 회차 확인에 쓸 수 없습니다"
+for spec in "/api/showtimes/$missing/seats 404" '/api/orders/does-not-exist 404'; do
     path=${spec% *}
     want=${spec#* }
     got=$(status "$path")
