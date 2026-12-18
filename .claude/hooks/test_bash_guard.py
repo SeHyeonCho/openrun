@@ -115,7 +115,8 @@ class GhTimeoutTest(HookCase):
         ]:
             with self.subTest(command=command):
                 self.assertIn('하위 명령', self.assertBlocked(command))
-        for command in ['timeout 30 gh --version', 'timeout 30 gh --help', 'timeout 30 gh pr view 1 -R o/r']:
+        for command in ['timeout 30 gh --version', 'timeout 30 gh --help', 'timeout 30 gh pr view 1 -R o/r',
+                        'grep "gh" -r .claude/hooks/', 'grep -n "gh" -i README.md']:
             with self.subTest(command=command):
                 self.assertAllowed(command)
 

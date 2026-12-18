@@ -409,7 +409,11 @@ def body_file_of(values):
     for start, value in enumerate(values):
         if name(value) != 'gh':
             continue
-        sub = gh_args(values[start + 1:])
+        try:
+            sub = gh_args(values[start + 1:])
+        except Blocked:
+            # 명령 위치가 아닌 gh(grep "gh" -r 등)일 수 있다. 실제로 실행되는 gh는 check_argv가 같은 판정으로 막는다
+            continue
         if tuple(sub[:2]) not in BODY_EDIT:
             continue
         args = sub[2:]
