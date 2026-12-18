@@ -199,6 +199,21 @@ def staged_additions(cwd):
     return '\n'.join(line[1:] for line in result.stdout.splitlines() if line.startswith('+') and not line.startswith('+++'))
 
 
+def frontend_changed(cwd):
+    """main 이후 frontend/가 바뀌었는지(scripts/verify-pr.sh와 같은 판단). 판정할 수 없으면 막는다."""
+    try:
+        base = subprocess.run(['git', 'merge-base', 'main', 'HEAD'], cwd=cwd, capture_output=True, text=True, timeout=10)
+        if base.returncode != 0:
+            raise Denied('main과의 공통 조상을 찾지 못해 화면 변경 여부를 판정할 수 없다. 이슈 브랜치에서 PR 본문을 올린다')
+        diff = subprocess.run(['git', 'diff', '--quiet', base.stdout.strip(), 'HEAD', '--', ':(top)frontend'],
+                              cwd=cwd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise Denied('git으로 화면 변경 여부를 판정하지 못했다')
+    if diff.returncode not in (0, 1):
+        raise Denied('git으로 화면 변경 여부를 판정하지 못했다')
+    return diff.returncode == 1
+
+
 def first_command(values):
     i = 0
     while i < len(values) and ASSIGNMENT.match(values[i]):
@@ -240,8 +255,9 @@ def check(command, cwd):
             bodies += [read_file(path, cwd, moved) for path in option_values(args, ['--body-file', '-F'])]
             if not bodies and args[1] == 'create':
                 raise Denied('gh pr create는 본문을 --body-file로 넘긴다. 편집기나 --fill로 쓴 본문은 모양을 검사할 수 없다')
+            changed = frontend_changed(cwd) if bodies else False
             for body in bodies:
-                shape = pr_body.problems(body)
+                shape = pr_body.problems(body, frontend_changed=changed)
                 if shape:
                     raise Denied('PR 본문이 템플릿·이전 PR 모양과 다르다: ' + '; '.join(shape))
     text = '\n'.join(texts)

@@ -37,8 +37,8 @@ class ShapeTest(unittest.TestCase):
             with self.subTest(pr=number):
                 self.assertEqual(pr_body.problems(merged_body(number)), [])
 
-    def assertProblem(self, body, says):
-        found = pr_body.problems(body)
+    def assertProblem(self, body, says, frontend_changed=False):
+        found = pr_body.problems(body, frontend_changed=frontend_changed)
         self.assertTrue(any(says in problem for problem in found), f'"{says}"가 나와야 하는데: {found}')
 
     def test_sections(self):
@@ -81,6 +81,28 @@ class ShapeTest(unittest.TestCase):
         outside = lines[:opening] + ['```', '```', '$ ./gradlew build --rerun-tasks', '```'] + lines[command + 1:]
         self.assertProblem('\n'.join(outside), '코드 블록')
 
+    def test_closing_fence_allows_only_ascii_spaces(self):
+        body = merged_body(94).replace('8 actionable tasks: 8 executed\n```\n', '8 actionable tasks: 8 executed\n```\u00a0\n')
+        # 블록이 닫히지 않아 뒤의 제목이 모두 코드 블록 안으로 들어간다(렌더링과 같다)
+        self.assertProblem(body, '섹션 제목')
+        self.assertEqual(pr_body.problems(merged_body(94).replace('8 executed\n```\n', '8 executed\n``` \t\n')), [])
+
+    def test_frontend_changes_need_frontend_results(self):
+        self.assertEqual(pr_body.problems(merged_body(102), frontend_changed=True), [])
+        self.assertProblem(merged_body(100), '화면', frontend_changed=True)
+        lines = merged_body(102).split('\n')
+        command = lines.index('$ ./gradlew build --rerun-tasks')
+        opening = max(i for i in range(command) if lines[i].startswith('```'))
+        self.assertProblem('\n'.join(lines[:opening + 1] + lines[command:]), '화면', frontend_changed=True)
+        self.assertEqual(pr_body.problems(merged_body(100)), [])
+
+    def test_ci_line_inside_example_block_is_not_the_ci_line(self):
+        lines = merged_body(94).split('\n')
+        ci = next(i for i, line in enumerate(lines) if line.startswith('- CI:'))
+        example = ['```', '- CI: 대기', '```']
+        self.assertEqual(pr_body.problems('\n'.join(lines[:ci] + example + lines[ci + 1:])), [])
+        self.assertProblem('\n'.join(lines[:ci] + example + lines[ci:]), 'CI 줄')
+
     def test_template_comment(self):
         self.assertProblem(merged_body(94).replace('## ✨ 변경 사항\n', '## ✨ 변경 사항\n<!-- 무엇을 -->\n'), 'HTML 주석')
 
@@ -89,6 +111,32 @@ class HookTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
+        for args in (['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 't'],
+                     ['commit', '-q', '--allow-empty', '-m', 'first'], ['switch', '-q', '-c', 'chore/1-x']):
+            subprocess.run(['git', *args], cwd=self.dir, check=True)
+
+    def commit_frontend_change(self):
+        os.makedirs(os.path.join(self.dir, 'frontend'))
+        with open(os.path.join(self.dir, 'frontend', 'a.ts'), 'w') as f:
+            f.write('export {};\n')
+        subprocess.run(['git', 'add', 'frontend'], cwd=self.dir, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'frontend'], cwd=self.dir, check=True)
+
+    def test_frontend_change_needs_frontend_results_in_body(self):
+        self.commit_frontend_change()
+        server_only = self.body_file(merged_body(100))
+        self.assertEqual(self.run_hook(f'timeout 30 gh pr create --title t --body-file {server_only}').returncode, 2)
+        with_frontend = self.body_file(merged_body(102))
+        self.assertEqual(self.run_hook(f'timeout 30 gh pr create --title t --body-file {with_frontend}').returncode, 0)
+
+    def test_denies_pr_body_outside_a_branch_with_main(self):
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside)
+        with open(os.path.join(outside, 'b.md'), 'w', encoding='utf-8') as f:
+            f.write(merged_body(100))
+        payload = json.dumps({'tool_input': {'command': 'timeout 30 gh pr create --title t --body-file b.md'}, 'cwd': outside})
+        result = subprocess.run([HOOK], input=payload, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stderr)
 
     def run_hook(self, command):
         payload = json.dumps({'tool_input': {'command': command}, 'cwd': self.dir})
