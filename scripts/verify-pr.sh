@@ -36,14 +36,17 @@ summary="$logs/summary.md"
 echo "[verify-pr] 커밋 $head 검증, 로그: $logs"
 
 # 화면 검사는 이 커밋이 main 이후 frontend/를 바꿨거나, 이 브랜치의 PR이 바꿨으면 한다. 글쓰기 훅은 PR 본문을 고칠 때
-# PR의 바뀐 파일로 화면 결과를 요구하므로(.claude/hooks/writing_rules.py), 그 파일 목록도 함께 본다. PR이 아직 없으면 커밋만 본다
+# PR의 바뀐 파일로 화면 결과를 요구하므로(.claude/hooks/writing_rules.py), 커밋에 화면 변경이 없으면 그 파일 목록도 본다.
+# PR이 아직 없으면 커밋만 본다
 base=$(git merge-base main HEAD) || fail "main과의 공통 조상을 찾지 못했습니다."
 frontend=false
 git diff --quiet "$base" HEAD -- frontend || frontend=true
-if timeout 20 gh pr diff --name-only > "$logs/pr-files" 2> "$logs/pr-files.err"; then
-    ! grep -q '^frontend/' "$logs/pr-files" || frontend=true
-elif ! grep -q 'no pull requests found' "$logs/pr-files.err"; then
-    fail "이 브랜치의 PR에서 바뀐 파일을 조회하지 못했습니다: $logs/pr-files.err"
+if [ "$frontend" = false ]; then
+    if timeout 20 gh pr diff --name-only > "$logs/pr-files" 2> "$logs/pr-files.err"; then
+        ! grep -q '^frontend/' "$logs/pr-files" || frontend=true
+    elif ! grep -q 'no pull requests found' "$logs/pr-files.err"; then
+        fail "이 브랜치의 PR에서 바뀐 파일을 조회하지 못했습니다: $logs/pr-files.err"
+    fi
 fi
 if [ "$frontend" = true ]; then
     echo "[verify-pr] 화면 테스트와 빌드"
@@ -91,6 +94,8 @@ cleanup() {
         kill -TERM -- "-$app" 2>/dev/null || true
         for _ in $(seq 1 30); do kill -0 -- "-$app" 2>/dev/null || break; sleep 1; done
         kill -KILL -- "-$app" 2>/dev/null || true
+        # 앱은 Gradle 데몬이 띄워 이 그룹보다 늦게 꺼질 수 있다. 잠금을 풀기 전에 포트가 빌 때까지 기다린다
+        for _ in $(seq 1 30); do lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 1; done
     fi
     if ! $lock_held; then
         rmdir "$LOCK" 2>/dev/null || true
