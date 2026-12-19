@@ -88,7 +88,7 @@ class ReplyToneTest(WritingCase):
 
     def test_denies_polite_or_evaluative_replies(self):
         for body in ['반영했습니다. 커밋 abc', '확인해 주세요', '맞는 지적이야. 고쳤어', '좋은 제안이라 반영했어',
-                     '수정했어요.', '누락입니다.', '다시 볼까요?']:
+                     '수정했어요.', '누락입니다.', '다시 볼까요?', '이게 맞습니까?']:
             with self.subTest(body=body):
                 self.assertDenied(self.REPLY.format(body), 'CodeRabbit')
         self.assertDenied('timeout 30 gh pr comment 1 --body "@coderabbitai 다시 확인해 주세요"', '존댓말')
@@ -99,6 +99,7 @@ class ReplyToneTest(WritingCase):
         self.assertAllowed('timeout 30 gh pr comment 1 --body "확인했습니다"')
         self.assertAllowed(self.REPLY.format('순서를 바꾸는 건 범위 밖이라 필요. 이슈로 남겼어'))
         self.assertAllowed('timeout 30 gh pr comment 1 --body "@coderabbitai 수요 예측을 추가했어."')
+        self.assertAllowed(self.REPLY.format('이 훅은 보안 경계가 아니다. 값은 여러 곳을 지나다니다. 안 막히니까.'))
 
     def test_applies_tone_rules_to_each_comment(self):
         self.assertAllowed('timeout 30 gh pr comment 1 --body "@coderabbitai review" && '

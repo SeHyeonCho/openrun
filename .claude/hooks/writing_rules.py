@@ -72,8 +72,10 @@ PERSONAL_WORDS = ['취업', '포트폴리오', '면접', '이력서', '채용', 
 OUTSIDE_SOURCES = ['리뷰 보고서', '외부 리뷰', 'notes/', '면접 대비 노트', '학습수기', 'AI 메모리', 'Claude 메모리',
                    'MEMORY.md', '세션 메모리']
 # 하십시오체(니다·니까)와 해요체(…요, 죠)를 문장 끝(문장부호나 줄 끝 앞)에서만 본다.
+# 존댓말의 니다·니까는 늘 ㅂ 받침 뒤에 온다(합니다, 맞습니까). 반말인 "아니다", "막히니까"와 이것으로 가른다.
 # 반말에도 쓰는 낱말(필요, 중요, 개요)로 끝나는 문장은 뺀다
-POLITE_ENDING = re.compile(r'(니다|니까|(?<![필중개])요|죠)(?=[.!?~…)"\']|\s*$)', re.M)
+BIEUP_FINAL = ''.join(chr(code) for code in range(ord('가') + 17, ord('힣') + 1, 28))
+POLITE_ENDING = re.compile(rf'((?<=[{BIEUP_FINAL}])니다|(?<=[{BIEUP_FINAL}])니까|(?<![필중개])요|죠)(?=[.!?~…)"\']|\s*$)', re.M)
 EVALUATIVE = re.compile(r'(맞는|좋은|정확한|타당한|날카로운)\s*(지적|제안|포인트)')
 # 규칙을 정의한 파일은 금지 낱말을 담고 있어, 커밋할 때 스테이징한 추가 줄 검사에서 뺀다
 RULE_FILES = ['.claude/hooks/writing_rules.py', '.claude/hooks/test_writing_rules.py']
