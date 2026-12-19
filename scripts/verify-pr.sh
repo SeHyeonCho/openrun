@@ -1,12 +1,13 @@
 #!/bin/bash
 # PR을 열기 전 검증. 지금 커밋에서 아래를 차례로 하고, 모두 통과하면 커밋 해시와 결과 요약을 기록한다.
 #   1. 작업 트리가 깨끗한지 확인한다(커밋하지 않은 변경은 검증 대상이 아니다)
-#   2. main 이후 frontend/가 바뀌었으면 npm ci, npm test, npm run build
+#   2. main 이후(이 브랜치의 PR이 있으면 그 PR에서도) frontend/가 바뀌었으면 npm ci, npm test, npm run build
 #   3. ./gradlew build --rerun-tasks (이전 결과를 재사용하지 않는다)
 #   4. bootRun(local 프로필)으로 앱을 띄워 마이그레이션 검증과 Started를 확인하고, 데이터를 바꾸지 않는 요청 3개
 #      (DB에 있는 회차의 좌석 조회 200, DB에 없다고 확인한 회차의 좌석 조회 404, 없는 주문 조회 404)를 보낸 뒤 끈다.
 #      회차 ID는 Compose MySQL에서 읽는다(계정은 컨테이너 안의 환경변수, .env는 읽지 않는다)
 # 기록은 .git/openrun-pr-check에 남고, gh pr create는 기록된 커밋이 지금 커밋일 때만 실행된다(.claude/hooks/bash_guard.py).
+# 검증하는 동안 같은 폴더에서 브랜치를 바꾸거나 파일을 고치지 않는다. 시작과 끝에만 비교하므로, 바꿨다가 되돌리면 알아채지 못한다.
 # Compose 서비스는 켜거나 끄지 않는다. MySQL이 꺼져 있으면 멈춘다(켜고 끄는 일은 /open-pr 절차가 사용자에게 묻고 한다).
 #
 # 사용: scripts/verify-pr.sh [--lock-held]
@@ -34,8 +35,17 @@ logs=$(mktemp -d)
 summary="$logs/summary.md"
 echo "[verify-pr] 커밋 $head 검증, 로그: $logs"
 
+# 화면 검사는 이 커밋이 main 이후 frontend/를 바꿨거나, 이 브랜치의 PR이 바꿨으면 한다. 글쓰기 훅은 PR 본문을 고칠 때
+# PR의 바뀐 파일로 화면 결과를 요구하므로(.claude/hooks/writing_rules.py), 그 파일 목록도 함께 본다. PR이 아직 없으면 커밋만 본다
 base=$(git merge-base main HEAD) || fail "main과의 공통 조상을 찾지 못했습니다."
-if ! git diff --quiet "$base" HEAD -- frontend; then
+frontend=false
+git diff --quiet "$base" HEAD -- frontend || frontend=true
+if timeout 20 gh pr diff --name-only > "$logs/pr-files" 2> "$logs/pr-files.err"; then
+    ! grep -q '^frontend/' "$logs/pr-files" || frontend=true
+elif ! grep -q 'no pull requests found' "$logs/pr-files.err"; then
+    fail "이 브랜치의 PR에서 바뀐 파일을 조회하지 못했습니다: $logs/pr-files.err"
+fi
+if [ "$frontend" = true ]; then
     echo "[verify-pr] 화면 테스트와 빌드"
     (cd frontend && npm ci && npm test && npm run build) > "$logs/frontend.log" 2>&1 \
         || fail "화면 테스트나 빌드가 실패했습니다: $logs/frontend.log"
@@ -125,6 +135,8 @@ showtime=""
 deadline=$((SECONDS + 60))
 while [ "$SECONDS" -lt "$deadline" ]; do
     left=$((deadline - SECONDS))
+    # timeout 0은 시간 제한을 끄므로, 남은 시간이 있을 때만 조회한다
+    [ "$left" -gt 0 ] || break
     showtime=$(db 'SELECT MIN(id) FROM showtime' "$((left < 10 ? left : 10))")
     case "$showtime" in
         '' | *[!0-9]*) showtime=""; sleep 2 ;;
