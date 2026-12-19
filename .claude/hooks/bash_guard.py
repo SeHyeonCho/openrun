@@ -423,7 +423,7 @@ def body_file_of(values):
             if arg.startswith('--body-file='):
                 return arg[len('--body-file='):]
             if arg.startswith('-F') and len(arg) > 2:
-                return arg[2:]
+                return arg[2:].removeprefix('=')
         return ''
     return None
 

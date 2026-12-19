@@ -180,6 +180,7 @@ class BodyUploadTest(HookCase):
             '[ -s "$B" ] && timeout 30 gh pr edit 1 --body-file "$B"',
             "python3 - b.md <<'EOF' && test -s b.md && timeout 30 gh issue edit 1 --body-file b.md\nprint(1)\nEOF",
             'timeout 30 gh pr edit 1 --add-label x',
+            'test -s b.md && timeout 30 gh pr edit 1 -F=b.md',
         ]:
             with self.subTest(command=command):
                 self.assertAllowed(command)

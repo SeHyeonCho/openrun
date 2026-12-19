@@ -201,6 +201,20 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn('저장소', result.stderr)
 
+    def test_body_edit_denied_when_changed_files_may_differ(self):
+        # 같은 호출에서 push하거나 base를 바꾸면, 훅이 조회한 바뀐 파일이 고친 뒤의 PR과 다를 수 있다
+        text = shlex.quote(merged_body(100))
+        edit = f'timeout 30 gh pr edit 7 --body {text}'
+        for command in [f'git push && {edit}',
+                        f'timeout 30 gh pr edit 7 --base other && {edit}',
+                        f'{edit} --base other',
+                        f'{edit} -B other']:
+            with self.subTest(command=command[:40]):
+                result = self.run_hook(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('따로', result.stderr)
+        self.assertEqual(self.run_hook('timeout 30 gh pr edit 7 --base other').returncode, 0)
+
     def body_file(self, text):
         with open(os.path.join(self.dir, 'b.md'), 'w', encoding='utf-8') as f:
             f.write(text)

@@ -23,15 +23,16 @@
 - 글이 아닌 값 옵션이 -로 시작하는 단어를 값으로 먹음(gh pr review 1 -r --body-file b.md). 값 옵션 표는 하위 명령을 가리지 않아,
   그 하위 명령에서 값이 없는 옵션이면 뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름으로 쓴다.
   같은 까닭으로 글이 아닌 짧은 옵션을 묶거나 값을 붙여 쓴 것(-rFb.md, -lbug)도 막는다. 글 옵션은 붙여 써도 된다(-Fb.md)
-- 본문 파일을 올리는 gh 명령과 같은 호출에 리다이렉션이 있거나, 그 파일의 `test -s`·`git push` 밖의 다른 명령이 있음.
+- 본문 파일을 올리는 gh 명령과 같은 호출에 리다이렉션이 있거나, 그 파일의 `test -s` 밖의 다른 명령이 있음.
   훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행한다
 - cd·pushd·popd 뒤의 상대 경로 본문 파일과 커밋. 훅은 명령을 실행하기 전의 디렉터리에서 읽는다
 - 커밋할 내용을 같은 명령에서 바꾸는 커밋: 앞선 git add·rm·mv 등, commit -a·-i·-o·경로 지정. 훅은 실행 전의 인덱스를 읽는다
 - git 전역 옵션(-C, --git-dir 등) 뒤의 커밋. 어느 저장소의 인덱스인지 정하지 않는다
 - PR 본문인데 화면(frontend/) 변경 여부를 판정하지 못함. gh pr create는 main 이후 지금 브랜치의 변경으로,
   gh pr edit는 고치는 PR의 바뀐 파일(gh pr diff --name-only)로 판정한다
-- PR 본문을 쓰는 gh 앞의 환경 대입(GH_REPO=…)·env, 같은 호출의 다른 명령(올릴 파일의 test -s와 git push는 된다).
-  화면 변경을 조회한 저장소와 실제로 고치는 저장소가 다를 수 있다
+- PR 본문을 쓰는 gh 앞의 환경 대입(GH_REPO=…)·env, 같은 호출의 다른 명령(올릴 파일의 test -s만 된다), 본문과 함께 바꾸는 --base.
+  조회한 저장소나 바뀐 파일이 실제로 고치는 PR과 다를 수 있다
+- 커밋 앞의 환경 대입(GIT_INDEX_FILE=…)·env, 같은 명령의 export·source. 훅이 보는 인덱스와 커밋할 인덱스가 다를 수 있다
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담은 본문이나 다른 프로그램이 만들어 넘기는 본문은 보지 못한다.
 """
 import json
@@ -77,6 +78,8 @@ EVALUATIVE = re.compile(r'(맞는|좋은|정확한|타당한|날카로운)\s*(�
 # 규칙을 정의한 파일은 금지 낱말을 담고 있어, 커밋할 때 스테이징한 추가 줄 검사에서 뺀다
 RULE_FILES = ['.claude/hooks/writing_rules.py', '.claude/hooks/test_writing_rules.py']
 MOVES = {'cd', 'pushd', 'popd'}
+# 같은 호출의 뒤 명령에 환경 변수(GIT_INDEX_FILE, GIT_DIR)를 넘길 수 있는 셸 명령
+ENVIRONMENT_CHANGES = {'export', 'declare', 'typeset', 'source', '.'}
 # 커밋 앞에 오면 커밋할 내용(인덱스)을 바꿀 수 있는 git 하위 명령
 INDEX_CHANGES = {'add', 'rm', 'mv', 'stage', 'apply', 'restore', 'reset', 'checkout', 'switch', 'update-index', 'am',
                  'cherry-pick', 'merge', 'revert', 'stash', 'commit', 'pull', 'rebase'}
@@ -115,7 +118,9 @@ def parse_options(args, value_options, text_options=None):
             raise Denied(f'짧은 옵션을 묶은 {arg}는 하위 명령에 따라 뒤에 본문 옵션을 담을 수 있어 막았다. '
                          '옵션을 하나씩 띄어 쓰거나 긴 이름으로 쓴다')
         elif not arg.startswith('--') and arg.startswith('-') and len(arg) > 2 and arg[:2] in value_options:
-            options.setdefault(arg[:2], []).append(arg[2:])
+            # gh는 붙여 쓴 값 앞의 =를 뗀다(-F=b.md). git commit은 떼지 않는다(-m=글)
+            value = arg[2:] if text_options is None else arg[2:].removeprefix('=')
+            options.setdefault(arg[:2], []).append(value)
         elif arg.startswith('-') and arg != '-':
             options.setdefault(arg, []).append(None)
         else:
@@ -309,42 +314,47 @@ def first_command(values):
 
 
 def check_upload_alone(items, commands, writes, paths):
-    """본문 파일을 올리는 호출에는 리다이렉션이 없고, 다른 명령은 그 파일의 test -s와 git push뿐이어야 한다."""
+    """본문 파일을 올리는 호출에는 리다이렉션이 없고, 다른 명령은 그 파일의 test -s뿐이어야 한다."""
     if any(not isinstance(item, Word) and is_redirect(item) for item in items):
         raise Denied('본문 파일을 올리는 명령에 리다이렉션이 있어 막았다. 훅은 실행 전의 파일을 읽으므로, '
                      '파일을 만들거나 바꾸는 명령은 먼저 따로 실행하고 다음 명령에서 올린다')
-    other = other_command(commands, writes, paths)
+    other = other_command(commands, {position for _, _, position, _ in writes}, paths)
     if other:
         raise Denied(f'본문 파일을 올리는 명령과 같은 호출에 다른 명령({" ".join(other[:3])})이 있어 막았다. '
                      '훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행하고 '
                      '다음 명령에서 `test -s <파일> && timeout 30 gh … --body-file <파일>`로 올린다')
 
 
-def other_command(commands, writes, paths):
-    """쓰기 명령, 올릴 파일의 test -s, git push가 아닌 첫 명령의 단어. 없으면 None."""
-    write_positions = {position for _, _, position, _ in writes}
+def other_command(commands, allowed, paths):
+    """allowed 위치의 명령과 올릴 파일의 test -s가 아닌 첫 명령의 단어. 없으면 None."""
     for position, (values, _) in enumerate(commands):
-        if position in write_positions:
+        if position in allowed:
             continue
         if (values[:2] == ['test', '-s'] and len(values) == 3 and values[2] in paths) or \
                 (values[:2] == ['[', '-s'] and values[3:] == [']'] and values[2] in paths):
-            continue
-        if first_command(values) == 'git' and git_global_and_sub(values[1:])[1] == 'push':
             continue
         return values
     return None
 
 
-def check_same_repo(commands, writes, values):
-    """PR 본문을 쓰는 gh가, 훅이 화면 변경을 조회하는 저장소와 같은 곳에서 실행되는지 본다.
-    환경 대입(GH_REPO=…)과 env, 같은 호출의 다른 명령(cd, export, source 등)은 저장소를 바꿀 수 있다."""
-    before = values[:[name(v) for v in values].index('gh')]
-    prefix = next((v for v in before if ASSIGNMENT.match(v) or name(v) == 'env'), None)
+def environment_prefix(values, program):
+    """program 앞의 환경 대입이나 env. 없으면 None."""
+    before = values[:[name(v) for v in values].index(program)]
+    return next((v for v in before if ASSIGNMENT.match(v) or name(v) == 'env'), None)
+
+
+def check_pr_write_alone(commands, position, options):
+    """PR 본문을 쓰는 gh는 올릴 파일의 test -s 말고는 혼자 실행한다. 훅은 실행 전에 이 저장소에서 바뀐 파일을 조회하는데,
+    환경 대입(GH_REPO=…)·cd·export는 저장소를, git push와 --base는 바뀐 파일을 바꿀 수 있다."""
+    values = commands[position][0]
+    prefix = environment_prefix(values, 'gh')
     paths = [v[2] for v, _ in commands if v[:1] in (['test'], ['[']) and len(v) > 2]
-    other = [prefix] if prefix else other_command(commands, writes, paths)
+    other = [prefix] if prefix else other_command(commands, {position}, paths)
     if other:
-        raise Denied(f'PR 본문을 쓰는 명령과 같은 호출에 {" ".join(other[:3])}가 있어, 훅이 보는 저장소와 실제로 고치는 저장소가 '
-                     '다를 수 있다. 저장소 안에서 gh만 따로 실행하고, 다른 저장소는 --repo로 지정한다')
+        raise Denied(f'PR 본문을 쓰는 명령과 같은 호출에 {" ".join(other[:3])}가 있어, 훅이 조회하는 저장소나 바뀐 파일이 '
+                     '실제로 고치는 PR과 다를 수 있다. 다른 명령은 먼저 따로 실행하고, 다른 저장소는 --repo로 지정한다')
+    if values_of(options, '--base', '-B') and 'edit' in options.get('', [])[:2]:
+        raise Denied('PR 본문과 --base를 함께 바꾸면 훅이 이전 기준의 바뀐 파일을 본다. --base를 먼저 따로 바꾼다')
 
 
 def check_write_text(text, args):
@@ -385,6 +395,11 @@ def check(command, cwd):
         if kind == 'commit':
             if moved:
                 raise Denied('cd·pushd·popd가 있는 명령의 커밋은 훅이 다른 저장소의 인덱스를 읽을 수 있어 막았다. 이동은 먼저 따로 실행한다')
+            changed_by = environment_prefix(values, 'git') or next(
+                (first_command(v) for v, _ in commands if first_command(v) in ENVIRONMENT_CHANGES), None)
+            if changed_by:
+                raise Denied(f'커밋하는 명령에 환경을 바꾸는 {changed_by}가 있어, 훅이 보는 인덱스와 커밋할 인덱스가 다를 수 있다. '
+                             'git commit만 따로 실행한다')
             check_commit(args, position, commands)
             options = parse_options(args, COMMIT_VALUE_OPTIONS)
             texts += values_of(options, '-m', '--message')
@@ -407,7 +422,7 @@ def check(command, cwd):
             if not pr_texts and args[1] == 'create':
                 raise Denied('gh pr create는 본문을 --body-file로 넘긴다. 편집기나 --fill로 쓴 본문은 모양을 검사할 수 없다')
             if pr_texts:
-                check_same_repo(commands, writes, values)
+                check_pr_write_alone(commands, position, options)
             if not pr_texts:
                 changed = False
             elif args[1] == 'create':

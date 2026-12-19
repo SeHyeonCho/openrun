@@ -195,6 +195,14 @@ class CommitTest(WritingCase):
     def test_denies_moving_before_commit(self):
         self.assertDenied('cd frontend && git commit -m "fix: 수정"', 'cd')
 
+    def test_denies_environment_that_can_change_the_index(self):
+        for command in ['GIT_INDEX_FILE=/tmp/alt.index git commit -m "docs: 소개"',
+                        'env GIT_DIR=/tmp/other git commit -m "docs: 소개"',
+                        'export GIT_INDEX_FILE=/tmp/alt.index && git commit -m "docs: 소개"',
+                        'source env.sh && git commit -m "docs: 소개"']:
+            with self.subTest(command=command):
+                self.assertDenied(command, '환경')
+
 
 class OptionParsingTest(WritingCase):
     """명령마다 인자를 한 번만 해석하고, 값을 받는 옵션은 그 값을 소비한다."""
@@ -233,6 +241,13 @@ class OptionParsingTest(WritingCase):
         self.assertDenied('timeout 30 gh issue comment 1 -Fbody.md', '띄어')
         self.assertAllowed('timeout 30 gh issue comment 1 -b고쳤다')
 
+    def test_attached_body_option_with_equals_sign(self):
+        # gh는 -F=body.md의 =를 떼고 body.md를 읽는다
+        self.write('body.md', '고쳤다')
+        self.assertAllowed('timeout 30 gh issue comment 1 -F=body.md')
+        self.write('body.md', '#12에서 다룬다')
+        self.assertDenied('timeout 30 gh issue comment 1 -F=body.md', '띄어')
+
     def test_long_boolean_option_keeps_body_checked(self):
         self.write('body.md', '#12에서 다룬다')
         self.assertDenied('timeout 30 gh pr review 1 --request-changes --body-file body.md', '띄어')
@@ -243,18 +258,19 @@ class OptionParsingTest(WritingCase):
 
 
 class BodyFileUploadTest(WritingCase):
-    """본문 파일을 올리는 호출에는 그 파일의 test -s(와 git push)만 둔다. 훅은 실행 전 파일을 읽는다."""
+    """본문 파일을 올리는 호출에는 그 파일의 test -s만 둔다. 훅은 실행 전 파일을 읽는다."""
 
     def test_denies_commands_that_can_change_the_file(self):
         self.write('body.md', '본문')
         for command in ['cp revised.md body.md && test -s body.md && timeout 30 gh issue edit 1 --body-file body.md',
                         'test -s body.md && timeout 30 gh issue edit 1 -F body.md > body.md',
                         'python3 fix.py body.md && timeout 30 gh issue comment 1 --body-file body.md',
-                        'timeout 30 gh issue comment 1 --body-file body.md 2> body.md']:
+                        'timeout 30 gh issue comment 1 --body-file body.md 2> body.md',
+                        'git push && test -s body.md && timeout 30 gh issue edit 1 --body-file body.md']:
             with self.subTest(command=command):
                 self.assertDenied(command, '따로')
 
-    def test_allows_test_and_push_only(self):
+    def test_allows_test_only(self):
         self.write('body.md', '본문')
         self.assertAllowed('test -s body.md && timeout 30 gh issue edit 1 --body-file body.md')
         self.assertAllowed('timeout 30 gh issue comment 1 --body-file body.md')
