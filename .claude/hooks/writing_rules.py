@@ -21,7 +21,8 @@
 - 명령을 해석하지 못하거나, 본문 파일을 읽지 못하거나, 본문을 표준 입력(-)으로 넘김
 - gh 하위 명령 앞의 옵션(gh --repo x pr create)
 - 글이 아닌 값 옵션이 -로 시작하는 단어를 값으로 먹음(gh pr review 1 -r --body-file b.md). 값 옵션 표는 하위 명령을 가리지 않아,
-  그 하위 명령에서 값이 없는 옵션이면 뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름으로 쓴다
+  그 하위 명령에서 값이 없는 옵션이면 뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름으로 쓴다.
+  같은 까닭으로 글이 아닌 짧은 옵션을 묶거나 값을 붙여 쓴 것(-rFb.md, -lbug)도 막는다. 글 옵션은 붙여 써도 된다(-Fb.md)
 - 본문 파일을 올리는 gh 명령과 같은 호출에 리다이렉션이 있거나, 그 파일의 `test -s`·`git push` 밖의 다른 명령이 있음.
   훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행한다
 - cd·pushd·popd 뒤의 상대 경로 본문 파일과 커밋. 훅은 명령을 실행하기 전의 디렉터리에서 읽는다
@@ -29,6 +30,8 @@
 - git 전역 옵션(-C, --git-dir 등) 뒤의 커밋. 어느 저장소의 인덱스인지 정하지 않는다
 - PR 본문인데 화면(frontend/) 변경 여부를 판정하지 못함. gh pr create는 main 이후 지금 브랜치의 변경으로,
   gh pr edit는 고치는 PR의 바뀐 파일(gh pr diff --name-only)로 판정한다
+- PR 본문을 쓰는 gh 앞의 환경 대입(GH_REPO=…)·env, 같은 호출의 다른 명령(올릴 파일의 test -s와 git push는 된다).
+  화면 변경을 조회한 저장소와 실제로 고치는 저장소가 다를 수 있다
 실수 방지 장치이고 보안 경계는 아니다. 변수에 담은 본문이나 다른 프로그램이 만들어 넘기는 본문은 보지 못한다.
 """
 import json
@@ -89,7 +92,8 @@ class Denied(Exception):
 def parse_options(args, value_options, text_options=None):
     """인자를 한 번 읽어 {옵션: [값...]}을 돌려준다. 값을 받는 옵션은 다음 단어(또는 `=` 뒤, 붙여 쓴 짧은 옵션의 나머지)를 소비한다.
     값이 없으면 '-'(표준 입력)로 둔다. `--` 뒤와 옵션이 아닌 단어는 '' 키에 모은다.
-    text_options를 주면, 거기 없는 값 옵션이 -로 시작하는 다음 단어를 값으로 먹을 때 막는다."""
+    text_options를 주면, 거기 없는 값 옵션이 -로 시작하는 다음 단어를 값으로 먹을 때와
+    거기 없는 글자로 시작하는 묶은 짧은 옵션(-rFbody.md)을 막는다."""
     options = {}
     i = 0
     while i < len(args):
@@ -107,6 +111,9 @@ def parse_options(args, value_options, text_options=None):
                              '뒤의 본문을 놓친다. 값이 없는 옵션은 긴 이름(--request-changes, --approve, --prerelease)으로 쓴다')
             options.setdefault(arg, []).append(value)
             i += 1
+        elif text_options is not None and re.match(r'-[^-].', arg) and arg[:2] not in text_options:
+            raise Denied(f'짧은 옵션을 묶은 {arg}는 하위 명령에 따라 뒤에 본문 옵션을 담을 수 있어 막았다. '
+                         '옵션을 하나씩 띄어 쓰거나 긴 이름으로 쓴다')
         elif not arg.startswith('--') and arg.startswith('-') and len(arg) > 2 and arg[:2] in value_options:
             options.setdefault(arg[:2], []).append(arg[2:])
         elif arg.startswith('-') and arg != '-':
@@ -306,6 +313,15 @@ def check_upload_alone(items, commands, writes, paths):
     if any(not isinstance(item, Word) and is_redirect(item) for item in items):
         raise Denied('본문 파일을 올리는 명령에 리다이렉션이 있어 막았다. 훅은 실행 전의 파일을 읽으므로, '
                      '파일을 만들거나 바꾸는 명령은 먼저 따로 실행하고 다음 명령에서 올린다')
+    other = other_command(commands, writes, paths)
+    if other:
+        raise Denied(f'본문 파일을 올리는 명령과 같은 호출에 다른 명령({" ".join(other[:3])})이 있어 막았다. '
+                     '훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행하고 '
+                     '다음 명령에서 `test -s <파일> && timeout 30 gh … --body-file <파일>`로 올린다')
+
+
+def other_command(commands, writes, paths):
+    """쓰기 명령, 올릴 파일의 test -s, git push가 아닌 첫 명령의 단어. 없으면 None."""
     write_positions = {position for _, _, position, _ in writes}
     for position, (values, _) in enumerate(commands):
         if position in write_positions:
@@ -315,9 +331,20 @@ def check_upload_alone(items, commands, writes, paths):
             continue
         if first_command(values) == 'git' and git_global_and_sub(values[1:])[1] == 'push':
             continue
-        raise Denied(f'본문 파일을 올리는 명령과 같은 호출에 다른 명령({" ".join(values[:3])})이 있어 막았다. '
-                     '훅은 실행 전의 파일을 읽으므로, 파일을 만들거나 바꾸는 명령은 먼저 따로 실행하고 '
-                     '다음 명령에서 `test -s <파일> && timeout 30 gh … --body-file <파일>`로 올린다')
+        return values
+    return None
+
+
+def check_same_repo(commands, writes, values):
+    """PR 본문을 쓰는 gh가, 훅이 화면 변경을 조회하는 저장소와 같은 곳에서 실행되는지 본다.
+    환경 대입(GH_REPO=…)과 env, 같은 호출의 다른 명령(cd, export, source 등)은 저장소를 바꿀 수 있다."""
+    before = values[:[name(v) for v in values].index('gh')]
+    prefix = next((v for v in before if ASSIGNMENT.match(v) or name(v) == 'env'), None)
+    paths = [v[2] for v, _ in commands if v[:1] in (['test'], ['[']) and len(v) > 2]
+    other = [prefix] if prefix else other_command(commands, writes, paths)
+    if other:
+        raise Denied(f'PR 본문을 쓰는 명령과 같은 호출에 {" ".join(other[:3])}가 있어, 훅이 보는 저장소와 실제로 고치는 저장소가 '
+                     '다를 수 있다. 저장소 안에서 gh만 따로 실행하고, 다른 저장소는 --repo로 지정한다')
 
 
 def check_write_text(text, args):
@@ -379,6 +406,8 @@ def check(command, cwd):
             pr_texts = bodies + files
             if not pr_texts and args[1] == 'create':
                 raise Denied('gh pr create는 본문을 --body-file로 넘긴다. 편집기나 --fill로 쓴 본문은 모양을 검사할 수 없다')
+            if pr_texts:
+                check_same_repo(commands, writes, values)
             if not pr_texts:
                 changed = False
             elif args[1] == 'create':

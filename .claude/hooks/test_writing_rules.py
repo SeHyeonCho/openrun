@@ -218,6 +218,21 @@ class OptionParsingTest(WritingCase):
             with self.subTest(command=command):
                 self.assertDenied(command, '긴 이름')
 
+    def test_denies_grouped_short_options(self):
+        # 붙여 쓴 짧은 옵션은 값인지, 값이 없는 옵션을 묶은 것인지 하위 명령마다 다르다. gh는 -rFbody.md를 -r과 -F body.md로 읽는다
+        self.write('body.md', '#12에서 다룬다')
+        for command in ['timeout 30 gh pr review 1 -rFbody.md',
+                        'timeout 30 gh pr review 1 -rF body.md',
+                        'timeout 30 gh pr review 1 -cFbody.md',
+                        'timeout 30 gh issue edit 1 -lbug --body "고쳤다"']:
+            with self.subTest(command=command):
+                self.assertDenied(command, '묶은')
+
+    def test_attached_body_option_is_checked(self):
+        self.write('body.md', '#12에서 다룬다')
+        self.assertDenied('timeout 30 gh issue comment 1 -Fbody.md', '띄어')
+        self.assertAllowed('timeout 30 gh issue comment 1 -b고쳤다')
+
     def test_long_boolean_option_keeps_body_checked(self):
         self.write('body.md', '#12에서 다룬다')
         self.assertDenied('timeout 30 gh pr review 1 --request-changes --body-file body.md', '띄어')

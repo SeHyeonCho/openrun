@@ -5,6 +5,7 @@ testdata/의 본문은 이미 머지한 PR(#94, #96, #100, #102)의 본문 그�
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -184,6 +185,21 @@ class HookTest(unittest.TestCase):
         result = self.run_hook(f'test -s {body} && timeout 30 gh pr edit 7 --body-file {body}')
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('조회하지 못해', result.stderr)
+
+    def test_body_edit_denied_when_repo_may_differ(self):
+        # 환경 대입이나 이동이 있으면 바뀐 파일을 조회하는 저장소와 실제로 고치는 저장소가 다를 수 있다
+        text = shlex.quote(merged_body(100))
+        edit = f'timeout 30 gh pr edit 7 --body {text}'
+        self.assertEqual(self.run_hook(edit).returncode, 0)
+        for command in [f'GH_REPO=o/b {edit}',
+                        f'env GH_REPO=o/b {edit}',
+                        f'export GH_REPO=o/b && {edit}',
+                        f'cd /tmp && {edit}',
+                        f'source env.sh; {edit}']:
+            with self.subTest(command=command[:30]):
+                result = self.run_hook(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('저장소', result.stderr)
 
     def body_file(self, text):
         with open(os.path.join(self.dir, 'b.md'), 'w', encoding='utf-8') as f:
