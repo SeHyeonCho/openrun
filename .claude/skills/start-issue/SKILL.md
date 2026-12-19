@@ -13,7 +13,7 @@ allowed-tools: Bash(gh issue view *) Bash(git status *) Bash(git fetch *) Bash(g
 
 ## 이슈
 
-!`gh issue view $issue || echo "이슈를 조회하지 못했다. 번호 없이 실행했다면 /start-issue <이슈 번호>로 다시 실행한다"`
+!`timeout 30 gh issue view $issue || echo "이슈를 조회하지 못했다. 번호 없이 실행했다면 /start-issue <이슈 번호>로 다시 실행한다"`
 
 ## 작업 트리
 
