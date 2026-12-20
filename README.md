@@ -87,7 +87,7 @@ VITE_API_MOCK=false npm run dev   # http://localhost:5173, 위 서버에 붙는�
 - 구매자 화면은 `npm run dev`만 쓰면 서버 없이 목 API로 뜬다. Node 버전과 목 API 시나리오는 [frontend/README.md](frontend/README.md)에 있다.
 - 테스트: `./gradlew test`는 Testcontainers로 MySQL을 띄우므로 Docker만 켜져 있으면 되고 `.env`는 필요 없다. 화면 테스트는 `frontend/`에서 `npm test`.
 - 종료: `docker compose down`
-- Git 훅 활성화: 클론한 뒤 `git config core.hooksPath .githooks`를 한 번 실행한다. 커밋 메시지 형식과 브랜치 이름을 검사한다.
+- Git 훅 활성화: 클론한 뒤 `git config core.hooksPath .githooks`를 한 번 실행한다. 커밋 메시지 형식과 브랜치 이름을 검사하고, 화면 파일(`frontend/`)이 든 커밋은 타입 검사(`tsc --noEmit`)를 통과해야 커밋된다.
 
 ## 📚 문서
 

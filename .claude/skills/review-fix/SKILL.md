@@ -9,13 +9,13 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 
 ## 현재 PR
 
-!`gh pr view --json number,title,url --jq '"#\(.number) \(.title)\n\(.url)"' || echo "현재 브랜치에 열린 PR이 없다"`
+!`timeout 30 gh pr view --json number,title,url --jq '"#\(.number) \(.title)\n\(.url)"' || echo "현재 PR을 조회하지 못했다(열린 PR이 없거나 조회가 시간 초과로 끊겼다). 다시 실행하거나 PR 번호로 조회한다"`
 
 ## 절차
 
 1. 해결되지 않은 리뷰 스레드를 가져온다. `<번호>`는 위 PR 번호다.
    ```
-   gh api graphql -F owner='{owner}' -F name='{repo}' -F number=<번호> -f query='
+   timeout 60 gh api graphql -F owner='{owner}' -F name='{repo}' -F number=<번호> -f query='
      query($owner: String!, $name: String!, $number: Int!) {
        repository(owner: $owner, name: $name) {
          pullRequest(number: $number) {
@@ -35,7 +35,7 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
    ```
    - `isResolved`가 false이고, 첫 댓글 작성자 login이 `coderabbitai`로 시작하는 스레드만 본다
    - CodeRabbit은 diff 범위 밖 지적과 사소한 지적(Nitpick)을 리뷰 본문에 접어서 넣는다. 최신 리뷰 본문도 확인한다:
-     `gh api 'repos/{owner}/{repo}/pulls/<번호>/reviews?per_page=100' --jq '[.[] | select(.user.login | startswith("coderabbitai"))] | last | .body'`
+     `timeout 30 gh api 'repos/{owner}/{repo}/pulls/<번호>/reviews?per_page=100' --jq '[.[] | select(.user.login | startswith("coderabbitai"))] | last | .body'`
 2. 항목마다 반영, 보류, 반박 중 하나로 판단한다.
    - 동시성·정합성 지적을 가장 먼저 본다. 재현 테스트로 지적이 맞는지 확인할 수 있으면 확인한 뒤 판단한다
    - CLAUDE.md 원칙과 충돌하는 제안은 반영하지 않는다. 예: 외부 I/O를 트랜잭션 안으로 넣는 제안, 동시성 테스트 없이 락 범위를 바꾸는 제안, 엔티티에 `@Setter`를 추가하는 제안
@@ -53,13 +53,14 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 6. 승인을 받고 push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
    - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라 PR의 CodeRabbit 체크 상태(`gh pr checks`)와 새 리뷰의 커밋 해시가 PR 마지막 커밋과 같은지로 판단한다
 7. 모든 스레드에 답글을 단다. 답글 초안을 보여주고 승인을 받은 뒤 단다. 말투는 CLAUDE.md의 CodeRabbit 답글 규칙(반말, 이유를 앞에, 평가로 시작하지 않음)을 따른다:
-   `gh api -X POST 'repos/{owner}/{repo}/pulls/<번호>/comments/<databaseId>/replies' -f body='<답글>'`
+   `timeout 30 gh api -X POST 'repos/{owner}/{repo}/pulls/<번호>/comments/<databaseId>/replies' -f body='<답글>'`
    - 반영한 스레드에는 무엇을 고쳤는지 커밋 해시와 함께 쓴다
    - 반박·보류한 스레드에는 이유를 쓴다. 보류 항목은 `/new-issue`로 이슈를 만들자고 제안한다
    - 스레드는 직접 해결 처리하지 않는다. CodeRabbit이 답글과 새 커밋을 확인해 해결한다
 8. 반영하지 않은 주요 지적과 그 이유를 PR 본문의 `💭 결정 · 고민 사항`에 추가할지 묻는다.
-9. PR 본문의 `🧪 테스트 증명`에 PR 마지막 커밋의 `build` 성공 링크가 없으면, 빌드 출력 블록 바로 아래에 ``- CI: [`<짧은 해시>`의 `build` 성공 실행](<실행 URL>)``로 덧붙일지 묻는다. 본문은 로컬에 남은 초안이 아니라 `gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 아래 명령이 아무것도 출력하지 않으면 성공한 실행이 아직 없는 것이다:
-   `gh run list --workflow build.yml --commit "$(gh pr view <번호> --json headRefOid --jq .headRefOid)" --status success --limit 1 --json url --jq '.[].url'`
+9. PR 본문의 `🧪 테스트 증명`에 PR 마지막 커밋의 `build` 성공 링크가 없으면, 빌드 출력 블록 바로 아래에 ``- CI: [`<짧은 해시>`의 `build` 성공 실행](<실행 URL>)``로 덧붙일지 묻는다. 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게). 아래 명령이 성공하고 아무것도 출력하지 않으면 성공한 실행이 아직 없는 것이다. 명령이 실패하면(PR 마지막 커밋 해시를 받지 못함) 판단하지 말고 다시 실행한다:
+   `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh run list --workflow build.yml --commit "$head" --status success --limit 1 --json url --jq '.[].url'`
+   - 리뷰 반영으로 PR이 `frontend/`를 처음 바꾸게 됐으면 링크만 덧붙이지 않는다. PR 본문 검사는 그 PR의 바뀐 파일로 화면 결과를 요구하므로(`.claude/hooks/writing_rules.py`), `scripts/verify-pr.sh`를 PR 마지막 커밋에서 다시 실행해 빌드 출력 블록에 화면 테스트·빌드 결과를 넣은 뒤 올린다
 10. CodeRabbit이 승인한 뒤에도 마지막 리뷰 본문과 사전 병합 체크를 확인한다. 바뀌지 않은 줄에 대한 지적(Outside diff range comments)과 사전 병합 체크 경고는 스레드가 없어 승인을 막지 않는다. 남아 있으면 1~3번처럼 판단 표로 보여준다.
 
 ## CodeRabbit이 예상과 다르게 동작할 때
@@ -67,5 +68,5 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 - 답글에 동의하고도 스레드를 해결하지 않으면, 직접 해결하지 않고 그 스레드에 `@coderabbitai`로 다시 확인해 달라는 답글을 달지 묻는다
 - `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크는 `warning` 모드라 실패해도 승인을 막지 않는다
 - 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`는 쓰지 않는다
-- 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤 요청 댓글과 CodeRabbit의 "Action performed" 답을 GitHub에서 숨긴다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
+- 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤(체크 완료, 새 리뷰가 그 커밋) 묻지 않고 요청 댓글과 CodeRabbit의 "Action performed"·"Action not completed" 답을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
 - 커밋 상태가 `Review rate limited`이면 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다
