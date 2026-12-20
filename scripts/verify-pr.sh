@@ -103,10 +103,10 @@ trap cleanup EXIT
 
 docker compose ps --services --status running | grep -qx mysql \
     || fail "MySQL(Compose mysql 서비스)이 꺼져 있습니다. 켠 뒤 다시 실행하세요."
-command -v lsof >/dev/null || fail "lsof가 없어 포트 $PORT 이 비었는지 확인할 수 없습니다."
-if lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-    fail "포트 $PORT 을 다른 프로세스가 쓰고 있습니다. 다른 세션의 앱일 수 있어 끄지 않고 멈춥니다."
-fi
+# lsof는 포트가 비었을 때도, 조회에 실패했을 때도 1로 끝난다. 실패하면(lsof가 없을 때 포함) 오류 메시지가 남으므로 그것으로 가른다
+listeners=$(lsof -w -ti "tcp:$PORT" -sTCP:LISTEN 2> "$logs/lsof.err") || true
+[ ! -s "$logs/lsof.err" ] || fail "포트 $PORT 이 비었는지 확인하지 못했습니다: $logs/lsof.err"
+[ -z "$listeners" ] || fail "포트 $PORT 을 다른 프로세스가 쓰고 있습니다. 다른 세션의 앱일 수 있어 끄지 않고 멈춥니다."
 
 set -m
 ./gradlew bootRun --args='--spring.profiles.active=local' > "$logs/bootrun.log" 2>&1 &
