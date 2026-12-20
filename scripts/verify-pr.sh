@@ -88,6 +88,7 @@ if ! $lock_held; then
     mkdir "$LOCK" 2>/dev/null || fail "$LOCK 이 이미 있습니다. 다른 세션이 확인 중이거나 이전 확인이 비정상 종료된 것이라 지우지 않고 멈춥니다."
 fi
 app=""
+port_free=true
 cleanup() {
     if [ -n "$app" ]; then
         # set -m으로 띄워 앱은 자기 프로세스 그룹을 가진다. 그 그룹만 끈다
@@ -95,7 +96,11 @@ cleanup() {
         for _ in $(seq 1 30); do kill -0 -- "-$app" 2>/dev/null || break; sleep 1; done
         kill -KILL -- "-$app" 2>/dev/null || true
         # 앱은 Gradle 데몬이 띄워 이 그룹보다 늦게 꺼질 수 있다. 잠금을 풀기 전에 포트가 빌 때까지 기다린다
-        for _ in $(seq 1 30); do lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 1; done
+        port_free=false
+        for _ in $(seq 1 30); do
+            lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1 || { port_free=true; break; }
+            sleep 1
+        done
     fi
     if ! $lock_held; then
         rmdir "$LOCK" 2>/dev/null || true
@@ -171,6 +176,7 @@ done
 cleanup
 app=""
 trap - EXIT
+$port_free || fail "앱을 끈 뒤 30초가 지나도 포트 $PORT 이 비지 않아 기록을 남기지 않습니다. 다른 세션의 앱일 수 있어 끄지 않습니다. 확인: lsof -nP -iTCP:$PORT -sTCP:LISTEN"
 
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ] \
     || fail "검증하는 동안 커밋이나 작업 트리가 바뀌었습니다. 다시 실행하세요."
