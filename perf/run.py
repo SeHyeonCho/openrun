@@ -45,8 +45,10 @@ GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
 WARMUP_SECONDS = 60
 AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
-STRATEGY = 'current'
-STRATEGY_LABEL = {'RESERVED': '좌석 ID 순 FOR UPDATE', 'GENERAL': 'FOR UPDATE SKIP LOCKED'}
+# 지정석 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved의 값): (결과 파일 이름 끝, 결과 요약 제목)
+SEAT_LOCKS = {'for-update': ('current', '좌석 ID 순 FOR UPDATE')}
+DEFAULT_SEAT_LOCK = 'for-update'
+GENERAL_STRATEGY = ('current', 'FOR UPDATE SKIP LOCKED')
 SHUTDOWN_LIMIT_SECONDS = 60
 JAVA_MAJOR = 21
 JVM_OPTIONS = []
@@ -187,6 +189,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scenario', choices=PRESETS.keys(), required=True)
     parser.add_argument('--seat-type', choices=['RESERVED', 'GENERAL'], required=True)
+    parser.add_argument('--seat-lock', choices=SEAT_LOCKS.keys(), default=DEFAULT_SEAT_LOCK,
+                        help='지정석 선점의 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved). 자유석 측정에는 쓰지 않는다')
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--r', type=float)
     parser.add_argument('--w', type=int)
@@ -262,7 +266,8 @@ def run_once(args, preset, jar, label, n):
     sessions = round(preset['seats'] * preset['r'] * preset['b'])
     if preset.get('buyers_override'):
         sessions = max(buyers, round(buyers * preset['b']))
-    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'commit': git_head(), 'branch': git_branch(),
+    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'seat_lock': args.seat_lock,
+           'commit': git_head(), 'branch': git_branch(),
            'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
            'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
@@ -272,7 +277,7 @@ def run_once(args, preset, jar, label, n):
     # 앱과 k6는 띄우는 순간 이 목록에 담겨, 그 뒤 어디서 예외·중단이 나도 finally가 끈다
     children = {}
     try:
-        app = start_app(children, jar, run_dir, args.management_address, token)
+        app = start_app(children, jar, run_dir, args.management_address, token, args.seat_lock)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
@@ -480,7 +485,7 @@ def k6_environment(token):
     return env
 
 
-def start_app(children, jar, run_dir, management_address, token):
+def start_app(children, jar, run_dir, management_address, token, seat_lock=DEFAULT_SEAT_LOCK):
     """앱을 띄워 정리 목록에 담고 준비될 때까지 기다린다. 준비 확인이 어떤 예외나 중단으로 끝나도 앱은 이미 목록에 있어
     run_once의 정리가 끈다."""
     with open(os.path.join(run_dir, 'app.log'), 'w') as log:
@@ -490,7 +495,8 @@ def start_app(children, jar, run_dir, management_address, token):
                      f'--server.tomcat.threads.max={TOMCAT_THREADS}', f'--server.address={APP_ADDRESS}',
                      f'--spring.datasource.hikari.connection-timeout={CONNECTION_TIMEOUT_MS}',
                      f'--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_SECONDS}',
-                     f'--management.server.address={management_address}'], cwd=ROOT,
+                     f'--management.server.address={management_address}',
+                     f'--openrun.seat-lock.reserved={seat_lock}'], cwd=ROOT,
                     stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
     return wait_until_ready(app, run_dir)
 
@@ -1039,10 +1045,23 @@ def known(value, suffix=''):
     return UNKNOWN if value is None else f'{value}{suffix}'
 
 
+def strategy_of(seat_type, runs):
+    """(결과 파일 이름 끝, 제목). 자유석은 바꿔 끼우지 않는다. 좌석 잠금을 기록하지 않은 예전 반복은 지금 방식이다."""
+    if seat_type == 'GENERAL':
+        return GENERAL_STRATEGY
+    return SEAT_LOCKS[runs[0].get('seat_lock', DEFAULT_SEAT_LOCK)]
+
+
+def strategy_title(seat_type, runs):
+    if seat_type == 'GENERAL':
+        return GENERAL_STRATEGY[1]
+    return f'{strategy_of(seat_type, runs)[1]}({runs[0].get("seat_lock", DEFAULT_SEAT_LOCK)})'
+
+
 def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
-    base = f'{date}-{label}-{args.seat_type.lower()}-{STRATEGY}'
+    base = f'{date}-{label}-{args.seat_type.lower()}-{strategy_of(args.seat_type, runs)[0]}'
     text = render_markdown(args, preset, label, runs, env)
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
         f.write(text)
@@ -1053,7 +1072,7 @@ def render_markdown(args, preset, label, runs, env):
     valid = [run for run in runs if run['verdict'] != 'invalid' and run.get('metrics')]
     core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
                    if env['performance_cores'] and env['efficiency_cores'] else '')
-    lines = [f'# {label} · {args.seat_type} · {STRATEGY_LABEL[args.seat_type]}', '',
+    lines = [f'# {label} · {args.seat_type} · {strategy_title(args.seat_type, runs)}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',

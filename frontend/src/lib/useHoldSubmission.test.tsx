@@ -116,7 +116,7 @@ describe('선점 요청 훅', () => {
         act(() => result.current.hold.submit(BODY));
 
         await waitFor(() => expect(redirectTo).toHaveBeenCalledWith(KAKAO_LOGIN_PATH));
-        expect(result.current.hold.phase.kind).toBe('idle');
+        await waitFor(() => expect(result.current.hold.phase.kind).toBe('idle'));
         expect(holdKeys()).toHaveLength(1);
         expect(findHoldRequest(BUYER, SHOWTIME)?.key).toBe(holdKeys()[0]);
     });
@@ -128,7 +128,7 @@ describe('선점 요청 훅', () => {
         act(() => result.current.hold.submit(BODY));
 
         expect(await screen.findByText('아직 티켓 오픈 전이에요. 잠시 뒤 다시 시도할게요.')).toBeTruthy();
-        expect(result.current.hold.phase.kind).toBe('waitingOpen');
+        await waitFor(() => expect(result.current.hold.phase.kind).toBe('waitingOpen'));
         await waitFor(() => expect(result.current.location.pathname).toBe(`/orders/${TOKEN}`), { timeout: 4_000 });
         expect(holdKeys()).toHaveLength(2);
         expect(holdKeys()[1]).not.toBe(holdKeys()[0]);
@@ -152,7 +152,7 @@ describe('선점 요청 훅', () => {
         act(() => result.current.hold.submit(BODY));
 
         await waitFor(() => expect(refreshAvailability).toHaveBeenCalledTimes(1));
-        expect(result.current.hold.phase.kind).toBe('idle');
+        await waitFor(() => expect(result.current.hold.phase.kind).toBe('idle'));
         expect(findHoldRequest(BUYER, SHOWTIME)).toBeNull();
     });
 });
