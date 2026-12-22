@@ -27,6 +27,8 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -100,9 +102,10 @@ class ResourceWaitTimeoutApiTest {
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'AVAILABLE' AND id = " + seat.getId())).isOne();
     }
 
-    @Test
-    @DisplayName("다른 트랜잭션이 구매자 잠금을 쥔 동안 확정하면 잠금 대기 상한 안에 503으로 끝나고 주문과 좌석을 바꾸지 않는다")
-    void confirmWaitingForBuyerLockFailsFast() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"confirm", "cancel"})
+    @DisplayName("다른 트랜잭션이 구매자 잠금을 쥔 동안 확정하거나 취소하면 잠금 대기 상한 안에 503으로 끝나고 주문과 좌석을 바꾸지 않는다")
+    void confirmOrCancelWaitingForBuyerLockFailsFast(String action) throws Exception {
         Showtime showtime = reservedShowtime();
         Seat seat = seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
         Long buyerId = 1L;
@@ -112,7 +115,7 @@ class ResourceWaitTimeoutApiTest {
         Timed timed;
         try (Connection other = lockRows("SELECT showtime_id FROM showtime_buyer WHERE showtime_id = ? FOR UPDATE",
                 showtime.getId())) {
-            timed = timed(post("/api/orders/{token}/confirm", token).with(loginAs(buyerId)).with(csrf()));
+            timed = timed(post("/api/orders/{token}/{action}", token, action).with(loginAs(buyerId)).with(csrf()));
             other.rollback();
         }
 
