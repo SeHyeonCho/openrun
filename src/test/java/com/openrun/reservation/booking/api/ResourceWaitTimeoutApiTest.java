@@ -22,7 +22,9 @@ import java.sql.PreparedStatement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -46,6 +48,8 @@ class ResourceWaitTimeoutApiTest {
 
     private static final Duration CLIENT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration LOCK_WAIT = Duration.ofSeconds(2);
+    private static final List<String> BOOKING_TABLES = List.of("hold_request", "showtime_buyer", "seat", "orders",
+            "order_seat", "showtime_entry_sequence", "order_entry_number");
 
     @Autowired
     private MockMvc mockMvc;
@@ -104,13 +108,14 @@ class ResourceWaitTimeoutApiTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"confirm", "cancel"})
-    @DisplayName("다른 트랜잭션이 구매자 잠금을 쥔 동안 확정하거나 취소하면 잠금 대기 상한 안에 503으로 끝나고 주문과 좌석을 바꾸지 않는다")
+    @DisplayName("다른 트랜잭션이 구매자 잠금을 쥔 동안 확정하거나 취소하면 잠금 대기 상한 안에 503으로 끝나고 주문·주문좌석·좌석·선점 요청 기록을 바꾸지 않는다")
     void confirmOrCancelWaitingForBuyerLockFailsFast(String action) throws Exception {
         Showtime showtime = reservedShowtime();
         Seat seat = seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
         Long buyerId = 1L;
         String token = holdService.hold(buyerId, UUID.randomUUID(),
                 new CreateOrderRequest(showtime.getId(), List.of(seat.getId()), null, "밤산책")).token();
+        Map<String, List<Map<String, Object>>> before = bookingRows();
 
         Timed timed;
         try (Connection other = lockRows("SELECT showtime_id FROM showtime_buyer WHERE showtime_id = ? FOR UPDATE",
@@ -122,6 +127,7 @@ class ResourceWaitTimeoutApiTest {
         expectServiceUnavailableWithinLockWait(timed);
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isOne();
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD' AND id = " + seat.getId())).isOne();
+        assertThat(bookingRows()).isEqualTo(before);
     }
 
     private void expectServiceUnavailableWithinLockWait(Timed timed) throws Exception {
@@ -153,6 +159,11 @@ class ResourceWaitTimeoutApiTest {
         Instant startsAt = now.plus(Duration.ofDays(7));
         return showtimeRepository.save(Showtime.create(performance, SeatType.RESERVED,
                 startsAt, startsAt.plus(Duration.ofHours(2)), now.minus(Duration.ofHours(1)), 10, 4));
+    }
+
+    private Map<String, List<Map<String, Object>>> bookingRows() {
+        return BOOKING_TABLES.stream().collect(Collectors.toMap(table -> table,
+                table -> jdbcTemplate.queryForList("SELECT * FROM " + table + " ORDER BY 1, 2")));
     }
 
     private int count(String sql) {
