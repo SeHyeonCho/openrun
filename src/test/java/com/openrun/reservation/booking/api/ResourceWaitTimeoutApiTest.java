@@ -10,6 +10,7 @@ import com.openrun.reservation.DatabaseCleaner;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.application.CreateOrderRequest;
 import com.openrun.reservation.booking.application.HoldService;
+import com.openrun.reservation.booking.application.OrderService;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
 import com.openrun.reservation.booking.domain.Seat;
@@ -75,6 +76,9 @@ class ResourceWaitTimeoutApiTest {
     @Autowired
     private HoldService holdService;
 
+    @Autowired
+    private OrderService orderService;
+
     @AfterEach
     void cleanUp() {
         databaseCleaner.clean();
@@ -83,7 +87,7 @@ class ResourceWaitTimeoutApiTest {
     @Test
     @DisplayName("다른 트랜잭션이 좌석을 잠근 동안 선점하면 잠금 대기 상한 안에 503으로 끝나고 주문·좌석·선점 요청 기록을 남기지 않는다")
     void holdWaitingForSeatLockFailsFast() throws Exception {
-        Showtime showtime = reservedShowtime();
+        Showtime showtime = createShowtime(SeatType.RESERVED);
         Seat seat = seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
         Long buyerId = 1L;
 
@@ -110,7 +114,7 @@ class ResourceWaitTimeoutApiTest {
     @ValueSource(strings = {"confirm", "cancel"})
     @DisplayName("다른 트랜잭션이 구매자 잠금을 쥔 동안 확정하거나 취소하면 잠금 대기 상한 안에 503으로 끝나고 주문·주문좌석·좌석·선점 요청 기록을 바꾸지 않는다")
     void confirmOrCancelWaitingForBuyerLockFailsFast(String action) throws Exception {
-        Showtime showtime = reservedShowtime();
+        Showtime showtime = createShowtime(SeatType.RESERVED);
         Seat seat = seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
         Long buyerId = 1L;
         String token = holdService.hold(buyerId, UUID.randomUUID(),
@@ -128,6 +132,34 @@ class ResourceWaitTimeoutApiTest {
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isOne();
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD' AND id = " + seat.getId())).isOne();
         assertThat(bookingRows()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("다른 트랜잭션이 회차 순번을 잠근 동안 자유석 주문을 확정하면 잠금 대기 상한 안에 503으로 끝나고 주문은 선점 상태로 남으며 입장번호를 배정하지 않는다")
+    void generalConfirmWaitingForEntrySequenceFailsFast() throws Exception {
+        Showtime showtime = createShowtime(SeatType.GENERAL);
+        seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "1"));
+        seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "2"));
+        orderService.confirm(2L, holdOneGeneralSeat(2L, showtime));
+        Long buyerId = 1L;
+        String token = holdOneGeneralSeat(buyerId, showtime);
+        Map<String, List<Map<String, Object>>> before = bookingRows();
+
+        Timed timed;
+        try (Connection other = lockRows(
+                "SELECT showtime_id FROM showtime_entry_sequence WHERE showtime_id = ? FOR UPDATE", showtime.getId())) {
+            timed = timed(post("/api/orders/{token}/confirm", token).with(loginAs(buyerId)).with(csrf()));
+            other.rollback();
+        }
+
+        expectServiceUnavailableWithinLockWait(timed);
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD' AND buyer_id = " + buyerId)).isOne();
+        assertThat(bookingRows()).isEqualTo(before);
+    }
+
+    private String holdOneGeneralSeat(Long buyerId, Showtime showtime) {
+        return holdService.hold(buyerId, UUID.randomUUID(),
+                new CreateOrderRequest(showtime.getId(), null, 1, "밤산책")).token();
     }
 
     private void expectServiceUnavailableWithinLockWait(Timed timed) throws Exception {
@@ -153,11 +185,11 @@ class ResourceWaitTimeoutApiTest {
         return new Timed(response, Duration.ofNanos(System.nanoTime() - started));
     }
 
-    private Showtime reservedShowtime() {
+    private Showtime createShowtime(SeatType seatType) {
         Performance performance = performanceRepository.save(Performance.create("대기 상한 테스트 공연", "테스트 공연장"));
         Instant now = Instant.now();
         Instant startsAt = now.plus(Duration.ofDays(7));
-        return showtimeRepository.save(Showtime.create(performance, SeatType.RESERVED,
+        return showtimeRepository.save(Showtime.create(performance, seatType,
                 startsAt, startsAt.plus(Duration.ofHours(2)), now.minus(Duration.ofHours(1)), 10, 4));
     }
 
