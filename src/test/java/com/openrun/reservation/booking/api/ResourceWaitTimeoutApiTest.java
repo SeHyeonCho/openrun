@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import com.jayway.jsonpath.JsonPath;
 import com.openrun.reservation.DatabaseCleaner;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.application.CreateOrderRequest;
@@ -25,6 +26,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -41,6 +47,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.RequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
@@ -79,6 +86,9 @@ class ResourceWaitTimeoutApiTest {
     @Autowired
     private OrderService orderService;
 
+    @Autowired
+    private TransactionTemplate transactionTemplate;
+
     @AfterEach
     void cleanUp() {
         databaseCleaner.clean();
@@ -93,13 +103,7 @@ class ResourceWaitTimeoutApiTest {
 
         Timed timed;
         try (Connection other = lockRows("SELECT id FROM seat WHERE id = ? FOR UPDATE", seat.getId())) {
-            timed = timed(post("/api/orders").with(loginAs(buyerId)).with(csrf())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .header("Idempotency-Key", UUID.randomUUID().toString())
-                    .header("Expected-Buyer-Id", publicIdOf(buyerId))
-                    .content("""
-                            {"showtimeId": %d, "seatIds": [%d], "buyerName": "밤산책"}
-                            """.formatted(showtime.getId(), seat.getId())));
+            timed = timed(holdRequest(buyerId, UUID.randomUUID(), showtime, seat));
             other.rollback();
         }
 
@@ -108,6 +112,49 @@ class ResourceWaitTimeoutApiTest {
         assertThat(count("SELECT COUNT(*) FROM order_seat")).isZero();
         assertThat(count("SELECT COUNT(*) FROM hold_request")).isZero();
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'AVAILABLE' AND id = " + seat.getId())).isOne();
+    }
+
+    @Test
+    @DisplayName("첫 선점이 끝나기 전에 같은 식별자로 다시 보낸 요청은 503으로 끝나고 아무것도 남기지 않으며, 첫 선점이 끝난 뒤 다시 보내면 처음 주문을 돌려준다")
+    void resendDuringFirstHoldFailsFastAndLaterReplaysFirstOrder() throws Exception {
+        Showtime showtime = createShowtime(SeatType.RESERVED);
+        Seat seat = seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A1"));
+        Long buyerId = 1L;
+        UUID key = UUID.randomUUID();
+        RequestBuilder resend = holdRequest(buyerId, key, showtime, seat);
+        Map<String, List<Map<String, Object>>> beforeFirstHold = bookingRows();
+
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        String token;
+        try {
+            Future<String> firstHold = executor.submit(() -> transactionTemplate.execute(status -> {
+                String heldToken = holdService.hold(buyerId, key,
+                        new CreateOrderRequest(showtime.getId(), List.of(seat.getId()), null, "밤산책")).token();
+                held.countDown();
+                awaitQuietly(finish);
+                return heldToken;
+            }));
+            assertThat(held.await(10, TimeUnit.SECONDS)).isTrue();
+
+            expectServiceUnavailableWithinLockWait(timed(resend));
+            assertThat(bookingRows()).isEqualTo(beforeFirstHold);
+
+            finish.countDown();
+            token = firstHold.get(10, TimeUnit.SECONDS);
+        } finally {
+            finish.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+
+        Map<String, List<Map<String, Object>>> afterFirstHold = bookingRows();
+        MockHttpServletResponse replayed = mockMvc.perform(resend).andReturn().getResponse();
+        assertThat(replayed.getStatus()).isEqualTo(201);
+        assertThat(JsonPath.<String>read(replayed.getContentAsString(), "$.token")).isEqualTo(token);
+        assertThat(count("SELECT COUNT(*) FROM orders")).isOne();
+        assertThat(bookingRows()).isEqualTo(afterFirstHold);
     }
 
     @ParameterizedTest
@@ -157,6 +204,16 @@ class ResourceWaitTimeoutApiTest {
         assertThat(bookingRows()).isEqualTo(before);
     }
 
+    private RequestBuilder holdRequest(Long buyerId, UUID key, Showtime showtime, Seat seat) {
+        return post("/api/orders").with(loginAs(buyerId)).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Idempotency-Key", key.toString())
+                .header("Expected-Buyer-Id", publicIdOf(buyerId))
+                .content("""
+                        {"showtimeId": %d, "seatIds": [%d], "buyerName": "밤산책"}
+                        """.formatted(showtime.getId(), seat.getId()));
+    }
+
     private String holdOneGeneralSeat(Long buyerId, Showtime showtime) {
         return holdService.hold(buyerId, UUID.randomUUID(),
                 new CreateOrderRequest(showtime.getId(), null, 1, "밤산책")).token();
@@ -177,6 +234,15 @@ class ResourceWaitTimeoutApiTest {
             statement.executeQuery().close();
         }
         return connection;
+    }
+
+    private void awaitQuietly(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(30, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     private Timed timed(RequestBuilder request) throws Exception {
