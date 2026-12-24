@@ -10,6 +10,11 @@ spring:
     deserialization:
       accept-float-as-int: false
 
+  datasource:
+    hikari:
+      connection-timeout: 2000
+      connection-init-sql: SET SESSION innodb_lock_wait_timeout = 2
+
   jpa:
     open-in-view: false
     properties:

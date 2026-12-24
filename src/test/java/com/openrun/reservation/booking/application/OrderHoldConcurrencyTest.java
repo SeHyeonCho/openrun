@@ -167,29 +167,33 @@ abstract class OrderHoldConcurrencyTest {
 
     private List<Outcome> runConcurrently(int threads, IntFunction<HoldAttempt> attemptFor) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(threads);
-        CountDownLatch ready = new CountDownLatch(threads);
-        CountDownLatch start = new CountDownLatch(1);
-        List<Future<Outcome>> futures = new ArrayList<>();
-        for (int i = 0; i < threads; i++) {
-            HoldAttempt attempt = attemptFor.apply(i);
-            futures.add(executor.submit(() -> {
-                ready.countDown();
-                start.await();
-                try {
-                    holdService.hold(attempt.buyerId(), UUID.randomUUID(), attempt.request());
-                    return Outcome.success();
-                } catch (SeatHoldRejectedException e) {
-                    return Outcome.rejected(e.getRejection());
-                }
-            }));
-        }
-        ready.await();
-        start.countDown();
         List<Outcome> outcomes = new ArrayList<>();
-        for (Future<Outcome> future : futures) {
-            outcomes.add(future.get(30, TimeUnit.SECONDS));
+        try {
+            CountDownLatch ready = new CountDownLatch(threads);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Outcome>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                HoldAttempt attempt = attemptFor.apply(i);
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    try {
+                        holdService.hold(attempt.buyerId(), UUID.randomUUID(), attempt.request());
+                        return Outcome.success();
+                    } catch (SeatHoldRejectedException e) {
+                        return Outcome.rejected(e.getRejection());
+                    }
+                }));
+            }
+            ready.await();
+            start.countDown();
+            for (Future<Outcome> future : futures) {
+                outcomes.add(future.get(30, TimeUnit.SECONDS));
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
-        executor.shutdown();
         return outcomes;
     }
 

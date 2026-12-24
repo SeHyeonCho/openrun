@@ -179,6 +179,21 @@ class LoadTestTokenTest(unittest.TestCase):
         with open(run.SCRIPT) as f:
             self.assertIn("__ENV.BASE_URL || 'http://127.0.0.1:8080'", f.read())
 
+    def test_app_gets_resource_wait_limits(self):
+        """앱 실행 명령에 커넥션 대기 상한과 세션 잠금 대기 상한을 넘겨, 측정 조건을 측정 도구가 정한다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                mock.patch.object(run, 'listening_pids', return_value={4242}):
+            run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123')
+        command = popen.call_args.args[0]
+        self.assertIn(f'--spring.datasource.hikari.connection-timeout={run.CONNECTION_TIMEOUT_MS}', command)
+        self.assertIn('--spring.datasource.hikari.connection-init-sql='
+                      f'SET SESSION innodb_lock_wait_timeout = {run.LOCK_WAIT_SECONDS}', command)
+
     def test_app_gets_chosen_seat_lock(self):
         """앱 실행 명령에 고른 지정석 좌석 잠금 방식을 넘기고, 고르지 않으면 지금 방식(for-update)을 넘긴다"""
         app = mock.Mock(pid=4242)
@@ -552,7 +567,8 @@ class InvariantVerdictTest(unittest.TestCase):
         env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
                                      'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
         env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
-                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128,
+                   connection_timeout_ms=2000, lock_wait_seconds=2)
         runs = [{'n': n, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
                  'aggregated_at': 'e', 'server_failures': [], 'invalid': ['선점 중첩·1인 한도를 세지 못했다(OSError)'],
                  'id': f'r{n}', 'metrics': None, 'confirmed_duplicates': 1 if n == 2 else 0, 'hold_overlaps': None,
@@ -789,7 +805,8 @@ class ClippedPercentileTest(unittest.TestCase):
         env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
                                      'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
         env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
-                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128)
+                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128,
+                   connection_timeout_ms=2000, lock_wait_seconds=2)
         metrics = run.metrics_of(k6_summary(hold_5xx=0, hold_no_response=0, hold_p99=hold_p99), 60)
         runs = [{'n': 1, 'verdict': 'ok', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
                  'aggregated_at': 'e', 'server_failures': [], 'invalid': [], 'id': 'r1', 'metrics': metrics}]
@@ -888,6 +905,19 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(2048, env['max_heap_mb'])
         self.assertEqual('k6 v2.4.0', env['k6'])
         self.assertIsInstance(env['memory_gb'], int)
+
+    def test_resource_wait_limits_recorded(self):
+        """앱에 넘긴 커넥션 대기·세션 잠금 대기 상한을 환경에 남기고, DB 기본 잠금 대기와 나눠 적는다"""
+        env = self.environment(CPUINFO_X86)
+        self.assertEqual(run.CONNECTION_TIMEOUT_MS, env['connection_timeout_ms'])
+        self.assertEqual(run.LOCK_WAIT_SECONDS, env['lock_wait_seconds'])
+        args = mock.Mock(seat_type='RESERVED')
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234',
+                 'started_at': 's', 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1'}]
+        text = run.render_markdown(args, preset, 'baseline', runs, env)
+        self.assertIn('커넥션 대기 상한 2초, 잠금 대기 상한 2초(앱 세션)', text)
+        self.assertIn('DB 기본 잠금 대기(innodb_lock_wait_timeout) 50초', text)
 
     def test_seat_lock_named_in_results(self):
         """결과 요약 제목에 잰 좌석 잠금 방식을 적고, 지금 방식은 기존 결과와 같은 파일 이름(-current)으로 남긴다"""
