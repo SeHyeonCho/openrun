@@ -36,7 +36,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
    - 통과하면 `.git/openrun-pr-check`에 커밋 해시와 결과 요약(빌드 출력 줄, 테스트 수, 앱 확인)을 남긴다. `gh pr create`는 이 기록이 지금 커밋일 때만 실행된다(`.claude/hooks/bash_guard.py`). 커밋을 더하면 다시 실행한다
    - 실패하면 PR을 열지 않고 원인을 보고한다. Docker가 꺼져 있어 Testcontainers가 실패하면 Docker를 먼저 켜자고 제안한다. 켜져 있던 서비스의 설정이 지금 설정과 달라 앱 확인이 실패하면, 그 서비스를 다시 만들지 말고 사용자에게 먼저 묻는다
    - 사용자에게 화면 확인을 부탁할 때는 공연 조회 응답으로 판매 기간 안이고 남은 좌석이 있는 회차를 먼저 찾아, 그 공연으로 안내한다
-   - 끝나면 4번에서 새로 켠 서비스도 그사이 잠금 밖의 세션이 쓰기 시작했을 수 있어, 끄기 전에 서비스 목록을 보여 주고 사용자에게 묻는다. 승인받은 서비스만 `docker compose stop <서비스>`로 끈다. 원래 켜져 있던 서비스는 그대로 둔다
+   - 끝나면 4번에서 새로 켠 서비스만 묻지 않고 `docker compose stop <서비스>`로 끈다. 그사이 잠금 밖의 세션이 쓰기 시작했으면 그 세션의 연결이 끊기지만, 데이터는 남아 있어 다시 켜면 된다. 원래 켜져 있던 서비스는 그대로 둔다
    - 마지막에 `rmdir /tmp/openrun-bootrun.lock`으로 잠금을 푼다. 검증이 중간에 실패해도 서비스를 정리한 뒤 잠금을 푼다
 6. `.github/pull_request_template.md`를 읽고 본문을 채운다.
    - 쓰기 전에 직전에 머지한 PR 본문을 `timeout 30 gh pr view <번호> --json body --jq .body`로 꺼내 섹션 모양을 맞춘다. 본문을 고치거나 줄인 뒤에도 다시 대조한다
@@ -54,7 +54,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
    - 다 쓴 뒤 본문의 수치(테스트 수, 빌드 시간, 측정값)와 "확인했다"고 쓴 주장을 5번 검증 기록과 하나씩 다시 대조한다
    - HTML 주석은 지운다
 7. PR 제목은 이슈 제목을 그대로 쓰고, 라벨과 마일스톤은 이슈에서 복사한다. 담당자는 본인으로 지정한다.
-8. 초안(제목, 라벨, 마일스톤, 본문)을 보여주고 승인을 받은 뒤 진행한다.
+8. 푸시하고 PR을 연다. 묻는 때는 CLAUDE.md "역할"을 따른다.
    `git push -u origin <브랜치>`
    `timeout 30 gh pr create --base main --title "<제목>" --body-file <임시 파일> --label "<라벨>" --milestone "<마일스톤 제목>" --assignee @me`
-9. PR URL을 알려주고, CI와 CodeRabbit 리뷰가 끝나면 `/review-fix`로 처리하라고 안내한다. 머지는 사용자가 요청하면 CLAUDE.md의 머지 절차대로 한다.
+9. PR URL과 본문 요약(바꾼 것, 테스트 결과, 결정 사항)을 알려주고, 쓸 수 있는 환경이면 PR의 자동 수정(Auto-fix)을 켜 CI와 리뷰 결과를 이 세션이 받게 한다. CI와 CodeRabbit 리뷰가 끝나면 `/review-fix` 절차로 이어 간다.
