@@ -13,7 +13,7 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 
 ## 절차
 
-Dependabot이 연 PR에는 지적을 처리하는 7번까지만 쓴다. 본문이 템플릿이 아니고 CodeRabbit이 스스로 리뷰하지 않아 8번부터는 맞지 않는다. 그 뒤는 CLAUDE.md "의존성 갱신 PR"을 따른다.
+Dependabot이 연 PR에는 지적을 처리하는 7번까지만 쓴다. 본문이 템플릿이 아니고 CodeRabbit이 리뷰를 건너뛰기도 해서 8번부터는 맞지 않는다. 그 뒤는 CLAUDE.md "의존성 갱신 PR"을 따른다.
 
 1. 해결되지 않은 리뷰 스레드를 가져온다. `<번호>`는 위 PR 번호다.
    ```
