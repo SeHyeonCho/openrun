@@ -19,7 +19,7 @@
 - 로컬 실행: `./gradlew bootRun --args='--spring.profiles.active=local'`
 - 구매자 화면(`frontend/`): `npm ci` 후 `npm run dev`(목 API), `npm test`, `npm run build`. 자세한 내용은 `frontend/README.md`
 - 훅 활성화 (클론 후 한 번): `git config core.hooksPath .githooks`
-- PR 전 검증: `scripts/verify-pr.sh`. 작업 트리가 깨끗한지 보고, 화면이 바뀌었으면 화면 테스트·빌드, `./gradlew build --rerun-tasks`, `bootRun` 확인을 한 뒤 커밋 해시와 결과 요약을 `.git/openrun-pr-check`에 남긴다. MySQL은 켜 두고 실행한다
+- PR 검증: `scripts/verify-pr.sh`. 작업 트리가 깨끗한지 보고, 화면이 바뀌었으면 화면 테스트·빌드, `./gradlew build --rerun-tasks`, `bootRun` 확인을 한 뒤 커밋 해시와 결과 요약을 `.git/openrun-pr-check`에 남긴다. MySQL은 켜 두고 실행한다
 - Claude Code 훅(`.claude/hooks/`): 아래 규칙 가운데 끝에 "(훅)"을 붙인 것은 훅이 검사해, 어기면 명령이나 응답을 막는다. 무엇을 막는지는 각 파일 머리에 있다. 테스트: `python3 -m unittest discover -s .claude/hooks -p 'test_*.py'`(CI에서도 돈다)
 
 ## GitHub Flow
@@ -75,11 +75,11 @@ type은 아래 여섯 개만 쓴다. 이슈 제목, 브랜치, 커밋, PR 제목
 - 제목은 이슈 제목과 같다. Squash Merge 후 이 제목이 `main`의 커밋 메시지가 된다
 - 본문은 `.github/pull_request_template.md`를 채운다. 섹션과 순서, 빌드 출력 블록, CI 줄 위치는 이전 PR과 같아야 한다(훅)
   - `Closes #<이슈번호>`는 본문의 `📌 관련 이슈`에 쓴다
-  - `🧪 테스트 증명`에는 `--rerun-tasks`로 새로 실행한 명령과 결과를 적고, 출력에서 고르거나 다듬은 부분은 밝힌다. CI가 끝나면 `build` 실행 링크를 덧붙인다. 실행하지 않은 테스트를 통과했다고 쓰지 않는다
+  - `🧪 테스트 증명`에는 PR 마지막 커밋에서 `--rerun-tasks`로 새로 실행한 명령과 결과를 적고, 출력에서 고르거나 다듬은 부분은 밝힌다. CI가 끝나면 `build` 실행 링크를 덧붙인다. 실행하지 않은 테스트를 통과했다고 쓰지 않는다
   - `🧪 테스트 증명`은 빌드 출력 블록 다음에 이 순서로 쓴다: CI 링크(``- CI: [`<짧은 해시>`의 `build` 성공 실행](<실행 URL>)``, PR 마지막 커밋의 것 하나만) → 테스트 수와 이번에 추가한 것 → 테스트별 상세 → `bootRun` 같은 수동 확인 → 출력에서 다듬은 부분
   - 락·트랜잭션·공유 자원과 무관한 변경이면 `⚡ 성능 · 동시성` 섹션을 삭제한다
   - `💭 결정 · 고민 사항`에는 선택한 방식, 이유, 버린 대안을 적는다
-- PR을 열기 전에 문서만 바꿨어도 PR 마지막 커밋에서 `scripts/verify-pr.sh`를 통과시킨다. 통과 기록이 지금 커밋의 것이 아니면 `gh pr create`가 막힌다(훅). 꺼져 있는 Compose 서비스는 띄우고, 확인한 뒤 이번 확인에서 새로 켠 서비스만 끈다
+- PR을 열기 전과 리뷰를 반영한 커밋을 푸시하기 전에, 문서만 바꿨어도 마지막 커밋에서 `scripts/verify-pr.sh`를 통과시킨다. 통과 기록이 지금 커밋의 것이 아니면 `gh pr create`가 막힌다(훅). 꺼져 있는 Compose 서비스는 띄우고, 확인한 뒤 이번 확인에서 새로 켠 서비스만 끈다
 - 이슈와 같은 라벨과 마일스톤을 달고, 담당자는 본인으로 지정한다 (`--assignee @me`)
 - 머지 조건은 `main` 룰셋이 강제한다: 필수 체크(`build`, `conventional-title`) 통과, 리뷰 스레드 해결
 - 머지는 Squash Merge로 하고, 앞뒤로 다음을 확인한다
