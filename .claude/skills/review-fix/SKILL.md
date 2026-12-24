@@ -67,7 +67,7 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 ## CodeRabbit이 예상과 다르게 동작할 때
 
 - 답글에 동의하고도 스레드를 해결하지 않으면, 직접 해결하지 않고 그 스레드에 `@coderabbitai`로 다시 확인해 달라는 답글을 단다
-- `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크는 `warning` 모드라 실패해도 승인을 막지 않는다
+- `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크 가운데 `적용된 마이그레이션 불변`은 `error` 모드라 실패하거나 결론을 내지 못하면 승인하지 않고, 나머지는 `warning` 모드라 실패해도 승인을 막지 않는다
 - 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`는 쓰지 않는다
 - 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤(체크 완료, 새 리뷰가 그 커밋) 묻지 않고 요청 댓글과 CodeRabbit의 "Action performed"·"Action not completed" 답을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
 - 커밋 상태가 `Review rate limited`이면 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다

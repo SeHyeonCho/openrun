@@ -32,7 +32,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
    - 이미 켜져 있는 서비스는 다른 세션이 쓰고 있을 수 있어 건드리지 않는다
    - 꺼져 있는 서비스는 서비스마다 `docker compose up -d --force-recreate <서비스>`로 지금 설정에 맞게 새로 만들어 띄운다. 꺼져 있던 컨테이너는 예전 설정을 들고 있을 수 있다. 모든 서비스가 healthy가 될 때까지 기다린다
 5. PR 전 검증을 실행한다: `scripts/verify-pr.sh --lock-held`
-   - 스크립트가 작업 트리가 깨끗한지 확인하고, `frontend/`가 바뀌었으면 `npm ci && npm test && npm run build`, 이어서 `./gradlew build --rerun-tasks`, 마지막으로 `bootRun`(local 프로필)으로 마이그레이션 검증·`Started`와 데이터를 바꾸지 않는 요청 3개(좌석 조회가 200인 회차를 찾아 그 좌석 조회, 없는 회차 좌석 조회 404, 없는 주문 조회 404. 샘플 데이터가 늦게 커밋되면 60초까지 다시 시도)를 확인한 뒤 자기가 띄운 앱만 끈다
+   - 스크립트가 작업 트리가 깨끗한지 확인하고, `frontend/`가 바뀌었으면 `npm ci && npm test && npm run build`, 이어서 `./gradlew build --rerun-tasks`, 마지막으로 `bootRun`(local 프로필)으로 마이그레이션 검증·`Started`와 데이터를 바꾸지 않는 요청 3개(DB에서 고른 회차의 좌석 조회 200, 없는 회차 좌석 조회 404, 없는 주문 조회 404. 샘플 데이터가 늦게 커밋될 수 있어 DB에 회차가 생길 때까지 60초 안에서 기다린다)를 확인한 뒤 자기가 띄운 앱만 끈다
    - 통과하면 `.git/openrun-pr-check`에 커밋 해시와 결과 요약(빌드 출력 줄, 테스트 수, 앱 확인)을 남긴다. `gh pr create`는 이 기록이 지금 커밋일 때만 실행된다(`.claude/hooks/bash_guard.py`). 커밋을 더하면 다시 실행한다
    - 실패하면 PR을 열지 않고 원인을 보고한다. Docker가 꺼져 있어 Testcontainers가 실패하면 Docker를 먼저 켜자고 제안한다. 켜져 있던 서비스의 설정이 지금 설정과 달라 앱 확인이 실패하면, 그 서비스를 다시 만들지 말고 사용자에게 먼저 묻는다
    - 사용자에게 화면 확인을 부탁할 때는 공연 조회 응답으로 판매 기간 안이고 남은 좌석이 있는 회차를 먼저 찾아, 그 공연으로 안내한다
