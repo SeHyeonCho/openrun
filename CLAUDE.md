@@ -83,6 +83,7 @@ type은 아래 여섯 개만 쓴다. 이슈 제목, 브랜치, 커밋, PR 제목
 - 이슈와 같은 라벨과 마일스톤을 달고, 담당자는 본인으로 지정한다 (`--assignee @me`)
 - 머지 조건은 `main` 룰셋이 강제한다: 필수 체크(`build`, `conventional-title`) 통과, 리뷰 스레드 해결
 - 머지는 Squash Merge로 하고, 앞뒤로 다음을 확인한다
+  - 승인을 물을 때 확인한 커밋만 머지한다: `timeout 30 gh pr merge <번호> --squash --match-head-commit <그 커밋의 전체 해시>`. 그 뒤에 커밋이 더해졌으면 새 커밋으로 다시 확인하고 승인도 새로 받는다
   - PR 본문을 고친 직후에는 PR 제목 검사가 다시 돌므로 끝날 때까지 기다린다
   - 머지 후 `main` 푸시의 `build`가 통과하는지 확인한다
   - 로컬 브랜치는 내용이 `main`의 머지 커밋과 같은지 확인한 뒤 지운다. Squash Merge라 `git branch -D`로 지운다
