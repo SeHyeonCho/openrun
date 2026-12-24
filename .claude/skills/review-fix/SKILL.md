@@ -49,7 +49,7 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
    - 다른 곳에 이미 있는 규칙은 다시 풀어 쓰지 않고 그곳을 가리킨다. 경우를 하나씩 덧붙이면 덧붙인 문장이 다른 규칙과 부딪친다
    - 지적이 하나여도 고친 뒤 문서·코드 전체를 다시 읽어, 같은 종류의 빈틈(두 가지로 읽히는 규칙, 정해지지 않은 경우)을 함께 고친다. 규칙 문서는 절차를 덧붙이지 않고 결과 조건(정의)을 먼저 쓰고, 절차는 그 조건을 찾는 방법으로 쓴다
    - 3번 판단 표를 보여 줄 때 함께 고칠 곳과 점검했지만 고치지 않은 곳을 같이 적는다
-5. `./gradlew build --rerun-tasks`로 확인한다. 실패하면 push하지 않고 보고한다.
+5. `./gradlew build --rerun-tasks`로 확인한다. PR이 `frontend/`를 바꿨으면 `(cd frontend && npm ci && npm test && npm run build)`도 실행한다. 실패하면 push하지 않고 보고한다.
 6. push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
    - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라 PR의 CodeRabbit 체크 상태(`gh pr checks`)와 새 리뷰의 커밋 해시가 PR 마지막 커밋과 같은지로 판단한다
 7. 모든 스레드에 답글을 달고 무엇을 썼는지 알린다. 말투는 CLAUDE.md의 CodeRabbit 답글 규칙(반말, 이유를 앞에, 평가로 시작하지 않음)을 따른다:
@@ -58,13 +58,19 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
    - 반박·보류한 스레드에는 이유를 쓴다. 보류 항목은 `/new-issue`로 이슈를 만들자고 제안한다
    - 스레드는 직접 해결 처리하지 않는다. CodeRabbit이 답글과 새 커밋을 확인해 해결한다
 8. 반영하지 않은 주요 지적과 그 이유를 PR 본문의 `💭 결정 · 고민 사항`에 추가한다.
-9. PR 본문의 `🧪 테스트 증명`에 PR 마지막 커밋의 `build` 성공 링크가 없으면, 빌드 출력 블록 바로 아래에 ``- CI: [`<짧은 해시>`의 `build` 성공 실행](<실행 URL>)``로 덧붙인다. 이전 커밋의 CI 줄이 있으면 그 줄을 바꿔 한 줄만 둔다. 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게). 아래 명령이 성공하고 아무것도 출력하지 않으면 성공한 실행이 아직 없는 것이다. 명령이 실패하면(PR 마지막 커밋 해시를 받지 못함) 판단하지 말고 다시 실행한다:
-   `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh run list --workflow build.yml --commit "$head" --status success --limit 1 --json url --jq '.[].url'`
-   - 리뷰 반영으로 PR이 `frontend/`를 처음 바꾸게 됐으면 링크만 덧붙이지 않는다. PR 본문 검사는 그 PR의 바뀐 파일로 화면 결과를 요구하므로(`.claude/hooks/writing_rules.py`), `scripts/verify-pr.sh`를 PR 마지막 커밋에서 다시 실행해 빌드 출력 블록에 화면 테스트·빌드 결과를 넣은 뒤 올린다
+9. PR 본문의 `🧪 테스트 증명`을 PR 마지막 커밋에 맞춘다. 빌드 출력 블록과 테스트 수는 그 커밋에서 실행한 결과를 두고, 블록 바로 아래에는 그 커밋의 CI 줄 ``- CI: [`<짧은 해시>`의 `build` 성공 실행](<실행 URL>)`` 하나만 둔다. 이전 커밋의 CI 줄은 지운다.
+   - 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게)
+   - `frontend/`를 바꾼 PR은 블록에 화면 테스트·빌드 결과도 둔다(`/open-pr` 6번). 리뷰 반영으로 처음 바꾸게 됐을 때도 같다. PR 본문 검사가 그 PR의 바뀐 파일을 보고 요구한다(`.claude/hooks/writing_rules.py`)
+   - 실행 URL은 아래 명령으로 찾는다. 명령이 성공하고 아무것도 출력하지 않으면 성공한 실행이 아직 없는 것이라, 빌드가 끝난 뒤 다시 찾는다. 명령이 실패하면(PR 마지막 커밋 해시를 받지 못함) 판단하지 말고 다시 실행한다:
+     `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh run list --workflow build.yml --commit "$head" --status success --limit 1 --json url --jq '.[].url'`
 10. 아직 판단하지 않은 지적이 있는지 확인한다. 푸시했으면 새 커밋의 리뷰가 끝난 뒤에 한다. 지적은 해결되지 않은 스레드, 마지막 리뷰 본문의 지적, 통과하지 못한 사전 병합 체크를 모두 말한다. 바뀌지 않은 줄에 대한 지적(Outside diff range comments)과 사전 병합 체크 경고는 스레드가 없어 승인을 막지 않으므로, CodeRabbit이 승인했어도 확인한다.
    - 판단하지 않은 지적이 있으면 2번부터 다시 한다. 답글을 단 스레드에 CodeRabbit이 새로 단 반론도 판단하지 않은 지적이다
    - 반영, 보류, 반박 가운데 하나로 정해 처리까지 마친 지적은 리뷰 본문이나 스레드에 남아 있어도 다시 하지 않는다
-11. 판단하지 않은 지적이 없고, 필수 체크가 통과했고, CodeRabbit이 PR 마지막 커밋을 승인했으면 결과를 요약하고 머지할지 묻는다. 승인을 받으면 CLAUDE.md의 머지 절차대로 한다.
+11. PR 마지막 커밋이 아래를 모두 채우면 결과를 요약하고 머지할지 묻는다. 승인을 받으면 CLAUDE.md의 머지 절차대로 한다.
+   - 판단하지 않은 지적이 없다(10번)
+   - 필수 체크가 통과했다. 실패했으면 원인을 알리고, 고칠 것이 있으면 4번부터 다시 한다
+   - PR 본문의 `🧪 테스트 증명`이 이 커밋의 것이다(9번)
+   - CodeRabbit이 이 커밋을 승인했다
 
 ## CodeRabbit이 예상과 다르게 동작할 때
 
