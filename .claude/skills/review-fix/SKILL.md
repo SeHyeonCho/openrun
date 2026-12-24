@@ -80,3 +80,4 @@ Dependabot이 연 PR에는 지적을 처리하는 7번까지만 쓴다. 본문�
 - 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`는 쓰지 않는다
 - 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤(체크 완료, 새 리뷰가 그 커밋) 묻지 않고 요청 댓글과 CodeRabbit의 "Action performed"·"Action not completed" 답을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
 - 커밋 상태가 `Review rate limited`이면 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다
+- 위 방법으로도 리뷰나 승인을 받을 수 없으면(리뷰에서 빠지는 파일만 바꿨거나, 반박한 스레드를 CodeRabbit이 계속 열어 두는 경우 등) 계속 기다리지 않고 까닭을 알리고 어떻게 할지 묻는다
