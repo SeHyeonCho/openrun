@@ -23,7 +23,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
 
 1. 브랜치 이름이 `<type>/<번호>-<요약>` 형식인지 확인하고, 번호로 이슈를 조회한다: `timeout 30 gh issue view <번호>`. 형식이 다르면 멈춘다.
 2. 커밋되지 않은 변경이 있으면 멈추고 알린다.
-3. 커밋 목록을 점검한다. 커밋 형식이 틀렸거나 이슈와 무관한 변경이 섞여 있으면 PR 전에 알린다. 히스토리 재작성은 승인을 받은 뒤에만 한다.
+3. 커밋 목록을 점검한다. 커밋 형식이 틀렸거나 이슈와 무관한 변경이 섞여 있으면 PR을 열지 않고 어떻게 할지 묻는다. 히스토리 재작성은 승인을 받은 뒤에만 한다.
    - 바뀐 파일 목록(`git diff --name-only main...HEAD`)을 이슈 요구사항과 하나씩 대조해, 요구사항에 없는 파일이 섞이지 않았는지 본다
    - 로컬 실행에 필요한 환경변수(`application.yml`, `application-local.yml`, `docker-compose.yml`의 `${...}`)가 새로 생겼으면 `.env.example`에 키가 있는지 본다
 4. 앱 확인에 쓸 Compose 서비스를 준비한다. 문서만 바꿨어도 한다.
