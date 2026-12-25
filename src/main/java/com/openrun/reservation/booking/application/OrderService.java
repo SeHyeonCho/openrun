@@ -155,15 +155,24 @@ public class OrderService {
             if (order.isCancelled()) {
                 throw new OrderRejectedException(OrderRejection.ORDER_CANCELLED, "취소한 주문은 확정할 수 없습니다.");
             }
-            if (!order.isConfirmableAt(now)) {
-                throw new OrderRejectedException(OrderRejection.ORDER_EXPIRED, "선점 기한이 지난 주문입니다.");
+            rejectIfNotConfirmable(order, now);
+            if (order.getShowtime().isGeneralAdmission()) {
+                List<OrderEntryNumber> entryNumbers = reserveEntryNumbers(order, seats.size());
+                now = clock.instant();
+                rejectIfNotConfirmable(order, now);
+                orderEntryNumberRepository.saveAll(entryNumbers);
             }
             order.confirm(now);
             seats.forEach(seat -> seat.confirm(order));
-            assignEntryNumbers(order, seats.size());
         }
         return OrderResponse.of(order, seats.size(), orderEntryNumberRepository.findEntryNumbersByOrderId(orderId),
                 buyerId, now);
+    }
+
+    private void rejectIfNotConfirmable(Order order, Instant at) {
+        if (!order.isConfirmableAt(at)) {
+            throw new OrderRejectedException(OrderRejection.ORDER_EXPIRED, "선점 기한이 지난 주문입니다.");
+        }
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -199,15 +208,11 @@ public class OrderService {
     private record LockedOrder(Order order, List<Seat> seats) {
     }
 
-    private void assignEntryNumbers(Order order, int quantity) {
-        Showtime showtime = order.getShowtime();
-        if (!showtime.isGeneralAdmission()) {
-            return;
-        }
-        int first = entrySequence.reserve(showtime.getId(), quantity);
-        orderEntryNumberRepository.saveAll(IntStream.range(first, first + quantity)
+    private List<OrderEntryNumber> reserveEntryNumbers(Order order, int quantity) {
+        int first = entrySequence.reserve(order.getShowtime().getId(), quantity);
+        return IntStream.range(first, first + quantity)
                 .mapToObj(number -> OrderEntryNumber.of(order, number))
-                .toList());
+                .toList();
     }
 
     private void rejectInvalidSeatChoice(CreateOrderRequest request) {
