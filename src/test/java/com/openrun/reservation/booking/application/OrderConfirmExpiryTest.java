@@ -26,6 +26,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -44,6 +47,8 @@ class OrderConfirmExpiryTest {
     private static final Instant JUST_BEFORE_HELD_UNTIL = HELD_UNTIL.minus(1, ChronoUnit.MICROS);
     private static final List<String> BOOKING_TABLES = List.of("orders", "order_seat", "seat", "hold_request",
             "showtime_buyer", "showtime_entry_sequence", "order_entry_number");
+    private static final int ORDERS_PER_DEADLINE = 3;
+    private static final int QUANTITY = 2;
 
     @Autowired
     private OrderService orderService;
@@ -221,6 +226,53 @@ class OrderConfirmExpiryTest {
         }
     }
 
+    @Test
+    @DisplayName("자유석 확정 여러 건이 입장번호 차례를 함께 기다리는 사이 일부의 선점 기한이 되면, 기한이 남은 주문만 확정되고 입장번호가 겹치거나 비지 않는다")
+    void confirmsOnlyUnexpiredOrdersAmongConfirmsWaitingTogether() throws Exception {
+        int heldSeats = ORDERS_PER_DEADLINE * QUANTITY;
+        int soldSeats = 1 + ORDERS_PER_DEADLINE * QUANTITY;
+        Showtime showtime = createShowtime(SeatType.GENERAL);
+        for (int i = 1; i <= soldSeats + heldSeats; i++) {
+            seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, String.valueOf(i)));
+        }
+        clock.setInstant(OPENED_AT);
+        HeldOrder confirmedFirst = holdGeneral(showtime, 100L, 1);
+        orderService.confirm(confirmedFirst.buyerId(), confirmedFirst.token());
+        List<HeldOrder> expiring = LongStream.rangeClosed(1, ORDERS_PER_DEADLINE)
+                .mapToObj(buyer -> holdGeneral(showtime, buyer, QUANTITY)).toList();
+        clock.setInstant(OPENED_AT.plus(Duration.ofMinutes(1)));
+        List<HeldOrder> remaining = LongStream.rangeClosed(11, 10 + ORDERS_PER_DEADLINE)
+                .mapToObj(buyer -> holdGeneral(showtime, buyer, QUANTITY)).toList();
+
+        List<Future<OrderResponse>> confirms = confirmWhileEntrySequenceLocked(
+                Stream.concat(expiring.stream(), remaining.stream()).toList(), HELD_UNTIL);
+
+        assertThat(confirms).filteredOn(confirm -> confirm.state() == Future.State.SUCCESS)
+                .hasSize(ORDERS_PER_DEADLINE);
+        assertThat(confirms.subList(0, ORDERS_PER_DEADLINE)).allSatisfy(confirm -> assertThat(confirm.exceptionNow())
+                .isInstanceOfSatisfying(OrderRejectedException.class,
+                        e -> assertThat(e.getRejection()).isEqualTo(OrderRejection.ORDER_EXPIRED)));
+        assertThat(expiring).allSatisfy(order -> assertThat(orderStatus(order.token())).isEqualTo("HELD"));
+        assertThat(remaining).allSatisfy(order -> {
+            assertThat(orderStatus(order.token())).isEqualTo("CONFIRMED");
+            List<Integer> numbers = entryNumbersOf(order.token());
+            assertThat(numbers).hasSize(QUANTITY);
+            assertThat(numbers.getLast() - numbers.getFirst()).isEqualTo(QUANTITY - 1);
+        });
+        assertThat(jdbcTemplate.queryForList("SELECT entry_number FROM order_entry_number ORDER BY entry_number",
+                Integer.class)).isEqualTo(IntStream.rangeClosed(1, soldSeats).boxed().toList());
+        assertThat(lastEntryNumber(showtime)).isEqualTo(soldSeats);
+        assertThat(count("SELECT COUNT(*) FROM orders")).isEqualTo(1 + 2 * ORDERS_PER_DEADLINE);
+        assertThat(count("SELECT COUNT(*) FROM order_seat")).isEqualTo(soldSeats + heldSeats);
+        assertThat(seatsOwnedByTheirOrder("SOLD", "CONFIRMED")).isEqualTo(soldSeats);
+        assertThat(seatsOwnedByTheirOrder("HELD", "HELD")).isEqualTo(heldSeats);
+    }
+
+    private HeldOrder holdGeneral(Showtime showtime, long buyerId, int quantity) {
+        return new HeldOrder(buyerId, holdService.hold(buyerId, UUID.randomUUID(),
+                new CreateOrderRequest(showtime.getId(), null, quantity, "밤산책")).token());
+    }
+
     private String holdGeneralBehindConfirmedOrder(Showtime showtime) {
         seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "1"));
         seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "2"));
@@ -231,10 +283,17 @@ class OrderConfirmExpiryTest {
     }
 
     private Future<OrderResponse> confirmWhileEntrySequenceLocked(String token, Instant releasedAt) throws Exception {
+        return confirmWhileEntrySequenceLocked(List.of(new HeldOrder(1L, token)), releasedAt).getFirst();
+    }
+
+    private List<Future<OrderResponse>> confirmWhileEntrySequenceLocked(List<HeldOrder> orders, Instant releasedAt)
+            throws Exception {
         clock.setInstant(JUST_BEFORE_HELD_UNTIL.minusSeconds(1));
         CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch ready = new CountDownLatch(orders.size());
+        CountDownLatch start = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        ExecutorService executor = Executors.newFixedThreadPool(2);
+        ExecutorService executor = Executors.newFixedThreadPool(orders.size() + 1);
         try {
             Future<?> blocker = executor.submit(() -> transactionTemplate.executeWithoutResult(status -> {
                 lockEntrySequence();
@@ -242,14 +301,23 @@ class OrderConfirmExpiryTest {
                 awaitQuietly(release);
             }));
             assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
-            Future<OrderResponse> confirm = executor.submit(() -> orderService.confirm(1L, token));
-            waitUntilWaitingForEntrySequence();
+            List<Future<OrderResponse>> confirms = orders.stream()
+                    .map(order -> executor.submit(() -> {
+                        ready.countDown();
+                        awaitQuietly(start);
+                        return orderService.confirm(order.buyerId(), order.token());
+                    }))
+                    .toList();
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            waitUntilWaitingForEntrySequence(orders.size());
 
             clock.setInstant(releasedAt);
             release.countDown();
             blocker.get(10, TimeUnit.SECONDS);
-            return confirm;
+            return confirms;
         } finally {
+            start.countDown();
             release.countDown();
             executor.shutdown();
             assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
@@ -260,12 +328,12 @@ class OrderConfirmExpiryTest {
         jdbcTemplate.queryForList("SELECT last_number FROM showtime_entry_sequence FOR UPDATE");
     }
 
-    private void waitUntilWaitingForEntrySequence() throws InterruptedException {
+    private void waitUntilWaitingForEntrySequence(int confirms) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (jdbcTemplate.queryForObject("""
                 SELECT COUNT(*) FROM information_schema.processlist
                 WHERE id <> CONNECTION_ID() AND info LIKE 'INSERT INTO showtime_entry_sequence%'
-                """, Integer.class) == 0) {
+                """, Integer.class) < confirms) {
             assertThat(System.nanoTime()).isLessThan(deadline);
             Thread.sleep(20);
         }
@@ -323,6 +391,19 @@ class OrderConfirmExpiryTest {
                 Integer.class, showtime.getId());
     }
 
+    private int count(String sql) {
+        return jdbcTemplate.queryForObject(sql, Integer.class);
+    }
+
+    private int seatsOwnedByTheirOrder(String seatStatus, String orderStatus) {
+        return jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM seat s
+                JOIN order_seat os ON os.seat_id = s.id
+                JOIN orders o ON o.id = os.order_id
+                WHERE s.status = ? AND s.current_order_id = o.id AND o.status = ?
+                """, Integer.class, seatStatus, orderStatus);
+    }
+
     private Map<String, List<Map<String, Object>>> bookingRows() {
         return BOOKING_TABLES.stream().collect(Collectors.toMap(table -> table,
                 table -> jdbcTemplate.queryForList("SELECT * FROM " + table + " ORDER BY 1, 2")));
@@ -330,5 +411,8 @@ class OrderConfirmExpiryTest {
 
     private String seatStatus(Long seatId) {
         return jdbcTemplate.queryForObject("SELECT status FROM seat WHERE id = ?", String.class, seatId);
+    }
+
+    private record HeldOrder(Long buyerId, String token) {
     }
 }
