@@ -42,7 +42,8 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 스레드는 `isResolved`가 false이고, 첫 댓글 작성자 login이 `coderabbitai`로 시작하는 것만 본다
    - CodeRabbit은 diff 범위 밖 지적과 사소한 지적(Nitpick) 등을 스레드 없이 리뷰 본문에 넣는다. 승인과 스레드 답글도 본문이 빈 리뷰로 쌓여 마지막 리뷰만 보면 앞 리뷰의 지적을 놓치므로, 모든 리뷰의 시각, 판정, 커밋, 본문을 출력한다:
      `timeout 60 gh api --paginate 'repos/{owner}/{repo}/pulls/<번호>/reviews?per_page=100' --jq '.[] | select(.user.login | startswith("coderabbitai")) | "== \(.submitted_at) \(.state) \(.commit_id[0:7])", .body'`
-   - 사전 병합 체크는 CodeRabbit 요약 댓글의 `Pre-merge checks`에서 본다. `Passed`가 아니면(경고, 실패, 결론 없음) 통과하지 못한 것이다
+   - 사전 병합 체크는 요약 댓글(CodeRabbit이 이 PR에 처음 단 댓글)의 `Pre-merge checks`에서 본다. `Passed`가 아니면(경고, 실패, 결론 없음) 통과하지 못한 것이다. 새 커밋의 리뷰가 끝나기 전에는 이전 커밋의 결과가 남아 있다:
+     `timeout 30 gh api 'repos/{owner}/{repo}/issues/<번호>/comments?per_page=100' --jq '[.[] | select(.user.login | startswith("coderabbitai"))] | first | .body'`
 2. 항목마다 반영, 보류, 반박 중 하나로 판단한다.
    - 동시성·정합성 지적을 가장 먼저 본다. 재현 테스트로 지적이 맞는지 확인할 수 있으면 확인한 뒤 판단한다
    - CLAUDE.md 원칙과 충돌하는 제안은 반영하지 않는다. 예: 외부 I/O를 트랜잭션 안으로 넣는 제안, 동시성 테스트 없이 락 범위를 바꾸는 제안, 엔티티에 `@Setter`를 추가하는 제안
