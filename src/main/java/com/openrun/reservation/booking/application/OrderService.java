@@ -247,10 +247,13 @@ public class OrderService {
     }
 
     private void expirePreviousOrders(List<Seat> seats, Instant now) {
-        seats.stream()
+        List<Long> previousOrderIds = seats.stream()
                 .filter(seat -> seat.isHoldExpiredAt(now))
-                .map(Seat::getCurrentOrder)
+                .map(seat -> seat.getCurrentOrder().getId())
                 .distinct()
-                .forEach(Order::expire);
+                .toList();
+        if (!previousOrderIds.isEmpty()) {
+            orderRepository.findAllByIdForUpdate(previousOrderIds).forEach(Order::expire);
+        }
     }
 }

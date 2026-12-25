@@ -13,6 +13,8 @@ import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.SeatType;
 import com.openrun.reservation.booking.domain.Showtime;
 import com.openrun.reservation.booking.domain.ShowtimeRepository;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -24,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntFunction;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -63,6 +66,9 @@ abstract class OrderHoldConcurrencyTest {
 
     @Autowired
     private SeatRepository seatRepository;
+
+    @Autowired
+    private DataSource dataSource;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -146,6 +152,34 @@ abstract class OrderHoldConcurrencyTest {
     }
 
     @Test
+    @DisplayName("기한이 지난 두 주문의 좌석을 두 사용자가 엇갈리게 동시에 다시 선점해도 교착 없이 모두 성공한다")
+    void crossedExpiredOrdersAreHeldAgainWithoutDeadlock() throws Exception {
+        Showtime showtime = createShowtime(4);
+        List<Long> seatIds = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            seatIds.add(seatRepository.save(Seat.forSale(showtime, SeatType.RESERVED, "A" + i)).getId());
+        }
+        holdService.hold(1L, UUID.randomUUID(), new CreateOrderRequest(showtime.getId(),
+                List.of(seatIds.get(0), seatIds.get(3)), null, "밤산책"));
+        holdService.hold(2L, UUID.randomUUID(), new CreateOrderRequest(showtime.getId(),
+                List.of(seatIds.get(1), seatIds.get(2)), null, "밤산책"));
+        jdbcTemplate.update("UPDATE orders SET held_until = NOW(6) - INTERVAL 1 MINUTE");
+        jdbcTemplate.update("UPDATE seat SET held_until = NOW(6) - INTERVAL 1 MINUTE");
+
+        List<Outcome> outcomes = runConcurrentlyMeetingAtOrderLock(2, i -> new HoldAttempt(i + 3L,
+                new CreateOrderRequest(showtime.getId(), seatIds.subList(i * 2, i * 2 + 2), null, "밤산책")));
+
+        assertThat(outcomes).allMatch(Outcome::succeeded);
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'EXPIRED'")).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isEqualTo(2);
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                JOIN orders o ON o.id = s.current_order_id
+                WHERE s.status = 'HELD' AND o.status = 'HELD' AND s.held_until = o.held_until AND s.held_until > NOW(6)
+                """)).isEqualTo(4);
+    }
+
+    @Test
     @DisplayName("같은 사용자가 동시에 선점해도 1인 최대 좌석 수를 넘지 않는다")
     void sameUserCannotExceedSeatLimitConcurrently() throws Exception {
         int maxSeatsPerUser = 4;
@@ -195,6 +229,35 @@ abstract class OrderHoldConcurrencyTest {
             assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
         return outcomes;
+    }
+
+    // 선점들이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다
+    private List<Outcome> runConcurrentlyMeetingAtOrderLock(int threads, IntFunction<HoldAttempt> attemptFor)
+            throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection blocker = dataSource.getConnection(); Statement statement = blocker.createStatement()) {
+            blocker.setAutoCommit(false);
+            blocker.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            statement.executeQuery("SELECT id FROM orders FOR UPDATE");
+            Future<List<Outcome>> outcomes = executor.submit(() -> runConcurrently(threads, attemptFor));
+            awaitWaitingForOrders(threads);
+            blocker.rollback();
+            return outcomes.get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void awaitWaitingForOrders(int threads) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (count("""
+                SELECT COUNT(*) FROM information_schema.processlist
+                WHERE id <> CONNECTION_ID() AND (info LIKE 'update orders %' OR info LIKE '%from orders %for update%')
+                """) < threads) {
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
     }
 
     private Showtime createShowtime(int maxSeatsPerUser) {
