@@ -19,7 +19,7 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
 - 10번은 PR 마지막 커밋의 CodeRabbit 체크가 끝나면 한다. 봇이 연 PR이라는 이유로 리뷰를 건너뛴 것도 끝난 것으로 본다. 한도에 걸려 건너뛴 것은 맨 아래 "CodeRabbit이 예상과 다르게 동작할 때"를 따른다
 - 머지를 묻는 조건은 11번 대신 CLAUDE.md "의존성 갱신 PR"을 따른다
 
-1. 해결되지 않은 리뷰 스레드를 가져온다. `<번호>`는 위 PR 번호다.
+1. 지적을 모은다. 지적은 해결되지 않은 스레드, 리뷰 본문에만 있는 지적, 통과하지 못한 사전 병합 체크를 모두 말한다. 스레드는 아래 명령으로 가져온다. `<번호>`는 위 PR 번호다.
    ```
    timeout 60 gh api graphql -F owner='{owner}' -F name='{repo}' -F number=<번호> -f query='
      query($owner: String!, $name: String!, $number: Int!) {
@@ -39,9 +39,10 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
        }
      }'
    ```
-   - `isResolved`가 false이고, 첫 댓글 작성자 login이 `coderabbitai`로 시작하는 스레드만 본다
-   - CodeRabbit은 diff 범위 밖 지적과 사소한 지적(Nitpick)을 리뷰 본문에 접어서 넣는다. 최신 리뷰 본문도 확인한다:
-     `timeout 30 gh api 'repos/{owner}/{repo}/pulls/<번호>/reviews?per_page=100' --jq '[.[] | select(.user.login | startswith("coderabbitai"))] | last | .body'`
+   - 스레드는 `isResolved`가 false이고, 첫 댓글 작성자 login이 `coderabbitai`로 시작하는 것만 본다
+   - CodeRabbit은 diff 범위 밖 지적과 사소한 지적(Nitpick) 등을 스레드 없이 리뷰 본문에 넣는다. 승인과 스레드 답글도 본문이 빈 리뷰로 쌓여 마지막 리뷰만 보면 앞 리뷰의 지적을 놓치므로, 모든 리뷰의 시각, 판정, 커밋, 본문을 출력한다:
+     `timeout 60 gh api --paginate 'repos/{owner}/{repo}/pulls/<번호>/reviews?per_page=100' --jq '.[] | select(.user.login | startswith("coderabbitai")) | "== \(.submitted_at) \(.state) \(.commit_id[0:7])", .body'`
+   - 사전 병합 체크는 CodeRabbit 요약 댓글의 `Pre-merge checks`에서 본다. `Passed`가 아니면(경고, 실패, 결론 없음) 통과하지 못한 것이다
 2. 항목마다 반영, 보류, 반박 중 하나로 판단한다.
    - 동시성·정합성 지적을 가장 먼저 본다. 재현 테스트로 지적이 맞는지 확인할 수 있으면 확인한 뒤 판단한다
    - CLAUDE.md 원칙과 충돌하는 제안은 반영하지 않는다. 예: 외부 I/O를 트랜잭션 안으로 넣는 제안, 동시성 테스트 없이 락 범위를 바꾸는 제안, 엔티티에 `@Setter`를 추가하는 제안
@@ -68,14 +69,14 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게)
    - 실행 URL은 아래 명령으로 찾는다. 명령이 성공하고 아무것도 출력하지 않으면 성공한 실행이 아직 없는 것이라, 빌드가 끝난 뒤 다시 찾는다. 명령이 실패하면(PR 마지막 커밋 해시를 받지 못함) 판단하지 말고 다시 실행한다:
      `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh run list --workflow build.yml --commit "$head" --status success --limit 1 --json url --jq '.[].url'`
-10. 아직 판단하지 않은 지적이 있는지 확인한다. 푸시했으면 새 커밋의 리뷰가 끝난 뒤에 한다. 지적은 해결되지 않은 스레드, 마지막 리뷰 본문의 지적, 통과하지 못한 사전 병합 체크를 모두 말한다. 바뀌지 않은 줄에 대한 지적(Outside diff range comments)과 사전 병합 체크 경고는 스레드가 없어 승인을 막지 않으므로, CodeRabbit이 승인했어도 확인한다.
+10. 1번대로 지적을 다시 모아, 아직 판단하지 않은 것이 있는지 확인한다. 푸시했으면 새 커밋의 리뷰가 끝난 뒤에 한다. 바뀌지 않은 줄에 대한 지적(Outside diff range comments)과 사전 병합 체크 경고는 스레드가 없어 승인을 막지 않으므로, CodeRabbit이 승인했어도 확인한다.
    - 판단하지 않은 지적이 있으면 2번부터 다시 한다. 답글을 단 스레드에 CodeRabbit이 새로 단 반론도 판단하지 않은 지적이다
    - 반영, 보류, 반박 가운데 하나로 정해 처리까지 마친 지적은 리뷰 본문이나 스레드에 남아 있어도 다시 하지 않는다
 11. PR 마지막 커밋이 아래를 모두 채우면 그 커밋의 해시와 결과 요약을 보여 주고 머지할지 묻는다. 승인을 받으면 CLAUDE.md의 머지 절차대로 한다.
    - 판단하지 않은 지적이 없다(10번)
    - 필수 체크가 통과했다. 실패했으면 원인을 알리고, 고칠 것이 있으면 4번부터 다시 한다
    - PR 본문의 `🧪 테스트 증명`이 이 커밋의 것이다(9번)
-   - CodeRabbit이 이 커밋을 승인했다
+   - CodeRabbit이 이 커밋을 승인했다. 1번 리뷰 명령에서 마지막 판정이 이 커밋의 `APPROVED`인지로 본다(`COMMENTED`는 판정이 아니다)
 
 ## CodeRabbit이 예상과 다르게 동작할 때
 
