@@ -64,6 +64,8 @@ for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', '
 }
 
 export const options = {
+    // 세션이 끝나면 그 세션의 연결을 닫는다. 떠난 구매자의 연결이 서버의 연결 수를 차지하지 않게 한다(2.4절)
+    noVUConnectionReuse: true,
     setupTimeout: '180s',
     summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
     thresholds,
@@ -328,13 +330,14 @@ function rereadSnapshot(ctx, kind) {
     return result;
 }
 
+// 로그인해 두고 판매를 기다리는 구매자는 연결을 쥐고 있지 않으므로(2.4절), 로그인 응답을 받으면 연결을 닫는다
 function login(ctx) {
     const page = send(ctx, 'login', 'GET', '/api/me');
     if (page.stopped || page.failed) {
         return page.stopped ? 'stopped' : 'failed';
     }
     const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
-        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN }, { redirects: 0 });
+        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN, Connection: 'close' }, { redirects: 0 });
     return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
 }
 
