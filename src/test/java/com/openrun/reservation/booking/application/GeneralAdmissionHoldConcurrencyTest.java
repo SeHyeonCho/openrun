@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -84,7 +85,7 @@ class GeneralAdmissionHoldConcurrencyTest {
             seatRepository.save(Seat.notForSale(showtime, SeatType.GENERAL, "onsite-" + i));
         }
 
-        List<Attempt> attempts = runConcurrently(showtime);
+        List<Attempt> attempts = runConcurrently(showtime, BUYERS, i -> 1 + i % 3);
 
         List<Attempt> succeeded = attempts.stream().filter(Attempt::succeeded).toList();
         int heldBySuccesses = succeeded.stream().mapToInt(Attempt::quantity).sum();
@@ -126,8 +127,9 @@ class GeneralAdmissionHoldConcurrencyTest {
         jdbcTemplate.update("UPDATE seat SET status = 'AVAILABLE' WHERE status = 'NOT_FOR_SALE'");
         holdTwoSeats(showtime, 2L);
         jdbcTemplate.update("UPDATE orders SET held_until = NOW(6) - INTERVAL 1 MINUTE");
+        jdbcTemplate.update("UPDATE seat SET held_until = NOW(6) - INTERVAL 1 MINUTE");
 
-        holdTwoSeatsEachMeetingAtOrderLock(showtime, seatIds);
+        holdTwoSeatsEachMeetingAtOrderLock(showtime);
 
         assertThat(seatIdsInOrderOf(1L)).containsExactly(seatIds.get(0), seatIds.get(3));
         assertThat(seatIdsInOrderOf(2L)).containsExactly(seatIds.get(1), seatIds.get(2));
@@ -144,16 +146,46 @@ class GeneralAdmissionHoldConcurrencyTest {
                 """)).isEqualTo(4);
     }
 
-    private List<Attempt> runConcurrently(Showtime showtime) throws Exception {
-        ExecutorService executor = Executors.newFixedThreadPool(BUYERS);
+    @Test
+    @DisplayName("대부분 팔린 회차에서 남은 좌석 수만큼의 구매자가 동시에 한 석씩 선점하면 모두 성공한다")
+    void everyBuyerGetsASeatWhenFewSeatsRemain() throws Exception {
+        Showtime showtime = createGeneralShowtime();
+        insertSeats(showtime, 490, SEATS_FOR_SALE);
+
+        List<Attempt> attempts = runConcurrently(showtime, SEATS_FOR_SALE, i -> 1);
+
+        assertThat(attempts).filteredOn(attempt -> !attempt.succeeded()).isEmpty();
+        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD'")).isEqualTo(SEATS_FOR_SALE);
+        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'AVAILABLE'")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'SOLD'")).isEqualTo(490);
+    }
+
+    private void insertSeats(Showtime showtime, int sold, int available) {
+        jdbcTemplate.update("""
+                INSERT INTO orders (token, showtime_id, buyer_id, buyer_name, status, held_until,
+                                    created_at, updated_at)
+                VALUES (UUID(), ?, 1000, '구매자', 'CONFIRMED', NOW(6), NOW(6), NOW(6))
+                """, showtime.getId());
+        jdbcTemplate.update("""
+                INSERT INTO seat (showtime_id, type, label, status, current_order_id, created_at, updated_at)
+                WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+                SELECT o.showtime_id, 'GENERAL', n.i, IF(n.i <= ?, 'SOLD', 'AVAILABLE'), IF(n.i <= ?, o.id, NULL),
+                       NOW(6), NOW(6)
+                FROM n JOIN orders o ON o.showtime_id = ?
+                """, sold + available, sold, sold, showtime.getId());
+        jdbcTemplate.execute("ANALYZE TABLE seat");
+    }
+
+    private List<Attempt> runConcurrently(Showtime showtime, int buyers, IntUnaryOperator quantityOf) throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(buyers);
         List<Attempt> attempts = new ArrayList<>();
         try {
-            CountDownLatch ready = new CountDownLatch(BUYERS);
+            CountDownLatch ready = new CountDownLatch(buyers);
             CountDownLatch start = new CountDownLatch(1);
             List<Future<Attempt>> futures = new ArrayList<>();
-            for (int i = 0; i < BUYERS; i++) {
+            for (int i = 0; i < buyers; i++) {
                 long buyerId = i + 1;
-                int quantity = 1 + i % 3;
+                int quantity = quantityOf.applyAsInt(i);
                 futures.add(executor.submit(() -> {
                     ready.countDown();
                     start.await();
@@ -178,9 +210,8 @@ class GeneralAdmissionHoldConcurrencyTest {
         return attempts;
     }
 
-    // 두 선점이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다.
-    // 앞 선점이 남은 좌석을 모두 잠그면 뒤 선점은 주문까지 가지 못하므로, 좌석 기한은 두 석씩 차례로 지나게 한다
-    private void holdTwoSeatsEachMeetingAtOrderLock(Showtime showtime, List<Long> seatIds) throws Exception {
+    // 두 선점이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다
+    private void holdTwoSeatsEachMeetingAtOrderLock(Showtime showtime) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try (Connection blocker = dataSource.getConnection(); Statement statement = blocker.createStatement()) {
             blocker.setAutoCommit(false);
@@ -188,8 +219,6 @@ class GeneralAdmissionHoldConcurrencyTest {
             statement.executeQuery("SELECT id FROM orders FOR UPDATE");
             List<Future<?>> holds = new ArrayList<>();
             for (int i = 0; i < 2; i++) {
-                jdbcTemplate.update("UPDATE seat SET held_until = NOW(6) - INTERVAL 1 MINUTE WHERE id IN (?, ?)",
-                        seatIds.get(i * 2), seatIds.get(i * 2 + 1));
                 long buyerId = i + 3L;
                 holds.add(executor.submit(() -> holdTwoSeats(showtime, buyerId)));
                 awaitWaitingForOrders(i + 1);

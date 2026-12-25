@@ -17,12 +17,13 @@ public interface SeatRepository extends JpaRepository<Seat, Long> {
     @Query("select s from Seat s where s.id in :ids order by s.id")
     List<Seat> findAllByIdForUpdate(@Param("ids") Collection<Long> ids);
 
+    // 쓰는 인덱스에 따라 잠그는 좌석이 달라져 인덱스를 고정한다(ADR 0002).
+    // 순서를 정하면 남은 좌석을 모두 잠근 뒤 정렬할 수 있어 정하지 않는다
     @Query(value = """
-            SELECT * FROM seat
+            SELECT * FROM seat FORCE INDEX (idx_seat_showtime_status)
             WHERE showtime_id = :showtimeId
               AND type = 'GENERAL'
               AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until <= :now))
-            ORDER BY id
             LIMIT :count
             FOR UPDATE SKIP LOCKED
             """, nativeQuery = true)
