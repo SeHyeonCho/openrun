@@ -58,8 +58,10 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 3번 판단 표를 보여 줄 때 함께 고칠 곳과 점검했지만 고치지 않은 곳을 같이 적는다
 5. 반영한 커밋을 `/open-pr` 4·5번대로 검증한다(`scripts/verify-pr.sh`). 서버 빌드만 따로 돌리면 화면 테스트와 앱 실행 확인이 이전 커밋의 결과로 남는다. 통과하지 못하면 push하지 않고 보고한다.
 6. push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
-   - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라, PR 마지막 커밋의 CodeRabbit 체크가 `completed success`이고 새 리뷰의 커밋(1번 리뷰 명령)이 PR 마지막 커밋과 같은지로 판단한다. `completed neutral`이나 `completed skipped`면 그 커밋의 리뷰를 건너뛴 것이고, 까닭은 뒤에 나오는 체크 제목에 있다(`Review rate limited`는 한도, `bot user not eligible for review`는 봇이 연 PR):
+   - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라, PR 마지막 커밋의 CodeRabbit 체크가 `completed success`이고 새 리뷰의 커밋(1번 리뷰 명령)이 PR 마지막 커밋과 같은지로 판단한다:
      `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | select(.name == "CodeRabbit") | "\(.status) \(.conclusion) \(.output.title)"'`
+   - `completed neutral`이나 `completed skipped`면 리뷰를 건너뛴 것이고, 까닭은 뒤에 나오는 체크 제목에 있다. `Review rate limited`는 한도, `bot user not eligible for review`는 봇이 연 PR, `Already reviewed the last commit`은 이미 리뷰한 커밋이라 건너뛴 것이다(그 커밋의 리뷰는 끝나 있다)
+   - 푸시 직후에는 체크가 아직 없어 명령이 성공하고 아무것도 출력하지 않는다. 이때나 `completed`가 아닐 때는 나중에 다시 본다. 명령이 실패하면 판단하지 말고 다시 실행한다
 7. 모든 스레드에 답글을 달고 무엇을 썼는지 알린다. 말투는 CLAUDE.md의 CodeRabbit 답글 규칙(반말, 이유를 앞에, 평가로 시작하지 않음)을 따른다:
    `timeout 30 gh api -X POST 'repos/{owner}/{repo}/pulls/<번호>/comments/<databaseId>/replies' -f body='<답글>'`
    - 반영한 스레드에는 무엇을 고쳤는지 커밋 해시와 함께 쓴다
