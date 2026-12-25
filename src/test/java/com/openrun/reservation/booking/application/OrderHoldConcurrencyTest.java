@@ -144,6 +144,7 @@ abstract class OrderHoldConcurrencyTest {
         assertThat(jdbcTemplate.queryForObject("SELECT status FROM orders WHERE token = ?", String.class, expiredToken))
                 .isEqualTo("EXPIRED");
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM order_seat")).isEqualTo(2);
         assertThat(count("""
                 SELECT COUNT(*) FROM seat s
                 JOIN orders o ON o.id = s.current_order_id
@@ -172,11 +173,21 @@ abstract class OrderHoldConcurrencyTest {
         assertThat(outcomes).allMatch(Outcome::succeeded);
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'EXPIRED'")).isEqualTo(2);
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isEqualTo(2);
-        assertThat(count("""
-                SELECT COUNT(*) FROM seat s
-                JOIN orders o ON o.id = s.current_order_id
-                WHERE s.status = 'HELD' AND o.status = 'HELD' AND s.held_until = o.held_until AND s.held_until > NOW(6)
-                """)).isEqualTo(4);
+        for (int i = 0; i < 2; i++) {
+            List<Long> requested = seatIds.subList(i * 2, i * 2 + 2);
+            assertThat(jdbcTemplate.queryForList("""
+                    SELECT s.id FROM seat s
+                    JOIN orders o ON o.id = s.current_order_id
+                    WHERE o.buyer_id = ? AND s.status = 'HELD' AND o.status = 'HELD'
+                      AND s.held_until = o.held_until AND s.held_until > NOW(6)
+                    """, Long.class, i + 3L)).containsExactlyInAnyOrderElementsOf(requested);
+            assertThat(jdbcTemplate.queryForList("""
+                    SELECT os.seat_id FROM order_seat os
+                    JOIN orders o ON o.id = os.order_id
+                    WHERE o.buyer_id = ? AND o.status = 'HELD'
+                    """, Long.class, i + 3L)).containsExactlyInAnyOrderElementsOf(requested);
+        }
+        assertThat(count("SELECT COUNT(*) FROM order_seat")).isEqualTo(8);
     }
 
     @Test
