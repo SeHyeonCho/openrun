@@ -11,6 +11,8 @@ import com.openrun.reservation.booking.domain.SeatRepository;
 import com.openrun.reservation.booking.domain.SeatType;
 import com.openrun.reservation.booking.domain.Showtime;
 import com.openrun.reservation.booking.domain.ShowtimeRepository;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -23,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -31,7 +34,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-@SpringBootTest
+// 먼저 온 선점은 다음 선점이 이전 주문 앞에 올 때까지(최대 10초) 잠금을 기다린다.
+// 그사이 잠금 대기 상한(2초)에 걸려 실패하지 않게 이 테스트에서만 상한을 늘린다
+@SpringBootTest(properties = "spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = 30")
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
 class GeneralAdmissionHoldConcurrencyTest {
 
@@ -53,6 +58,9 @@ class GeneralAdmissionHoldConcurrencyTest {
 
     @Autowired
     private SeatRepository seatRepository;
+
+    @Autowired
+    private DataSource dataSource;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -104,6 +112,38 @@ class GeneralAdmissionHoldConcurrencyTest {
                 """)).isZero();
     }
 
+    @Test
+    @DisplayName("기한이 지난 두 주문의 자유석을 두 구매자가 엇갈리게 동시에 다시 선점해도 교착 없이 모두 성공한다")
+    void crossedExpiredOrdersAreHeldAgainWithoutDeadlock() throws Exception {
+        Showtime showtime = createGeneralShowtime();
+        List<Long> seatIds = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            seatIds.add(seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, String.valueOf(i))).getId());
+        }
+        jdbcTemplate.update("UPDATE seat SET status = 'NOT_FOR_SALE' WHERE id IN (?, ?)",
+                seatIds.get(1), seatIds.get(2));
+        holdTwoSeats(showtime, 1L);
+        jdbcTemplate.update("UPDATE seat SET status = 'AVAILABLE' WHERE status = 'NOT_FOR_SALE'");
+        holdTwoSeats(showtime, 2L);
+        jdbcTemplate.update("UPDATE orders SET held_until = NOW(6) - INTERVAL 1 MINUTE");
+
+        holdTwoSeatsEachMeetingAtOrderLock(showtime, seatIds);
+
+        assertThat(seatIdsInOrderOf(1L)).containsExactly(seatIds.get(0), seatIds.get(3));
+        assertThat(seatIdsInOrderOf(2L)).containsExactly(seatIds.get(1), seatIds.get(2));
+        assertThat(seatIdsInOrderOf(3L)).containsExactly(seatIds.get(0), seatIds.get(1));
+        assertThat(seatIdsInOrderOf(4L)).containsExactly(seatIds.get(2), seatIds.get(3));
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'EXPIRED' AND buyer_id IN (1, 2)")).isEqualTo(2);
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD' AND buyer_id IN (3, 4)")).isEqualTo(2);
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                JOIN orders o ON o.id = s.current_order_id
+                JOIN order_seat os ON os.order_id = o.id AND os.seat_id = s.id
+                WHERE s.status = 'HELD' AND o.status = 'HELD'
+                  AND s.held_until = o.held_until AND s.held_until > NOW(6)
+                """)).isEqualTo(4);
+    }
+
     private List<Attempt> runConcurrently(Showtime showtime) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(BUYERS);
         List<Attempt> attempts = new ArrayList<>();
@@ -136,6 +176,55 @@ class GeneralAdmissionHoldConcurrencyTest {
             assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
         return attempts;
+    }
+
+    // 두 선점이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다.
+    // 앞 선점이 남은 좌석을 모두 잠그면 뒤 선점은 주문까지 가지 못하므로, 좌석 기한은 두 석씩 차례로 지나게 한다
+    private void holdTwoSeatsEachMeetingAtOrderLock(Showtime showtime, List<Long> seatIds) throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (Connection blocker = dataSource.getConnection(); Statement statement = blocker.createStatement()) {
+            blocker.setAutoCommit(false);
+            blocker.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            statement.executeQuery("SELECT id FROM orders FOR UPDATE");
+            List<Future<?>> holds = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                jdbcTemplate.update("UPDATE seat SET held_until = NOW(6) - INTERVAL 1 MINUTE WHERE id IN (?, ?)",
+                        seatIds.get(i * 2), seatIds.get(i * 2 + 1));
+                long buyerId = i + 3L;
+                holds.add(executor.submit(() -> holdTwoSeats(showtime, buyerId)));
+                awaitWaitingForOrders(i + 1);
+            }
+            blocker.rollback();
+            for (Future<?> hold : holds) {
+                hold.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void awaitWaitingForOrders(int holds) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (count("""
+                SELECT COUNT(*) FROM information_schema.processlist
+                WHERE id <> CONNECTION_ID() AND (info LIKE 'update orders %' OR info LIKE '%from orders %for update%')
+                """) < holds) {
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    private void holdTwoSeats(Showtime showtime, long buyerId) {
+        holdService.hold(buyerId, UUID.randomUUID(),
+                new CreateOrderRequest(showtime.getId(), null, 2, "구매자" + buyerId));
+    }
+
+    private List<Long> seatIdsInOrderOf(long buyerId) {
+        return jdbcTemplate.queryForList("""
+                SELECT os.seat_id FROM order_seat os JOIN orders o ON o.id = os.order_id
+                WHERE o.buyer_id = ? ORDER BY os.seat_id
+                """, Long.class, buyerId);
     }
 
     private Map<Long, Long> seatCountsByBuyer() {
