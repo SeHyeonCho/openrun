@@ -963,6 +963,44 @@ class EnvironmentTest(unittest.TestCase):
         called.assert_not_called()
 
 
+class SwapUsageTest(unittest.TestCase):
+    """측정하는 동안 장비의 스왑 사용량을 기록한다(부하 측정 명세 4절). 판정에는 쓰지 않는다."""
+
+    def used(self, system, sysctl=None, meminfo=None):
+        opener = mock.mock_open(read_data=meminfo) if meminfo is not None else mock.Mock(side_effect=OSError('none'))
+        with mock.patch.object(run.platform, 'system', return_value=system), \
+                mock.patch.object(run, 'sysctl_value', return_value=sysctl), \
+                mock.patch('builtins.open', opener):
+            return run.swap_used_mb()
+
+    def test_reads_macos_and_linux(self):
+        """macOS는 vm.swapusage의 used를, Linux는 SwapTotal에서 SwapFree를 뺀 값을 MB로 읽는다"""
+        self.assertEqual(3764.31, self.used(
+            'Darwin', sysctl='total = 5120.00M  used = 3764.31M  free = 1355.69M  (encrypted)'))
+        self.assertEqual(1024, self.used(
+            'Linux', meminfo='MemTotal: 8000000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n'))
+
+    def test_unreadable_is_none(self):
+        """값을 읽지 못하면 None이다"""
+        self.assertIsNone(self.used('Darwin'))
+        self.assertIsNone(self.used('Linux'))
+        self.assertIsNone(self.used('Linux', meminfo='MemTotal: 8000000 kB\n'))
+
+    def test_monitor_keeps_start_end_and_max(self):
+        """처음 값, 마지막 값, 그사이 최댓값을 남기고, 읽지 못한 샘플은 건너뛴다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        self.assertIsNone(monitor.swap_mb)
+        for used in [100, None, 300, 200]:
+            monitor._record_swap(used)
+        self.assertEqual({'start': 100, 'end': 200, 'max': 300}, monitor.swap_mb)
+
+    def test_written_for_every_run(self):
+        """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
+        self.assertEqual('100 → 200MB(300MB)', run.swap_text({'swap_mb': {'start': 100, 'end': 200, 'max': 300}}))
+        self.assertEqual('확인 못 함', run.swap_text({'swap_mb': None}))
+        self.assertEqual('확인 못 함', run.swap_text({}))
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:

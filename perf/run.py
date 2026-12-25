@@ -294,6 +294,7 @@ def run_once(args, preset, jar, label, n):
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
+        run['swap_mb'] = monitor.swap_mb
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
@@ -648,7 +649,8 @@ class AppWatcher:
 
 
 class Monitor:
-    """k6의 CPU·메모리를 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+    """k6의 CPU·메모리와 장비의 스왑 사용량을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
+    스왑은 결과를 읽을 때 장비 상태를 보려고 기록만 하고, 읽지 못해도 판정에 넣지 않는다."""
 
     def __init__(self, k6, memory_limit_mb):
         self.k6, self.memory_limit_mb = k6, memory_limit_mb
@@ -657,6 +659,7 @@ class Monitor:
         self.memory_exceeded = False
         self.cpu_samples = 0
         self.memory_samples = 0
+        self.swap_mb = None
         self.error = None
         self.cores = os.cpu_count() or 1
         self._stop = threading.Event()
@@ -678,6 +681,7 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
+            self._record_swap(swap_used_mb())
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
@@ -697,6 +701,12 @@ class Monitor:
                 self.memory_exceeded = True
                 self.k6.send_signal(signal.SIGINT)
                 threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
+
+    def _record_swap(self, used):
+        if used is None:
+            return
+        first = self.swap_mb or {'start': used, 'max': used}
+        self.swap_mb = {'start': first['start'], 'end': used, 'max': max(first['max'], used)}
 
 
 def analyse_raw(path):
@@ -1001,6 +1011,21 @@ def memory_gb():
         return None
 
 
+def swap_used_mb():
+    """장비의 스왑 사용량(MB). macOS는 sysctl vm.swapusage, Linux는 /proc/meminfo에서 읽고, 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        used = re.search(r'used = ([\d.]+)M', sysctl_value('vm.swapusage') or '')
+        return float(used.group(1)) if used else None
+    try:
+        with open('/proc/meminfo') as f:
+            sizes = dict(re.findall(r'^(SwapTotal|SwapFree):\s+(\d+) kB$', f.read(), re.MULTILINE))
+    except OSError:
+        return None
+    if len(sizes) != 2:
+        return None
+    return (int(sizes['SwapTotal']) - int(sizes['SwapFree'])) / 1024
+
+
 def as_int(text):
     try:
         return int(text)
@@ -1096,6 +1121,8 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
                      f'{run.get("k6_memory_max_mb", 0):.0f}MB | {shutdown_text(run)} |')
+    lines += ['', '장비 스왑 사용량(k6가 도는 동안 시작 → 끝, 괄호는 최대): '
+              + ', '.join(f'반복 {run["n"]} {swap_text(run)}' for run in runs)]
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
@@ -1239,6 +1266,11 @@ def shutdown_text(run):
         return '-'
     seconds = run['shutdown_seconds']
     return f'{SHUTDOWN_LIMIT_SECONDS}초 넘음' if seconds is None else f'{seconds}초'
+
+
+def swap_text(run):
+    swap = run.get('swap_mb')
+    return UNKNOWN if swap is None else f'{swap["start"]:.0f} → {swap["end"]:.0f}MB({swap["max"]:.0f}MB)'
 
 
 def spread(values, digits=1, fmt=None):
