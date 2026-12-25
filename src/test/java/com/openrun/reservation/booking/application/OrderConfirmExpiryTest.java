@@ -18,7 +18,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -26,6 +33,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class, MutableClockConfiguration.class})
@@ -34,6 +42,8 @@ class OrderConfirmExpiryTest {
     private static final Instant OPENED_AT = Instant.parse("2026-11-04T10:00:00Z");
     private static final Instant HELD_UNTIL = OPENED_AT.plus(Duration.ofMinutes(10));
     private static final Instant JUST_BEFORE_HELD_UNTIL = HELD_UNTIL.minus(1, ChronoUnit.MICROS);
+    private static final List<String> BOOKING_TABLES = List.of("orders", "order_seat", "seat", "hold_request",
+            "showtime_buyer", "showtime_entry_sequence", "order_entry_number");
 
     @Autowired
     private OrderService orderService;
@@ -55,6 +65,9 @@ class OrderConfirmExpiryTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @Autowired
     private DatabaseCleaner databaseCleaner;
@@ -133,10 +146,105 @@ class OrderConfirmExpiryTest {
         assertThat(seatStatus(seatId)).isEqualTo("SOLD");
     }
 
+    @Test
+    @DisplayName("자유석 확정이 입장번호 차례를 기다리는 사이 선점 기한이 되면 ORDER_EXPIRED로 거부하고 주문, 좌석, 회차 순번을 바꾸지 않는다")
+    void rejectsGeneralConfirmThatWaitedForEntryNumberUntilHeldUntil() throws Exception {
+        Showtime showtime = createShowtime(SeatType.GENERAL);
+        String token = holdGeneralBehindConfirmedOrder(showtime);
+        Map<String, List<Map<String, Object>>> before = bookingRows();
+
+        Future<OrderResponse> confirm = confirmWhileEntrySequenceLocked(token, HELD_UNTIL);
+
+        assertThatThrownBy(() -> confirm.get(10, TimeUnit.SECONDS))
+                .cause()
+                .isInstanceOfSatisfying(OrderRejectedException.class,
+                        e -> assertThat(e.getRejection()).isEqualTo(OrderRejection.ORDER_EXPIRED));
+        assertThat(orderStatus(token)).isEqualTo("HELD");
+        assertThat(lastEntryNumber(showtime)).isEqualTo(1);
+        assertThat(bookingRows()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("자유석 확정이 선점 기한 직전에 입장번호 차례를 얻으면 확정하고 다음 번호를 받는다")
+    void confirmsGeneralOrderThatGotEntryNumberJustBeforeHeldUntil() throws Exception {
+        Showtime showtime = createShowtime(SeatType.GENERAL);
+        String token = holdGeneralBehindConfirmedOrder(showtime);
+
+        OrderResponse confirmed = confirmWhileEntrySequenceLocked(token, JUST_BEFORE_HELD_UNTIL)
+                .get(10, TimeUnit.SECONDS);
+
+        assertThat(confirmed.status().name()).isEqualTo("CONFIRMED");
+        assertThat(confirmed.entryNumbers()).containsExactly(2);
+        assertThat(orderStatus(token)).isEqualTo("CONFIRMED");
+        assertThat(jdbcTemplate.queryForList("SELECT status FROM seat WHERE current_order_id = ?", String.class,
+                orderIdOf(token))).containsExactly("SOLD");
+        assertThat(entryNumbersOf(token)).containsExactly(2);
+        assertThat(lastEntryNumber(showtime)).isEqualTo(2);
+    }
+
+    private String holdGeneralBehindConfirmedOrder(Showtime showtime) {
+        seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "1"));
+        seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "2"));
+        clock.setInstant(OPENED_AT);
+        CreateOrderRequest request = new CreateOrderRequest(showtime.getId(), null, 1, "밤산책");
+        orderService.confirm(2L, holdService.hold(2L, UUID.randomUUID(), request).token());
+        return holdService.hold(1L, UUID.randomUUID(), request).token();
+    }
+
+    private Future<OrderResponse> confirmWhileEntrySequenceLocked(String token, Instant releasedAt) throws Exception {
+        clock.setInstant(JUST_BEFORE_HELD_UNTIL.minusSeconds(1));
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> blocker = executor.submit(() -> transactionTemplate.executeWithoutResult(status -> {
+                jdbcTemplate.queryForList("SELECT last_number FROM showtime_entry_sequence FOR UPDATE");
+                locked.countDown();
+                awaitQuietly(release);
+            }));
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<OrderResponse> confirm = executor.submit(() -> orderService.confirm(1L, token));
+            waitUntilWaitingForEntrySequence();
+
+            clock.setInstant(releasedAt);
+            release.countDown();
+            blocker.get(10, TimeUnit.SECONDS);
+            return confirm;
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void waitUntilWaitingForEntrySequence() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.processlist
+                WHERE id <> CONNECTION_ID() AND info LIKE 'INSERT INTO showtime_entry_sequence%'
+                """, Integer.class) == 0) {
+            assertThat(System.nanoTime()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    private void awaitQuietly(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(30, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
     private Showtime createShowtime() {
+        return createShowtime(SeatType.RESERVED);
+    }
+
+    private Showtime createShowtime(SeatType seatType) {
         Performance performance = performanceRepository.save(Performance.create("확정 만료 테스트 공연", "테스트 공연장"));
         Instant startsAt = OPENED_AT.plus(Duration.ofDays(7));
-        return showtimeRepository.save(Showtime.create(performance, SeatType.RESERVED,
+        return showtimeRepository.save(Showtime.create(performance, seatType,
                 startsAt, startsAt.plus(Duration.ofHours(2)),
                 OPENED_AT.minus(Duration.ofHours(1)), 10, 4));
     }
@@ -157,6 +265,24 @@ class OrderConfirmExpiryTest {
 
     private Long orderIdOf(String token) {
         return jdbcTemplate.queryForObject("SELECT id FROM orders WHERE token = ?", Long.class, token);
+    }
+
+    private List<Integer> entryNumbersOf(String token) {
+        return jdbcTemplate.queryForList("""
+                SELECT e.entry_number FROM order_entry_number e
+                JOIN orders o ON o.id = e.order_id
+                WHERE o.token = ? ORDER BY e.entry_number
+                """, Integer.class, token);
+    }
+
+    private int lastEntryNumber(Showtime showtime) {
+        return jdbcTemplate.queryForObject("SELECT last_number FROM showtime_entry_sequence WHERE showtime_id = ?",
+                Integer.class, showtime.getId());
+    }
+
+    private Map<String, List<Map<String, Object>>> bookingRows() {
+        return BOOKING_TABLES.stream().collect(Collectors.toMap(table -> table,
+                table -> jdbcTemplate.queryForList("SELECT * FROM " + table + " ORDER BY 1, 2")));
     }
 
     private String seatStatus(Long seatId) {
