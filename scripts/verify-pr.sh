@@ -1,5 +1,5 @@
 #!/bin/bash
-# PR을 열기 전 검증. 지금 커밋에서 아래를 차례로 하고, 모두 통과하면 커밋 해시와 결과 요약을 기록한다.
+# PR을 열기 전과 리뷰를 반영한 커밋을 푸시하기 전의 검증. 지금 커밋에서 아래를 차례로 하고, 모두 통과하면 커밋 해시와 결과 요약을 기록한다.
 #   1. 작업 트리가 깨끗한지 확인한다(커밋하지 않은 변경은 검증 대상이 아니다)
 #   2. main 이후(이 브랜치의 PR이 있으면 그 PR에서도) frontend/가 바뀌었으면 npm ci, npm test, npm run build
 #   3. ./gradlew build --rerun-tasks (이전 결과를 재사용하지 않는다)
@@ -8,7 +8,7 @@
 #      회차 ID는 Compose MySQL에서 읽는다(계정은 컨테이너 안의 환경변수, .env는 읽지 않는다)
 # 기록은 .git/openrun-pr-check에 남고, gh pr create는 기록된 커밋이 지금 커밋일 때만 실행된다(.claude/hooks/bash_guard.py).
 # 검증하는 동안 같은 폴더에서 브랜치를 바꾸거나 파일을 고치지 않는다. 시작과 끝에만 비교하므로, 바꿨다가 되돌리면 알아채지 못한다.
-# Compose 서비스는 켜거나 끄지 않는다. MySQL이 꺼져 있으면 멈춘다(켜고 끄는 일은 /open-pr 절차가 사용자에게 묻고 한다).
+# Compose 서비스는 켜거나 끄지 않는다. MySQL이 꺼져 있으면 멈춘다(켜고 끄는 일은 /open-pr 절차가 한다).
 #
 # 사용: scripts/verify-pr.sh [--lock-held]
 #   --lock-held  /tmp/openrun-bootrun.lock을 부르는 쪽이 이미 잡았다. 없으면 이 스크립트가 잡고 끝날 때 푼다
