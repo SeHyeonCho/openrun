@@ -4,9 +4,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.openrun.reservation.DatabaseCleaner;
 import com.openrun.reservation.TestcontainersConfiguration;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -38,6 +42,9 @@ class GeneralSeatHoldQueryTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private DataSource dataSource;
 
     @Autowired
     private PlatformTransactionManager transactionManager;
@@ -74,6 +81,41 @@ class GeneralSeatHoldQueryTest {
             assertThat(find(showtimeId, 1)).hasSize(1);
             assertThat(rowsRead() - before).isLessThanOrEqualTo(SEATS);
         });
+    }
+
+    @Test
+    @DisplayName("취소 중인 좌석을 지나간 선점이 끝나지 않아도, 취소가 끝난 좌석은 다른 트랜잭션이 잡을 수 있다")
+    void findsSeatReleasedWhileAnotherHoldIsOpen() {
+        createShowtimes(EARLIER_SHOWTIMES, SEATS);
+        Long showtimeId = createShowtimes(1, SEATS);
+        Long firstSeatId = jdbcTemplate.queryForObject("SELECT MIN(id) FROM seat WHERE showtime_id = ?", Long.class,
+                showtimeId);
+        jdbcTemplate.update("""
+                UPDATE seat SET status = 'HELD', held_until = NOW(6) + INTERVAL 1 HOUR,
+                                current_order_id = (SELECT id FROM orders WHERE showtime_id = ?)
+                WHERE id = ?
+                """, showtimeId, firstSeatId);
+
+        inNewTransaction(() -> {
+            whileReleasing(firstSeatId, () -> assertThat(find(showtimeId, 1)).hasSize(1));
+            inNewTransaction(() -> assertThat(find(showtimeId, SEATS)).hasSize(SEATS - 1));
+        });
+    }
+
+    private void whileReleasing(Long seatId, Runnable work) {
+        try (Connection canceller = dataSource.getConnection();
+                PreparedStatement release = canceller.prepareStatement("""
+                        UPDATE seat SET status = 'AVAILABLE', held_until = NULL, current_order_id = NULL
+                        WHERE id = ?
+                        """)) {
+            canceller.setAutoCommit(false);
+            release.setLong(1, seatId);
+            release.executeUpdate();
+            work.run();
+            canceller.commit();
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private List<Seat> find(Long showtimeId, int count) {
