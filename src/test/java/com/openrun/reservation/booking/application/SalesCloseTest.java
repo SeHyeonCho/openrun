@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -198,6 +200,26 @@ class SalesCloseTest {
 
         assertSalesClosed(result);
         assertThat(dbState(seatId)).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @EnumSource(SeatType.class)
+    @DisplayName("기한이 지난 이전 주문의 잠금을 기다리는 사이 마감이 지나면 SALES_CLOSED로 거부하고 이전 주문과 좌석은 그대로다")
+    void holdThatWaitedForPreviousOrderLockPastSalesCloseIsRejected(SeatType seatType) throws Exception {
+        Showtime showtime = createShowtime(seatType);
+        Long seatId = saveSeat(showtime, seatType, "1");
+        CreateOrderRequest request = seatType == SeatType.RESERVED ? reserved(showtime, seatId) : general(showtime, 1);
+        clock.setInstant(JUST_BEFORE_CLOSE.minus(Duration.ofMinutes(HOLD_MINUTES)));
+        holdService.hold(2L, UUID.randomUUID(), request);
+        clock.setInstant(JUST_BEFORE_CLOSE);
+        Map<String, Object> before = dbState(seatId);
+
+        Throwable result = holdWhileBlocked(() -> jdbcTemplate.queryForList("SELECT id FROM orders FOR UPDATE"),
+                "select%from orders%for update%", request);
+
+        assertSalesClosed(result);
+        assertThat(dbState(seatId)).isEqualTo(before);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM orders", String.class)).isEqualTo("HELD");
     }
 
     @Test

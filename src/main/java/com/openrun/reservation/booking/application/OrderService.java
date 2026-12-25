@@ -127,7 +127,9 @@ public class OrderService {
             rejectSeatsOutsideShowtime(showtime, request.seatIds(), seats);
             rejectUnavailableSeats(seats, now);
         }
-        expirePreviousOrders(seats, now);
+        List<Order> previousOrders = lockPreviousOrders(seats, now);
+        rejectIfSalesClosed(showtime, clock.instant());
+        previousOrders.forEach(Order::expire);
 
         Order order = orderRepository.save(Order.hold(showtime, buyerId, request.buyerName(), now));
         seats.forEach(seat -> seat.hold(order, now));
@@ -246,14 +248,12 @@ public class OrderService {
         }
     }
 
-    private void expirePreviousOrders(List<Seat> seats, Instant now) {
+    private List<Order> lockPreviousOrders(List<Seat> seats, Instant now) {
         List<Long> previousOrderIds = seats.stream()
                 .filter(seat -> seat.isHoldExpiredAt(now))
                 .map(seat -> seat.getCurrentOrder().getId())
                 .distinct()
                 .toList();
-        if (!previousOrderIds.isEmpty()) {
-            orderRepository.findAllByIdForUpdate(previousOrderIds).forEach(Order::expire);
-        }
+        return previousOrderIds.isEmpty() ? List.of() : orderRepository.findAllByIdForUpdate(previousOrderIds);
     }
 }
