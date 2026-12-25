@@ -182,6 +182,29 @@ class OrderConfirmExpiryTest {
         assertThat(lastEntryNumber(showtime)).isEqualTo(2);
     }
 
+    @Test
+    @DisplayName("이미 선점 기한이 된 자유석 확정은 입장번호 차례를 기다리지 않고 ORDER_EXPIRED로 거부한다")
+    void rejectsExpiredGeneralConfirmWithoutWaitingForEntryNumber() throws Exception {
+        Showtime showtime = createShowtime(SeatType.GENERAL);
+        String token = holdGeneralBehindConfirmedOrder(showtime);
+        clock.setInstant(HELD_UNTIL);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            transactionTemplate.executeWithoutResult(status -> {
+                lockEntrySequence();
+                Future<OrderResponse> confirm = executor.submit(() -> orderService.confirm(1L, token));
+                assertThatThrownBy(() -> confirm.get(10, TimeUnit.SECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(OrderRejectedException.class,
+                                e -> assertThat(e.getRejection()).isEqualTo(OrderRejection.ORDER_EXPIRED));
+            });
+        } finally {
+            executor.shutdown();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
     private String holdGeneralBehindConfirmedOrder(Showtime showtime) {
         seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "1"));
         seatRepository.save(Seat.forSale(showtime, SeatType.GENERAL, "2"));
@@ -198,7 +221,7 @@ class OrderConfirmExpiryTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             Future<?> blocker = executor.submit(() -> transactionTemplate.executeWithoutResult(status -> {
-                jdbcTemplate.queryForList("SELECT last_number FROM showtime_entry_sequence FOR UPDATE");
+                lockEntrySequence();
                 locked.countDown();
                 awaitQuietly(release);
             }));
@@ -215,6 +238,10 @@ class OrderConfirmExpiryTest {
             executor.shutdown();
             assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    private void lockEntrySequence() {
+        jdbcTemplate.queryForList("SELECT last_number FROM showtime_entry_sequence FOR UPDATE");
     }
 
     private void waitUntilWaitingForEntrySequence() throws InterruptedException {
