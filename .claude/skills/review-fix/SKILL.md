@@ -13,10 +13,10 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 
 ## 절차
 
-Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를 건너뛰기도 해서 아래가 다르다.
+Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를 건너뛰기도 해서 아래 세 가지가 다르다.
 
-- 본문을 고치는 8번과 9번은 하지 않는다
-- 10번은 PR 마지막 커밋의 CodeRabbit 체크가 끝나면 한다. 리뷰를 건너뛴 것도 끝난 것으로 본다
+- 본문을 고치는 8번과 9번은 하지 않는다. 스레드가 없는 지적을 반영하지 않기로 했으면 그 이유는 PR 댓글로 남긴다
+- 10번은 PR 마지막 커밋의 CodeRabbit 체크가 끝나면 한다. 봇이 연 PR이라는 이유로 리뷰를 건너뛴 것도 끝난 것으로 본다. 한도에 걸려 건너뛴 것은 맨 아래 "CodeRabbit이 예상과 다르게 동작할 때"를 따른다
 - 머지를 묻는 조건은 11번 대신 CLAUDE.md "의존성 갱신 PR"을 따른다
 
 1. 해결되지 않은 리뷰 스레드를 가져온다. `<번호>`는 위 PR 번호다.
