@@ -92,25 +92,9 @@ class GeneralAdmissionHoldConcurrencyTest {
         assertThat(heldBySuccesses).isPositive().isLessThanOrEqualTo(SEATS_FOR_SALE);
         assertThat(attempts).filteredOn(attempt -> !attempt.succeeded())
                 .allMatch(attempt -> attempt.rejection() == SeatHoldRejection.SEAT_NOT_AVAILABLE);
-        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD'")).isEqualTo(heldBySuccesses);
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'NOT_FOR_SALE'")).isEqualTo(SEATS_NOT_FOR_SALE);
         assertThat(count("SELECT COUNT(*) FROM orders")).isEqualTo(succeeded.size());
-        assertThat(seatCountsByBuyer()).isEqualTo(succeeded.stream()
-                .collect(Collectors.toMap(Attempt::buyerId, attempt -> (long) attempt.quantity())));
-        assertThat(count("""
-                SELECT COUNT(*) FROM seat s JOIN orders o ON o.id = s.current_order_id
-                WHERE s.status = 'HELD' AND s.held_until = o.held_until
-                """)).isEqualTo(heldBySuccesses);
-        assertThat(count("""
-                SELECT COUNT(*) FROM order_seat os JOIN seat s ON s.id = os.seat_id
-                WHERE s.current_order_id IS NULL OR s.current_order_id <> os.order_id
-                """)).isZero();
-        assertThat(count("""
-                SELECT COUNT(*) FROM seat s
-                WHERE s.status = 'HELD'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM order_seat os WHERE os.seat_id = s.id AND os.order_id = s.current_order_id)
-                """)).isZero();
+        assertEachSuccessOwnsItsSeats(succeeded);
     }
 
     @Test
@@ -155,9 +139,31 @@ class GeneralAdmissionHoldConcurrencyTest {
         List<Attempt> attempts = runConcurrently(showtime, SEATS_FOR_SALE, i -> 1);
 
         assertThat(attempts).filteredOn(attempt -> !attempt.succeeded()).isEmpty();
-        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD'")).isEqualTo(SEATS_FOR_SALE);
+        assertEachSuccessOwnsItsSeats(attempts);
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'AVAILABLE'")).isZero();
         assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'SOLD'")).isEqualTo(490);
+    }
+
+    private void assertEachSuccessOwnsItsSeats(List<Attempt> succeeded) {
+        int held = succeeded.stream().mapToInt(Attempt::quantity).sum();
+        assertThat(count("SELECT COUNT(*) FROM seat WHERE status = 'HELD'")).isEqualTo(held);
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isEqualTo(succeeded.size());
+        assertThat(seatCountsByBuyer()).isEqualTo(succeeded.stream()
+                .collect(Collectors.toMap(Attempt::buyerId, attempt -> (long) attempt.quantity())));
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s JOIN orders o ON o.id = s.current_order_id
+                WHERE s.status = 'HELD' AND s.held_until = o.held_until
+                """)).isEqualTo(held);
+        assertThat(count("""
+                SELECT COUNT(*) FROM order_seat os JOIN seat s ON s.id = os.seat_id
+                WHERE s.current_order_id IS NULL OR s.current_order_id <> os.order_id
+                """)).isZero();
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                WHERE s.status = 'HELD'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM order_seat os WHERE os.seat_id = s.id AND os.order_id = s.current_order_id)
+                """)).isZero();
     }
 
     private void insertSeats(Showtime showtime, int sold, int available) {
