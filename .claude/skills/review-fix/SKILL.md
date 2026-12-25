@@ -16,7 +16,7 @@ allowed-tools: Bash(gh pr view *) Bash(gh api graphql *) Bash(gh run list *) Bas
 Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를 건너뛰기도 해서 아래 세 가지가 다르다.
 
 - 본문을 고치는 8번과 9번은 하지 않는다. 스레드가 없는 지적을 반영하지 않기로 했으면 그 이유는 PR 댓글로 남긴다
-- 10번은 PR 마지막 커밋의 CodeRabbit 체크가 끝나면 한다. 봇이 연 PR이라는 이유로 리뷰를 건너뛴 것도 끝난 것으로 본다. 한도에 걸려 건너뛴 것은 맨 아래 "CodeRabbit이 예상과 다르게 동작할 때"를 따른다
+- 10번은 PR 마지막 커밋의 CodeRabbit 체크가 끝나면 한다(6번 명령). 봇이 연 PR이라는 이유로 리뷰를 건너뛴 것도 끝난 것으로 본다. 한도에 걸려 건너뛴 것은 맨 아래 "CodeRabbit이 예상과 다르게 동작할 때"를 따른다
 - 머지를 묻는 조건은 11번 대신 CLAUDE.md "의존성 갱신 PR"을 따른다
 
 1. 지적을 모은다. 지적은 해결되지 않은 스레드, 리뷰 본문에만 있는 지적, 통과하지 못한 사전 병합 체크를 모두 말한다. 스레드는 아래 명령으로 가져온다. `<번호>`는 위 PR 번호다.
@@ -58,7 +58,8 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 3번 판단 표를 보여 줄 때 함께 고칠 곳과 점검했지만 고치지 않은 곳을 같이 적는다
 5. 반영한 커밋을 `/open-pr` 4·5번대로 검증한다(`scripts/verify-pr.sh`). 서버 빌드만 따로 돌리면 화면 테스트와 앱 실행 확인이 이전 커밋의 결과로 남는다. 통과하지 못하면 push하지 않고 보고한다.
 6. push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
-   - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라 PR의 CodeRabbit 체크 상태(`gh pr checks`)와 새 리뷰의 커밋 해시가 PR 마지막 커밋과 같은지로 판단한다
+   - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라, PR 마지막 커밋의 CodeRabbit 체크가 `completed success`이고 새 리뷰의 커밋(1번 리뷰 명령)이 PR 마지막 커밋과 같은지로 판단한다. `completed`인데 `success`가 아니면 그 커밋을 리뷰하지 않은 것이고, 까닭은 뒤에 나오는 체크 제목에 있다(`Review rate limited`는 한도, `bot user not eligible for review`는 봇이 연 PR):
+     `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | select(.name == "CodeRabbit") | "\(.status) \(.conclusion) \(.output.title)"'`
 7. 모든 스레드에 답글을 달고 무엇을 썼는지 알린다. 말투는 CLAUDE.md의 CodeRabbit 답글 규칙(반말, 이유를 앞에, 평가로 시작하지 않음)을 따른다:
    `timeout 30 gh api -X POST 'repos/{owner}/{repo}/pulls/<번호>/comments/<databaseId>/replies' -f body='<답글>'`
    - 반영한 스레드에는 무엇을 고쳤는지 커밋 해시와 함께 쓴다
@@ -84,5 +85,5 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
 - `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크 가운데 `적용된 마이그레이션 불변`은 `error` 모드라 실패하거나 결론을 내지 못하면 승인하지 않고, 나머지는 `warning` 모드라 실패해도 승인을 막지 않는다
 - 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`는 쓰지 않는다
 - 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤(체크 완료, 새 리뷰가 그 커밋) 묻지 않고 요청 댓글과 CodeRabbit의 "Action performed"·"Action not completed" 답을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
-- 커밋 상태가 `Review rate limited`이면 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다
+- CodeRabbit 체크 제목이 `Review rate limited`이면(6번 명령) 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 남은 시간은 요약 댓글의 `Next included review available in`에 나온다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다
 - 위 방법으로도 리뷰나 승인을 받을 수 없으면(리뷰에서 빠지는 파일만 바꿨거나, 반박한 스레드를 CodeRabbit이 계속 열어 두는 경우 등) 계속 기다리지 않고 까닭을 알리고 어떻게 할지 묻는다
