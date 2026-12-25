@@ -156,12 +156,14 @@ public class OrderService {
                 throw new OrderRejectedException(OrderRejection.ORDER_CANCELLED, "취소한 주문은 확정할 수 없습니다.");
             }
             rejectIfNotConfirmable(order, now);
-            List<OrderEntryNumber> entryNumbers = reserveEntryNumbers(order, seats.size());
-            now = clock.instant();
-            rejectIfNotConfirmable(order, now);
+            if (order.getShowtime().isGeneralAdmission()) {
+                List<OrderEntryNumber> entryNumbers = reserveEntryNumbers(order, seats.size());
+                now = clock.instant();
+                rejectIfNotConfirmable(order, now);
+                orderEntryNumberRepository.saveAll(entryNumbers);
+            }
             order.confirm(now);
             seats.forEach(seat -> seat.confirm(order));
-            orderEntryNumberRepository.saveAll(entryNumbers);
         }
         return OrderResponse.of(order, seats.size(), orderEntryNumberRepository.findEntryNumbersByOrderId(orderId),
                 buyerId, now);
@@ -207,11 +209,7 @@ public class OrderService {
     }
 
     private List<OrderEntryNumber> reserveEntryNumbers(Order order, int quantity) {
-        Showtime showtime = order.getShowtime();
-        if (!showtime.isGeneralAdmission()) {
-            return List.of();
-        }
-        int first = entrySequence.reserve(showtime.getId(), quantity);
+        int first = entrySequence.reserve(order.getShowtime().getId(), quantity);
         return IntStream.range(first, first + quantity)
                 .mapToObj(number -> OrderEntryNumber.of(order, number))
                 .toList();

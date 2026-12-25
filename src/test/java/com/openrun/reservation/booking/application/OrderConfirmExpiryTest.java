@@ -147,6 +147,22 @@ class OrderConfirmExpiryTest {
     }
 
     @Test
+    @DisplayName("지정석 확정은 잠금을 모두 잡은 뒤 읽은 시각으로 한 번만 판단해, 그 직후 선점 기한이 되어도 확정한다")
+    void confirmsReservedOrderByTimeReadOnceAfterLocks() {
+        Showtime showtime = createShowtime();
+        Long seatId = saveSeat(showtime, "A1");
+        String token = holdAtOpening(showtime, seatId);
+
+        clock.setInstant(JUST_BEFORE_HELD_UNTIL);
+        clock.setInstantAfterNextRead(HELD_UNTIL);
+        OrderResponse confirmed = orderService.confirm(1L, token);
+
+        assertThat(confirmed.status().name()).isEqualTo("CONFIRMED");
+        assertThat(orderStatus(token)).isEqualTo("CONFIRMED");
+        assertThat(seatStatus(seatId)).isEqualTo("SOLD");
+    }
+
+    @Test
     @DisplayName("자유석 확정이 입장번호 차례를 기다리는 사이 선점 기한이 되면 ORDER_EXPIRED로 거부하고 주문, 좌석, 회차 순번을 바꾸지 않는다")
     void rejectsGeneralConfirmThatWaitedForEntryNumberUntilHeldUntil() throws Exception {
         Showtime showtime = createShowtime(SeatType.GENERAL);
