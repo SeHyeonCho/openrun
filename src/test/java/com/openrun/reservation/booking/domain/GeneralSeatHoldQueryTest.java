@@ -71,15 +71,15 @@ class GeneralSeatHoldQueryTest {
     }
 
     @Test
-    @DisplayName("다른 회차의 좌석을 읽지 않는다")
-    void doesNotReadSeatsOfOtherShowtimes() {
+    @DisplayName("앞에 다른 회차의 좌석이 많아도 한 석을 잡으면서 한 행만 읽는다")
+    void readsOneRowToFindOneSeat() {
         createShowtimes(EARLIER_SHOWTIMES, SEATS);
         Long showtimeId = createShowtimes(1, SEATS);
 
         inNewTransaction(() -> {
             long before = rowsRead();
             assertThat(find(showtimeId, 1)).hasSize(1);
-            assertThat(rowsRead() - before).isLessThanOrEqualTo(SEATS);
+            assertThat(rowsRead() - before).isEqualTo(1);
         });
     }
 
@@ -123,10 +123,8 @@ class GeneralSeatHoldQueryTest {
     }
 
     private long rowsRead() {
-        return jdbcTemplate.query("""
-                SHOW SESSION STATUS
-                WHERE Variable_name IN ('Handler_read_first', 'Handler_read_key', 'Handler_read_next')
-                """, (rs, row) -> rs.getLong("Value")).stream().mapToLong(Long::longValue).sum();
+        return jdbcTemplate.query("SHOW SESSION STATUS LIKE 'Handler_read%'", (rs, row) -> rs.getLong("Value"))
+                .stream().mapToLong(Long::longValue).sum();
     }
 
     private void inNewTransaction(Runnable work) {
