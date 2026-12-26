@@ -45,58 +45,64 @@ const lateArrivals = new Counter('late_arrivals');
 const lateLogins = new Counter('late_logins');
 const loginRetries = new Counter('login_retries');
 
-const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'], login_retries: ['count>=0'] };
-for (const kind of KINDS) {
-    thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
-    thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
-    for (const reason of ['5xx', 'no_response']) {
-        thresholds[`failed_requests{kind:${kind},reason:${reason}}`] = ['count>=0'];
-    }
-    for (const phase of ['rush', 'after']) {
-        thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
-    }
-}
-for (const phase of ['warmup', 'rush', 'after']) {
-    for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
-        thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
-    }
-}
-for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
-    thresholds[`hold_results{result:${result}}`] = ['count>=0'];
-}
-for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
-    'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
-    thresholds[`session_steps{step:${step}}`] = ['count>=0'];
-}
+// k6는 이 파일의 함수 밖 코드를 세션마다 한 번씩 실행하고, 옵션은 첫 실행(__VU가 0)에서만 읽는다.
+// 그때만 만들어, 결과 요약용 설정 100여 개가 세션마다 메모리에 남지 않게 한다
+export const options = __VU === 0 ? buildOptions() : {};
 
-export const options = {
-    // 세션이 끝나면 그 세션의 연결을 닫는다. 떠난 구매자의 연결이 서버의 연결 수를 차지하지 않게 한다(2.4절)
-    noVUConnectionReuse: true,
-    setupTimeout: '180s',
-    summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
-    thresholds,
-    scenarios: {
-        warmup: {
-            executor: 'constant-arrival-rate',
-            exec: 'warmup',
-            startTime: `${SETTLE_SECONDS}s`,
-            rate: 1,
-            timeUnit: '1s',
-            duration: `${WARMUP_SECONDS}s`,
-            preAllocatedVUs: 5,
-            maxVUs: 20,
-            gracefulStop: '10s',
+function buildOptions() {
+    const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'], login_retries: ['count>=0'] };
+    for (const kind of KINDS) {
+        thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
+        thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
+        for (const reason of ['5xx', 'no_response']) {
+            thresholds[`failed_requests{kind:${kind},reason:${reason}}`] = ['count>=0'];
+        }
+        for (const phase of ['rush', 'after']) {
+            thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
+        }
+    }
+    for (const phase of ['warmup', 'rush', 'after']) {
+        for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
+            thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
+        }
+    }
+    for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
+        thresholds[`hold_results{result:${result}}`] = ['count>=0'];
+    }
+    for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
+        'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
+        thresholds[`session_steps{step:${step}}`] = ['count>=0'];
+    }
+
+    return {
+        // 세션이 끝나면 그 세션의 연결을 닫는다. 떠난 구매자의 연결이 서버의 연결 수를 차지하지 않게 한다(2.4절)
+        noVUConnectionReuse: true,
+        setupTimeout: '180s',
+        summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
+        thresholds,
+        scenarios: {
+            warmup: {
+                executor: 'constant-arrival-rate',
+                exec: 'warmup',
+                startTime: `${SETTLE_SECONDS}s`,
+                rate: 1,
+                timeUnit: '1s',
+                duration: `${WARMUP_SECONDS}s`,
+                preAllocatedVUs: 5,
+                maxVUs: 20,
+                gracefulStop: '10s',
+            },
+            session: {
+                executor: 'per-vu-iterations',
+                exec: 'session',
+                vus: SESSIONS,
+                iterations: 1,
+                maxDuration: `${PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
+                gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
+            },
         },
-        session: {
-            executor: 'per-vu-iterations',
-            exec: 'session',
-            vus: SESSIONS,
-            iterations: 1,
-            maxDuration: `${PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
-            gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
-        },
-    },
-};
+    };
+}
 
 export function setup() {
     if (!LOADTEST_TOKEN) {
