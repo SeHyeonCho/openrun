@@ -193,9 +193,11 @@ export function session(data) {
 }
 
 function buyerOf(index, buyerIds) {
-    const owner = Math.floor((index * buyerIds.length) / SESSIONS);
-    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * buyerIds.length) / SESSIONS);
-    return firstOfOwner ? buyerIds[owner] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
+    const count = buyerIds.length / BUYER_ID_LENGTH;
+    const owner = Math.floor((index * count) / SESSIONS);
+    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * count) / SESSIONS);
+    const position = firstOfOwner ? owner : Math.floor(Math.random() * count);
+    return buyerIds.slice(position * BUYER_ID_LENGTH, (position + 1) * BUYER_ID_LENGTH);
 }
 
 function holdWithOneRetry(ctx, desired) {
@@ -407,8 +409,10 @@ function groupOf(kind) {
 }
 
 const BUYER_ID = /^b_[A-Za-z0-9_-]{22}$/;
+const BUYER_ID_LENGTH = 24;
 
-// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
+// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다.
+// k6는 setup()이 돌려준 값을 VU마다 복사하므로, 구매자 ID는 배열이 아니라 이어 붙인 문자열 하나로 넘겨 메모리를 줄인다
 function datasetOf(res) {
     let body;
     try {
@@ -423,7 +427,7 @@ function datasetOf(res) {
         return null;
     }
     return { performanceId: body.performanceId, showtimeId: body.showtimeId,
-        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.slice() };
+        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.join('') };
 }
 
 function problemCode(res) {
