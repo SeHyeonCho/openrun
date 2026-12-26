@@ -43,7 +43,8 @@ APP_ADDRESS = '127.0.0.1'
 BASE_URL = f'http://{APP_ADDRESS}:8080'
 PROMETHEUS_URL = 'http://localhost:9090'
 GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
-WARMUP_SECONDS = 60
+# perf/k6/hold-session.js의 구간 길이. 준비 구간은 SETTLE_SECONDS와 WARMUP_SECONDS를 더한 값이다
+PREPARE_SECONDS = 120
 AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
 # 지정석 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved의 값): (결과 파일 이름 끝, 결과 요약 제목)
@@ -375,7 +376,7 @@ def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
     if missing:
         run['server_peaks_missing'] = missing
     if run['server_peaks'] is not None:
-        start = rush_start_ms - WARMUP_SECONDS * 1000
+        start = rush_start_ms - PREPARE_SECONDS * 1000
         end = rush_end_ms + AFTER_SECONDS * 1000
         run['dashboard_url'] = f'{GRAFANA_DASHBOARD_URL}?orgId=1&from={start}&to={end}'
 

@@ -5,6 +5,7 @@
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -1051,6 +1052,24 @@ def fake_prometheus(up, app=2.0, mysql=0.0):
             return up
         return mysql if 'job="mysql"' in query else app
     return value
+
+
+class PhaseLengthTest(unittest.TestCase):
+    """구간 길이는 k6 스크립트와 run.py에 따로 있다. 한쪽만 바뀌면 결과에 남긴 대시보드 주소가 다른 구간을 연다."""
+
+    def test_same_as_k6_script(self):
+        """준비 구간과 소진 뒤 구간의 길이가 k6 스크립트와 같다"""
+        with open(run.SCRIPT, encoding='utf-8') as f:
+            seconds = dict(re.findall(r'^const (SETTLE|WARMUP|AFTER)_SECONDS = (\d+);$', f.read(), re.MULTILINE))
+        self.assertEqual(run.PREPARE_SECONDS, int(seconds['SETTLE']) + int(seconds['WARMUP']))
+        self.assertEqual(run.AFTER_SECONDS, int(seconds['AFTER']))
+
+    def test_dashboard_covers_whole_run(self):
+        """대시보드 주소는 준비 구간 시작(러시 2분 전)부터 측정 끝(러시가 끝나고 3분 뒤)까지를 연다"""
+        result = {}
+        with mock.patch.object(run, 'collect_rush_peaks', return_value=({}, None)):
+            run.record_rush_window(result, 1_000_000, 1_010_000, 10)
+        self.assertTrue(result['dashboard_url'].endswith('from=880000&to=1190000'), result['dashboard_url'])
 
 
 class RushPeaksTest(unittest.TestCase):

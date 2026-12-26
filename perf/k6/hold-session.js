@@ -16,7 +16,10 @@ const BUYERS = Number(__ENV.BUYERS);
 const SESSIONS = Number(__ENV.SESSIONS);
 const RUSH_SECONDS = Number(__ENV.RUSH_SECONDS);
 
+// 준비 구간은 2분이다(2.3절). 앞 1분에는 k6가 세션을 모두 띄우느라 멈출 수 있어 요청을 보내지 않고, 뒤 1분에 서버를 데우고 로그인한다
+const SETTLE_SECONDS = 60;
 const WARMUP_SECONDS = 60;
+const PREPARE_SECONDS = SETTLE_SECONDS + WARMUP_SECONDS;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
 const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - 10;
@@ -73,6 +76,7 @@ export const options = {
         warmup: {
             executor: 'constant-arrival-rate',
             exec: 'warmup',
+            startTime: `${SETTLE_SECONDS}s`,
             rate: 1,
             timeUnit: '1s',
             duration: `${WARMUP_SECONDS}s`,
@@ -85,7 +89,7 @@ export const options = {
             exec: 'session',
             vus: SESSIONS,
             iterations: 1,
-            maxDuration: `${WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
+            maxDuration: `${PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
             gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
         },
     },
@@ -98,7 +102,7 @@ export function setup() {
     const jar = new http.CookieJar();
     http.get(`${BASE_URL}/api/me`, { jar, tags: { kind: 'setup' } });
     const setupStartedAt = Date.now();
-    const salesOpenAt = new Date(setupStartedAt + (WARMUP_SECONDS - 1) * 1000);
+    const salesOpenAt = new Date(setupStartedAt + (PREPARE_SECONDS - 1) * 1000);
     const salesCloseAt = new Date(setupStartedAt + 60 * 60 * 1000);
     const request = { seatType: SEAT_TYPE, buyers: BUYERS, salesOpenAt, salesCloseAt };
     if (SEAT_TYPE === 'RESERVED') {
@@ -124,9 +128,9 @@ export function setup() {
     return {
         dataset,
         salesOpenAt: salesOpenAt.toISOString(),
-        rushStart: startedAt + WARMUP_SECONDS * 1000,
-        rushEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS) * 1000,
-        measureEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS) * 1000,
+        rushStart: startedAt + PREPARE_SECONDS * 1000,
+        rushEnd: startedAt + (PREPARE_SECONDS + RUSH_SECONDS) * 1000,
+        measureEnd: startedAt + (PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS) * 1000,
     };
 }
 
