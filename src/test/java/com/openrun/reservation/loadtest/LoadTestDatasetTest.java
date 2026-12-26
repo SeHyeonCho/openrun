@@ -125,6 +125,23 @@ class LoadTestDatasetTest {
     }
 
     @Test
+    @DisplayName("측정용 구매자 ID는 준비할 때마다 다른 앞부분에 1부터 시작하는 여섯 자리 번호를 붙인 값이다")
+    void numbersLoadTestBuyerIds() throws Exception {
+        String body = """
+                {"seatType": "GENERAL", "seats": 1, "buyers": 3,
+                 "salesOpenAt": "%s", "salesCloseAt": "%s"}
+                """.formatted(SALES_OPEN_AT, SALES_CLOSE_AT);
+
+        List<String> first = prepare(body).buyerIds();
+        List<String> second = prepare(body).buyerIds();
+
+        String prefix = first.getFirst().substring(0, 18);
+        assertThat(prefix).matches("b_[A-Za-z0-9_-]{16}");
+        assertThat(first).containsExactly(prefix + "000001", prefix + "000002", prefix + "000003");
+        assertThat(second.getFirst()).doesNotStartWith(prefix);
+    }
+
+    @Test
     @DisplayName("다시 준비하면 이전 측정의 주문·선점 요청 기록·구매자를 지우고, 측정용이 아닌 데이터는 제목이 같아도 그대로 둔다")
     void replacesOnlyLoadTestData() throws Exception {
         Showtime other = otherShowtime("직접 만든 공연");

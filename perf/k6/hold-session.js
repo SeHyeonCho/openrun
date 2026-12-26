@@ -124,7 +124,7 @@ export function setup() {
     // 키를 담은 요청의 응답 본문은 받은 쪽이 키를 되돌려 줄 수 있어, 실패 메시지와 요약(setup_data)에 그대로 남기지 않는다
     const dataset = res.status === 200 ? datasetOf(res) : null;
     if (!dataset) {
-        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
+        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 번호가 이어지는 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
         exec.test.abort(`측정 데이터 준비 실패: ${res.status}. ${reason}`);
     }
     const startedAt = Date.now();
@@ -143,7 +143,7 @@ export function warmup(data) {
 
 export function session(data) {
     const index = exec.scenario.iterationInTest;
-    const buyerId = buyerOf(index, data.dataset.buyerIds);
+    const buyerId = buyerOf(index, data.dataset);
     const ctx = { data, jar: new http.CookieJar(), buyerId };
     const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
     sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
@@ -199,12 +199,14 @@ export function session(data) {
     }
 }
 
-function buyerOf(index, buyerIds) {
-    const count = buyerIds.length / BUYER_ID_LENGTH;
-    const owner = Math.floor((index * count) / SESSIONS);
-    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * count) / SESSIONS);
-    const position = firstOfOwner ? owner : Math.floor(Math.random() * count);
-    return buyerIds.slice(position * BUYER_ID_LENGTH, (position + 1) * BUYER_ID_LENGTH);
+function buyerOf(index, dataset) {
+    const owner = Math.floor((index * dataset.buyers) / SESSIONS);
+    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * dataset.buyers) / SESSIONS);
+    return buyerIdAt(dataset, firstOfOwner ? owner : Math.floor(Math.random() * dataset.buyers));
+}
+
+function buyerIdAt(dataset, position) {
+    return dataset.buyerIdPrefix + String(position + 1).padStart(BUYER_NUMBER_DIGITS, '0');
 }
 
 function holdWithOneRetry(ctx, desired) {
@@ -435,11 +437,12 @@ function groupOf(kind) {
     return READ_KINDS.has(kind) ? 'read' : 'write';
 }
 
-const BUYER_ID = /^b_[A-Za-z0-9_-]{22}$/;
-const BUYER_ID_LENGTH = 24;
+// 측정용 구매자 ID는 측정 데이터마다 다른 앞부분에 1부터 시작하는 여섯 자리 번호를 붙인 값이다(LoadTestBuyerService).
+// k6는 setup()이 돌려준 값을 세션마다 복사하므로, 구매자 목록 대신 앞부분과 구매자 수만 넘기고 세션이 자기 ID를 만든다
+const BUYER_ID_PREFIX = /^b_[A-Za-z0-9_-]{16}$/;
+const BUYER_NUMBER_DIGITS = 6;
 
-// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다.
-// k6는 setup()이 돌려준 값을 VU마다 복사하므로, 구매자 ID는 배열이 아니라 이어 붙인 문자열 하나로 넘겨 메모리를 줄인다
+// 측정에 쓰는 값만, 앱이 만드는 모양(양의 정수, 번호가 이어지는 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
 function datasetOf(res) {
     let body;
     try {
@@ -449,12 +452,15 @@ function datasetOf(res) {
     }
     const ids = ['performanceId', 'showtimeId', 'warmupPerformanceId'];
     if (!body || ids.some((key) => !Number.isSafeInteger(body[key]) || body[key] <= 0)
-        || !Array.isArray(body.buyerIds) || body.buyerIds.length === 0
-        || body.buyerIds.some((id) => typeof id !== 'string' || !BUYER_ID.test(id))) {
+        || !Array.isArray(body.buyerIds) || typeof body.buyerIds[0] !== 'string') {
         return null;
     }
-    return { performanceId: body.performanceId, showtimeId: body.showtimeId,
-        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.join('') };
+    const dataset = { performanceId: body.performanceId, showtimeId: body.showtimeId,
+        warmupPerformanceId: body.warmupPerformanceId,
+        buyerIdPrefix: body.buyerIds[0].slice(0, -BUYER_NUMBER_DIGITS), buyers: body.buyerIds.length };
+    const numbered = BUYER_ID_PREFIX.test(dataset.buyerIdPrefix)
+        && body.buyerIds.every((id, position) => id === buyerIdAt(dataset, position));
+    return numbered ? dataset : null;
 }
 
 function problemCode(res) {
