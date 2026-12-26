@@ -8,6 +8,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 import com.jayway.jsonpath.JsonPath;
 import com.openrun.reservation.DatabaseCleaner;
+import com.openrun.reservation.ProductionWaitLimits;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.application.CreateOrderRequest;
 import com.openrun.reservation.booking.application.HoldService;
@@ -45,12 +46,14 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.RequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
+@ContextConfiguration(initializers = ProductionWaitLimits.class)
 @AutoConfigureMockMvc
 class ResourceWaitTimeoutApiTest {
 

@@ -38,9 +38,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
-// 먼저 온 확정은 나머지 확정이 모두 입장번호 차례를 기다릴 때까지(최대 10초) 잠금을 기다린다.
-// 그사이 잠금 대기 상한(2초)에 걸려 실패하지 않게 이 테스트에서만 상한을 늘린다
-@SpringBootTest(properties = "spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = 30")
+@SpringBootTest
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class, MutableClockConfiguration.class})
 class OrderConfirmExpiryTest {
 
