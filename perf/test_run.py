@@ -938,6 +938,16 @@ class EnvironmentTest(unittest.TestCase):
             run.write_results(mock.Mock(seat_type='RESERVED'), preset, 'baseline', runs, env)
             self.assertTrue(os.listdir(results)[0].endswith('-baseline-reserved-current.md'))
 
+    def test_memory_shortage_named_in_results(self):
+        """장비 메모리가 모자랐던 반복이 있으면 결과 요약에 비교에 쓰지 않는다고 적는다"""
+        preset = {'seats': 500, 'r': 10, 'b': 5 / 3, 'w': 10}
+        runs = [{'n': 1, 'verdict': 'server_failure', 'buyers': 5000, 'sessions': 8333, 'commit': 'abcdef1234',
+                 'started_at': 's', 'aggregated_at': 'e', 'server_failures': ['x'], 'invalid': [], 'id': 'r1',
+                 'k6_memory_max_mb': 1500, 'k6_used_memory_max_mb': 3500}]
+        text = run.render_markdown(mock.Mock(seat_type='GENERAL'), preset, 'stress', runs, self.environment(CPUINFO_X86))
+        self.assertIn('장비 메모리가 모자랐던 반복이 있어(1)', text)
+        self.assertNotIn('상대 비교에 쓴다', text)
+
     def test_unknown_values_rendered_as_unknown(self):
         """CPU 이름이 없는 Arm이나 /proc/cpuinfo를 못 읽어도 결과 요약을 쓰고, 그 칸은 "확인 못 함"이다"""
         for cpuinfo in [CPUINFO_ARM, None]:
@@ -1089,6 +1099,36 @@ class MemoryLimitTest(unittest.TestCase):
         monitor._thread.is_alive.return_value = False
         monitor.stop()
         self.assertIsNone(monitor.error)
+
+
+class ComparisonUseTest(unittest.TestCase):
+    """장비 메모리가 모자랐던 결과는 전략 비교에 쓰지 않는다(부하 측정 명세 4절). 결과 요약만 읽는 사람도 알 수 있게 적는다."""
+
+    def usage(self, *runs):
+        return run.comparison_use_line([{'n': n, 'k6_memory_max_mb': resident, 'k6_used_memory_max_mb': used,
+                                         'swap_mb': swap} for n, (resident, used, swap) in enumerate(runs, 1)])
+
+    def test_enough_memory_is_for_comparison(self):
+        """차이가 300MB, 스왑 증가가 200MB까지면 전략끼리의 상대 비교에 쓴다고 적는다"""
+        line = self.usage((290, 270, {'start': 1900, 'end': 1900, 'max': 1900}),
+                          (1000, 1300, {'start': 100, 'end': 100, 'max': 300}))
+        self.assertIn('전략끼리의 상대 비교에 쓴다', line)
+        self.assertNotIn('모자', line)
+
+    def test_shortage_in_one_run_rules_out_comparison(self):
+        """한 번이라도 넘으면 모자란 반복을 밝히고 비교와 출발점에 쓰지 않는다고 적는다"""
+        enough = (290, 270, {'start': 0, 'end': 0, 'max': 0})
+        for short in [(1000, 1301, {'start': 0, 'end': 0, 'max': 0}), (290, 270, {'start': 100, 'end': 100, 'max': 301})]:
+            with self.subTest(short=short):
+                line = self.usage(enough, short, enough)
+                self.assertIn('장비 메모리가 모자랐던 반복이 있어(2)', line)
+                self.assertIn('쓰지 않는다', line)
+                self.assertNotIn('상대 비교에 쓴다', line)
+
+    def test_runs_without_records_keep_sentence(self):
+        """기록이 없거나 읽지 못한 반복은 모자랐다고 보지 않는다"""
+        self.assertIn('상대 비교에 쓴다', self.usage((1000, None, None)))
+        self.assertIn('상대 비교에 쓴다', run.comparison_use_line([{'n': 1}]))
 
 
 def fake_prometheus(up, app=2.0, mysql=0.0):

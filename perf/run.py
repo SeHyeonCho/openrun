@@ -660,7 +660,7 @@ class Monitor:
     """k6의 CPU·메모리와 장비의 스왑 사용량을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
     메모리는 실제 메모리에 올라와 있는 크기(memory_max_mb, 상한 판정에 쓴다)와 압축되거나 스왑으로 옮겨진 몫까지 센
     크기(used_memory_max_mb)를 본다. 장비 메모리가 모자라면 앞의 값은 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
-    뒤의 값과 스왑은 결과를 읽을 때 장비 상태를 보려고 기록만 하고, 읽지 못해도 판정에 넣지 않는다.
+    뒤의 값과 스왑은 비교에 쓸 수 있는 결과인지 보려고 기록하고(short_of_memory), 읽지 못해도 판정에 넣지 않는다.
     memory_log를 주면 샘플마다 그 파일에 한 줄을 남긴다."""
 
     def __init__(self, k6, memory_limit_mb, memory_log=None):
@@ -1142,6 +1142,30 @@ def strategy_title(seat_type, runs):
     return f'{strategy_of(seat_type, runs)[1]}({runs[0].get("seat_lock", DEFAULT_SEAT_LOCK)})'
 
 
+# 장비 메모리가 모자랐다고 보는 기준(부하 측정 명세 4절)
+K6_MEMORY_PUSHED_OUT_LIMIT_MB = 300
+SWAP_GROWTH_LIMIT_MB = 200
+
+
+def short_of_memory(run):
+    """k6가 도는 동안 장비 메모리가 모자랐는지 본다. k6 메모리가 많이 압축·스왑으로 밀려났거나 장비 스왑이 많이 늘었으면
+    모자란 것이다. 기록이 없거나 읽지 못한 값으로는 모자랐다고 보지 않는다."""
+    resident, used, swap = run.get('k6_memory_max_mb'), run.get('k6_used_memory_max_mb'), run.get('swap_mb')
+    pushed_out = used - resident if used is not None and resident is not None else 0
+    swap_growth = swap['max'] - swap['start'] if swap else 0
+    return pushed_out > K6_MEMORY_PUSHED_OUT_LIMIT_MB or swap_growth > SWAP_GROWTH_LIMIT_MB
+
+
+def comparison_use_line(runs):
+    """이 결과를 어디에 쓸 수 있는지 적는 줄. 메모리가 모자랐던 반복이 하나라도 있으면 비교에 쓰지 않는다."""
+    short = [str(run['n']) for run in runs if short_of_memory(run)]
+    if short:
+        return (f'- 노트북 측정이고 합성 부하다. k6가 도는 동안 장비 메모리가 모자랐던 반복이 있어({", ".join(short)}) 전략끼리의 상대 '
+                '비교에도, 다음 비교의 출발점으로도 쓰지 않는다. 메모리가 모자라지 않는 장비에서 다시 잰다(부하 측정 명세 4절)')
+    return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
+            '상대 비교에 쓴다')
+
+
 def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
@@ -1160,8 +1184,7 @@ def render_markdown(args, preset, label, runs, env):
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
-             '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
-             '상대 비교에 쓴다', '', '## 환경', '',
+             comparison_use_line(runs), '', '## 환경', '',
              f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
              f'{env["os"]}. '
              'k6와 서버가 같은 장비',

@@ -21,7 +21,7 @@ python3 perf/run.py --scenario baseline --seat-type RESERVED --repeat 3 --record
 - `--seat-type`: `RESERVED`(지정석) 또는 `GENERAL`(자유석)
 - `--seat-lock`(기본 `for-update`): 지정석 선점의 좌석 잠금 방식. 앱 설정 `openrun.seat-lock.reserved`로 넘기고 결과 요약 제목에 남긴다. 지금 방식이 아닌 방식은 측정 전용 프로필에서만 켜진다(명세 2.1절). 자유석 측정에는 쓰지 않는다
 - `--record`: 결과 요약을 `docs/perf/results/`에 남긴다. k6 요약 JSON과 원시 기록은 `--record`와 관계없이 `perf/out/<측정 ID>/`에만 남고 커밋하지 않는다
-- `--k6-memory-limit-mb`(기본 3072): 실제 메모리에 올라와 있는 k6의 크기가 이 값을 넘으면 k6를 멈추고 무효로 기록한다. 장비가 스왑에 빠지면 측정 전체가 흔들린다. 압축되거나 스왑으로 옮겨진 몫까지 센 k6 메모리와 장비 스왑 사용량은 결과 요약에 반복마다 적고, 1초마다 잰 값은 `perf/out/<측정 ID>/k6-memory.tsv`에 남긴다
+- `--k6-memory-limit-mb`(기본 3072): 실제 메모리에 올라와 있는 k6의 크기가 이 값을 넘으면 k6를 멈추고 무효로 기록한다. 장비가 스왑에 빠지면 측정 전체가 흔들린다. 압축되거나 스왑으로 옮겨진 몫까지 센 k6 메모리와 장비 스왑 사용량은 결과 요약에 반복마다 적고, 1초마다 잰 값은 `perf/out/<측정 ID>/k6-memory.tsv`에 남긴다. 이 값으로 보아 장비 메모리가 모자랐던 반복이 있으면 결과 요약 첫머리에 비교에 쓰지 않는다고 적는다(명세 4절)
 - 흐름 확인용 작은 값: `--rows 1 --columns 4 --buyers 5 --w 10`(자유석은 `--seats 4`)
 
 ## 한 번의 순서
