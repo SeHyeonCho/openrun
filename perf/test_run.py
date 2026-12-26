@@ -1054,6 +1054,63 @@ def fake_prometheus(up, app=2.0, mysql=0.0):
     return value
 
 
+class LoginRetryTest(unittest.TestCase):
+    """측정용 로그인은 k6가 다시 시도하는 준비 작업이라, 끝내 실패했을 때만 판정에 넣는다(부하 측정 명세 2.4절, 4절)."""
+
+    def analyse(self, *rows):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'raw.csv.gz')
+            with run.gzip.open(path, 'wt', newline='') as f:
+                writer = run.csv.writer(f)
+                writer.writerow(['metric_name', 'timestamp', 'metric_value', 'status', 'error', 'extra_tags'])
+                for i, (kind, error) in enumerate(rows):
+                    writer.writerow(['http_req_duration', 1000 + i, 5, '0', error, f'kind={kind}'])
+            return run.analyse_raw(path)
+
+    def test_login_connection_errors_are_not_server_failure(self):
+        """측정용 로그인의 연결이 끊기거나 거부돼도 서버 실패로 세지 않고, k6 쪽 오류로 잘못 세지도 않는다"""
+        result = self.analyse(('login', 'read: connection reset by peer'), ('login', 'EOF'),
+                              ('login', 'connect: connection refused'))
+        self.assertEqual([], result['server_failures'])
+        self.assertEqual([], result['invalid'])
+
+    def test_other_requests_are_still_server_failure(self):
+        """준비용 공연 조회나 러시 요청의 연결이 끊기거나 거부되면 그대로 서버 실패다"""
+        result = self.analyse(('login', 'read: connection reset by peer'), ('warmup', 'read: connection reset by peer'),
+                              ('hold', 'EOF'), ('refresh', 'connect: connection refused'))
+        self.assertEqual(2, len(result['server_failures']))
+        self.assertTrue(any('거부했다(1건' in reason for reason in result['server_failures']))
+        self.assertTrue(any('끊었다(2건' in reason for reason in result['server_failures']))
+
+    def test_client_side_login_errors_are_invalid(self):
+        """k6 쪽 오류(로컬 포트 고갈 등)는 측정용 로그인에서 나도 무효다"""
+        result = self.analyse(('login', "connect: can't assign requested address"))
+        self.assertEqual([], result['server_failures'])
+        self.assertTrue(any('k6 쪽 오류' in reason for reason in result['invalid']))
+
+    def judge(self, **counts):
+        result = new_run()
+        summary = {'metrics': {name.replace('step_', 'session_steps{step:') + ('}' if name.startswith('step_') else ''):
+                               {'values': {'count': count}} for name, count in counts.items()}}
+        run.judge_invalid(result, summary)
+        return result
+
+    def test_retried_login_is_recorded_only(self):
+        """다시 시도해 모두 로그인했으면 횟수만 남기고 무효로 보지 않는다"""
+        result = self.judge(step_arrived=6, login_retries=3)
+        self.assertEqual(3, result['login_retries'])
+        self.assertEqual([], result['invalid'])
+
+    def test_login_that_never_succeeds_is_invalid(self):
+        """러시 10초 전까지 다시 시도해도 실패한 로그인이 있으면 무효다"""
+        result = self.judge(step_arrived=5, step_login_failed=1, login_retries=9)
+        self.assertEqual(['측정용 로그인 1건이 실패했다(측정 준비 실패)'], result['invalid'])
+
+    def test_old_summary_without_retries(self):
+        """다시 시도한 횟수를 세지 않던 예전 요약은 None으로 남긴다"""
+        self.assertIsNone(self.judge(step_arrived=6)['login_retries'])
+
+
 class PhaseLengthTest(unittest.TestCase):
     """구간 길이는 k6 스크립트와 run.py에 따로 있다. 한쪽만 바뀌면 결과에 남긴 대시보드 주소가 다른 구간을 연다."""
 

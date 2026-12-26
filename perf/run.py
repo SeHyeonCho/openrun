@@ -736,7 +736,8 @@ class Monitor:
 
 
 def analyse_raw(path):
-    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다."""
+    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다. 측정용 로그인의 연결
+    거부·끊김은 세지 않는다. 재려는 부하가 아니라 k6가 다시 시도하는 준비 작업이다(부하 측정 명세 2.4절, 4절)."""
     result = {'server_failures': [], 'invalid': []}
     if not os.path.exists(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
@@ -759,9 +760,9 @@ def analyse_raw(path):
                     counted[0] += status == 0 and ('timeout' in error or 'deadline' in error)
                     counted[1] += 1
                 if 'connection refused' in error:
-                    connection_refused += 1
+                    connection_refused += kind != 'login'
                 elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
-                    connection_closed += 1
+                    connection_closed += kind != 'login'
                 elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
                     client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
     except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
@@ -819,6 +820,7 @@ def judge_invalid(run, summary):
     unexpected = metrics.get('unexpected_responses', {}).get('values', {}).get('count', 0)
     if unexpected:
         run['invalid'].append(f'예상 밖 응답 {unexpected}건')
+    run['login_retries'] = metrics.get('login_retries', {}).get('values', {}).get('count')
     login_failed = metrics.get('session_steps{step:login_failed}', {}).get('values', {}).get('count', 0)
     if login_failed:
         run['invalid'].append(f'측정용 로그인 {login_failed}건이 실패했다(측정 준비 실패)')
@@ -1176,6 +1178,8 @@ def render_markdown(args, preset, label, runs, env):
               + ', '.join(f'반복 {run["n"]} {swap_text(run)}' for run in runs)]
     lines += ['', 'k6가 쓴 메모리 최대(압축되거나 스왑으로 옮겨진 몫까지 센 크기. 위 표의 k6 메모리 최대는 실제 메모리에 '
                   '올라와 있던 크기다): ' + ', '.join(f'반복 {run["n"]} {used_memory_text(run)}' for run in runs)]
+    lines += ['', '측정용 로그인을 다시 시도한 횟수(판정에는 쓰지 않는다): '
+              + ', '.join(f'반복 {run["n"]} {known(run.get("login_retries"), "번")}' for run in runs)]
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
