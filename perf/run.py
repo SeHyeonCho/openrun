@@ -10,6 +10,7 @@ DB로 세 불변식(확정 중복, 선점 중첩, 1인 한도 초과)과 매진 
 import argparse
 import contextlib
 import csv
+import ctypes
 import datetime as dt
 import glob
 import gzip
@@ -286,7 +287,7 @@ def run_once(args, preset, jar, label, n):
                        env=k6_environment(token))
             watcher = AppWatcher(k6, app)
             watcher.start()
-            monitor = Monitor(k6, args.k6_memory_limit_mb)
+            monitor = Monitor(k6, args.k6_memory_limit_mb, os.path.join(run_dir, 'k6-memory.tsv'))
             monitor.start()
             k6.wait()
             monitor.stop()
@@ -294,6 +295,7 @@ def run_once(args, preset, jar, label, n):
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
+        run['k6_used_memory_max_mb'] = monitor.used_memory_max_mb
         run['swap_mb'] = monitor.swap_mb
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
@@ -648,14 +650,21 @@ class AppWatcher:
             self.k6.kill()
 
 
+MEMORY_COLUMNS = ['time', 'k6_resident_mb', 'k6_used_mb', 'swap_used_mb']
+
+
 class Monitor:
     """k6의 CPU·메모리와 장비의 스왑 사용량을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
-    스왑은 결과를 읽을 때 장비 상태를 보려고 기록만 하고, 읽지 못해도 판정에 넣지 않는다."""
+    메모리는 실제 메모리에 올라와 있는 크기(memory_max_mb, 상한 판정에 쓴다)와 압축되거나 스왑으로 옮겨진 몫까지 센
+    크기(used_memory_max_mb)를 본다. 장비 메모리가 모자라면 앞의 값은 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
+    뒤의 값과 스왑은 결과를 읽을 때 장비 상태를 보려고 기록만 하고, 읽지 못해도 판정에 넣지 않는다.
+    memory_log를 주면 샘플마다 그 파일에 한 줄을 남긴다."""
 
-    def __init__(self, k6, memory_limit_mb):
-        self.k6, self.memory_limit_mb = k6, memory_limit_mb
+    def __init__(self, k6, memory_limit_mb, memory_log=None):
+        self.k6, self.memory_limit_mb, self.memory_log = k6, memory_limit_mb, memory_log
         self.cpu_max_ratio = 0.0
         self.memory_max_mb = 0.0
+        self.used_memory_max_mb = None
         self.memory_exceeded = False
         self.cpu_samples = 0
         self.memory_samples = 0
@@ -681,7 +690,8 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
-            self._record_swap(swap_used_mb())
+            swap = swap_used_mb()
+            self._record_swap(swap)
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
@@ -692,12 +702,13 @@ class Monitor:
                 last = (now, cpu)
             out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
             parts = out.stdout.split()
-            if len(parts) != 1:
+            resident = float(parts[0]) / 1024 if len(parts) == 1 else None
+            self._record_memory(resident, used_memory_mb(self.k6.pid), swap)
+            if resident is None:
                 continue
-            rss_kb = float(parts[0])
             self.memory_samples += 1
-            self.memory_max_mb = max(self.memory_max_mb, rss_kb / 1024)
-            if rss_kb / 1024 > self.memory_limit_mb and not self.memory_exceeded:
+            self.memory_max_mb = max(self.memory_max_mb, resident)
+            if resident > self.memory_limit_mb and not self.memory_exceeded:
                 self.memory_exceeded = True
                 self.k6.send_signal(signal.SIGINT)
                 threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
@@ -707,6 +718,20 @@ class Monitor:
             return
         first = self.swap_mb or {'start': used, 'max': used}
         self.swap_mb = {'start': first['start'], 'end': used, 'max': max(first['max'], used)}
+
+    def _record_memory(self, resident, used, swap):
+        if used is not None:
+            self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
+        if self.memory_log is None:
+            return
+        # 남기지 못해도(디스크 부족 등) k6 메모리 상한 감시는 이어간다
+        with contextlib.suppress(OSError):
+            new = not os.path.exists(self.memory_log)
+            with open(self.memory_log, 'a') as f:
+                if new:
+                    f.write('\t'.join(MEMORY_COLUMNS) + '\n')
+                values = ['' if value is None else f'{value:.0f}' for value in (resident, used, swap)]
+                f.write('\t'.join([local_iso(time.time() * 1000)] + values) + '\n')
 
 
 def analyse_raw(path):
@@ -1011,6 +1036,31 @@ def memory_gb():
         return None
 
 
+class ResourceUsage(ctypes.Structure):
+    """macOS sys/resource.h의 rusage_info_v0."""
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        'user_time', 'system_time', 'pkg_idle_wkups', 'interrupt_wkups', 'pageins', 'wired_size', 'resident_size',
+        'phys_footprint', 'proc_start_abstime', 'proc_exit_abstime')]
+
+
+def used_memory_mb(pid):
+    """프로세스가 쓰는 메모리(MB). 압축되거나 스왑으로 옮겨진 몫까지 센다. macOS는 libproc의 phys_footprint, Linux는
+    /proc/<pid>/status의 VmRSS와 VmSwap을 더한 값이고, 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        usage = ResourceUsage()
+        try:
+            failed = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage(pid, 0, ctypes.byref(usage))
+        except (OSError, AttributeError):
+            return None
+        return None if failed else usage.phys_footprint / 1024 ** 2
+    try:
+        with open(f'/proc/{pid}/status') as f:
+            sizes = dict(re.findall(r'^(VmRSS|VmSwap):\s+(\d+) kB$', f.read(), re.MULTILINE))
+    except OSError:
+        return None
+    return sum(int(size) for size in sizes.values()) / 1024 if 'VmRSS' in sizes else None
+
+
 def swap_used_mb():
     """장비의 스왑 사용량(MB). macOS는 sysctl vm.swapusage, Linux는 /proc/meminfo에서 읽고, 읽지 못하면 None."""
     if platform.system() == 'Darwin':
@@ -1123,6 +1173,8 @@ def render_markdown(args, preset, label, runs, env):
                      f'{run.get("k6_memory_max_mb", 0):.0f}MB | {shutdown_text(run)} |')
     lines += ['', '장비 스왑 사용량(k6가 도는 동안 시작 → 끝, 괄호는 최대): '
               + ', '.join(f'반복 {run["n"]} {swap_text(run)}' for run in runs)]
+    lines += ['', 'k6가 쓴 메모리 최대(압축되거나 스왑으로 옮겨진 몫까지 센 크기. 위 표의 k6 메모리 최대는 실제 메모리에 '
+                  '올라와 있던 크기다): ' + ', '.join(f'반복 {run["n"]} {used_memory_text(run)}' for run in runs)]
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
@@ -1152,7 +1204,7 @@ def render_markdown(args, preset, label, runs, env):
     return '\n'.join(lines)
 
 
-RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
+RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, k6 메모리·스왑 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
                     '커밋하지 않는다.')
 
 
@@ -1271,6 +1323,11 @@ def shutdown_text(run):
 def swap_text(run):
     swap = run.get('swap_mb')
     return UNKNOWN if swap is None else f'{swap["start"]:.0f} → {swap["end"]:.0f}MB({swap["max"]:.0f}MB)'
+
+
+def used_memory_text(run):
+    used = run.get('k6_used_memory_max_mb')
+    return known(None if used is None else round(used), 'MB')
 
 
 def spread(values, digits=1, fmt=None):

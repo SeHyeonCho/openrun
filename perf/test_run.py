@@ -1001,6 +1001,50 @@ class SwapUsageTest(unittest.TestCase):
         self.assertEqual('확인 못 함', run.swap_text({}))
 
 
+class MemoryRecordTest(unittest.TestCase):
+    """측정하는 동안 k6가 쓴 메모리와 장비 스왑을 1초마다 남긴다(부하 측정 명세 4절, 7절). 판정에는 쓰지 않는다."""
+
+    def test_reads_running_process(self):
+        """지금 장비(macOS, Linux)에서 살아 있는 프로세스는 쓰는 메모리를, 없는 프로세스는 None을 돌려준다"""
+        self.assertGreater(run.used_memory_mb(os.getpid()), 0)
+        self.assertIsNone(run.used_memory_mb(2 ** 30))
+
+    def test_linux_adds_swapped_part(self):
+        """Linux는 실제 메모리에 있는 몫(VmRSS)과 스왑으로 옮겨진 몫(VmSwap)을 더하고, VmRSS가 없으면 None이다"""
+        for status, expected in [('VmPeak:\t 9999999 kB\nVmRSS:\t 1048576 kB\nVmSwap:\t 2097152 kB\n', 3072),
+                                 ('VmRSS:\t 1048576 kB\n', 1024), ('State:\tZ (zombie)\n', None)]:
+            with self.subTest(status=status), mock.patch.object(run.platform, 'system', return_value='Linux'), \
+                    mock.patch('builtins.open', mock.mock_open(read_data=status)):
+                self.assertEqual(expected, run.used_memory_mb(1))
+
+    def test_one_line_per_sample(self):
+        """샘플마다 시각과 세 값을 한 줄로 남기고 읽지 못한 값은 빈칸으로 두며, 쓴 메모리는 최댓값도 남긴다"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'k6-memory.tsv')
+            monitor = run.Monitor(mock.Mock(), 3072, path)
+            for values in [(900.4, 1500.6, 100), (800, None, None), (None, 1400, 300)]:
+                monitor._record_memory(*values)
+            with open(path) as f:
+                rows = [line.rstrip('\n').split('\t') for line in f]
+        self.assertEqual(run.MEMORY_COLUMNS, rows[0])
+        self.assertEqual([['900', '1501', '100'], ['800', '', ''], ['', '1400', '300']], [row[1:] for row in rows[1:]])
+        self.assertTrue(all(run.dt.datetime.fromisoformat(row[0]).tzinfo for row in rows[1:]))
+        self.assertEqual(1500.6, monitor.used_memory_max_mb)
+
+    def test_write_failure_does_not_stop_monitor(self):
+        """파일로 남기지 못해도 예외를 내지 않고 최댓값은 남긴다"""
+        with tempfile.TemporaryDirectory() as d:
+            monitor = run.Monitor(mock.Mock(), 3072, os.path.join(d, 'missing', 'k6-memory.tsv'))
+            monitor._record_memory(900, 1500, 100)
+        self.assertEqual(1500, monitor.used_memory_max_mb)
+
+    def test_written_for_every_run(self):
+        """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
+        self.assertEqual('1501MB', run.used_memory_text({'k6_used_memory_max_mb': 1500.6}))
+        self.assertEqual('확인 못 함', run.used_memory_text({'k6_used_memory_max_mb': None}))
+        self.assertEqual('확인 못 함', run.used_memory_text({}))
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:
