@@ -11,6 +11,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
@@ -59,7 +60,7 @@ public class LoadTestBuyerService {
         List<String> publicIds = new ArrayList<>(count);
         List<Object[]> rows = new ArrayList<>(count);
         for (int number = 1; number <= count; number++) {
-            String publicId = numberedIdPrefix + "%06d".formatted(number);
+            String publicId = numberedIdPrefix + String.format(Locale.ROOT, "%06d", number);
             publicIds.add(publicId);
             rows.add(new Object[]{publicId, BuyerType.LOAD_TEST.name(), NICKNAME_PREFIX + number, now, now});
         }
