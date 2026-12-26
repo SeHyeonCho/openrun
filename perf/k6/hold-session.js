@@ -22,9 +22,9 @@ const WARMUP_SECONDS = 60;
 const PREPARE_SECONDS = SETTLE_SECONDS + WARMUP_SECONDS;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
-// 러시 10초 전까지 로그인을 마친다. 첫 시도는 이 시각까지 나눠 보내고, 실패한 로그인도 이때까지만 다시 시도한다(2.4절)
-const LOGIN_END_BEFORE_RUSH_SECONDS = 10;
-const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - LOGIN_END_BEFORE_RUSH_SECONDS;
+// 로그인 첫 시도는 러시 10초 전까지 나눠 시작하고, 실패한 로그인도 이때까지만 다시 시작한다(2.4절)
+const LAST_LOGIN_START_BEFORE_RUSH_SECONDS = 10;
+const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - LAST_LOGIN_START_BEFORE_RUSH_SECONDS;
 const LATE_ARRIVAL_MS = 1000;
 const REFRESH_MS = 3000;
 const REQUEST_TIMEOUT = '10s';
@@ -154,11 +154,11 @@ export function session(data) {
     const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
     sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
     const loggedIn = loginWithRetry(ctx);
-    if (loggedIn !== 'stopped' && Date.now() >= data.rushStart) {
+    if (Date.now() >= data.rushStart) {
         lateLogins.add(1);
     }
     if (loggedIn !== 'ok') {
-        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
+        step('login_failed');
         return;
     }
     const arrivalAt = data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS;
@@ -350,7 +350,7 @@ function rereadSnapshot(ctx, kind) {
 // 로그인은 재려는 부하가 아니라 준비 작업이라, 연결이 끊기거나 응답이 없거나 5xx를 받으면 1~3초 뒤 처음부터 다시 한다.
 // 다시 보내도 같은 답을 받을 실패(4xx)는 다시 하지 않는다
 function loginWithRetry(ctx) {
-    const retryUntil = ctx.data.rushStart - LOGIN_END_BEFORE_RUSH_SECONDS * 1000;
+    const retryUntil = ctx.data.rushStart - LAST_LOGIN_START_BEFORE_RUSH_SECONDS * 1000;
     let result = login(ctx);
     while (result === 'failed') {
         const retryAt = Date.now() + 1000 + Math.random() * 2000;
@@ -358,6 +358,10 @@ function loginWithRetry(ctx) {
             return result;
         }
         sleepUntil(ctx, retryAt);
+        // k6가 멈췄다 풀리면 정한 시각보다 늦게 깬다. 그때 기한이 지났으면 다시 시작하지 않는다
+        if (Date.now() > retryUntil) {
+            return result;
+        }
         loginRetries.add(1);
         result = login(ctx);
     }
@@ -366,16 +370,21 @@ function loginWithRetry(ctx) {
 
 // 로그인해 두고 판매를 기다리는 구매자는 연결을 쥐고 있지 않으므로(2.4절), 로그인 응답을 받으면 연결을 닫는다
 function login(ctx) {
-    const page = send(ctx, 'login', 'GET', '/api/me');
-    if (page.stopped || page.failed) {
-        return page.stopped ? 'stopped' : 'failed';
+    const page = sendLogin(ctx, 'GET', '/api/me');
+    if (page.failed) {
+        return 'failed';
     }
-    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
+    const result = sendLogin(ctx, 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
         { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN, Connection: 'close' }, { redirects: 0 });
-    if (result.stopped || result.failed) {
-        return result.stopped ? 'stopped' : 'failed';
+    if (result.failed) {
+        return 'failed';
     }
     return result.ok ? 'ok' : 'rejected';
+}
+
+// 러시가 시작된 뒤에는 로그인 요청을 보내지 않고 실패로 끝낸다. 늦은 로그인이 재려는 러시 부하에 섞이지 않게 하려는 것이다
+function sendLogin(ctx, method, path, ...rest) {
+    return Date.now() >= ctx.data.rushStart ? { failed: true, ok: false } : send(ctx, 'login', method, path, ...rest);
 }
 
 // 접근 키를 담은 요청은 extraParams로 redirects: 0을 넘겨, 다른 출처로 리다이렉트될 때 키가 따라가지 않게 한다
