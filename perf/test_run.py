@@ -5,6 +5,7 @@
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -937,6 +938,16 @@ class EnvironmentTest(unittest.TestCase):
             run.write_results(mock.Mock(seat_type='RESERVED'), preset, 'baseline', runs, env)
             self.assertTrue(os.listdir(results)[0].endswith('-baseline-reserved-current.md'))
 
+    def test_memory_shortage_named_in_results(self):
+        """장비 메모리가 모자랐던 반복이 있으면 결과 요약에 비교에 쓰지 않는다고 적는다"""
+        preset = {'seats': 500, 'r': 10, 'b': 5 / 3, 'w': 10}
+        runs = [{'n': 1, 'verdict': 'server_failure', 'buyers': 5000, 'sessions': 8333, 'commit': 'abcdef1234',
+                 'started_at': 's', 'aggregated_at': 'e', 'server_failures': ['x'], 'invalid': [], 'id': 'r1',
+                 'k6_memory_max_mb': 1500, 'k6_used_memory_max_mb': 3500}]
+        text = run.render_markdown(mock.Mock(seat_type='GENERAL'), preset, 'stress', runs, self.environment(CPUINFO_X86))
+        self.assertIn('장비 메모리가 모자랐던 반복이 있어(1)', text)
+        self.assertNotIn('상대 비교에 쓴다', text)
+
     def test_unknown_values_rendered_as_unknown(self):
         """CPU 이름이 없는 Arm이나 /proc/cpuinfo를 못 읽어도 결과 요약을 쓰고, 그 칸은 "확인 못 함"이다"""
         for cpuinfo in [CPUINFO_ARM, None]:
@@ -963,12 +974,244 @@ class EnvironmentTest(unittest.TestCase):
         called.assert_not_called()
 
 
+class SwapUsageTest(unittest.TestCase):
+    """측정하는 동안 장비의 스왑 사용량을 기록한다(부하 측정 명세 4절). 판정에는 쓰지 않는다."""
+
+    def used(self, system, sysctl=None, meminfo=None):
+        opener = mock.mock_open(read_data=meminfo) if meminfo is not None else mock.Mock(side_effect=OSError('none'))
+        with mock.patch.object(run.platform, 'system', return_value=system), \
+                mock.patch.object(run, 'sysctl_value', return_value=sysctl), \
+                mock.patch('builtins.open', opener):
+            return run.swap_used_mb()
+
+    def test_reads_macos_and_linux(self):
+        """macOS는 vm.swapusage의 used를, Linux는 SwapTotal에서 SwapFree를 뺀 값을 MB로 읽는다"""
+        self.assertEqual(3764.31, self.used(
+            'Darwin', sysctl='total = 5120.00M  used = 3764.31M  free = 1355.69M  (encrypted)'))
+        self.assertEqual(1024, self.used(
+            'Linux', meminfo='MemTotal: 8000000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n'))
+
+    def test_unreadable_is_none(self):
+        """값을 읽지 못하면 None이다"""
+        self.assertIsNone(self.used('Darwin'))
+        self.assertIsNone(self.used('Linux'))
+        self.assertIsNone(self.used('Linux', meminfo='MemTotal: 8000000 kB\n'))
+
+    def test_monitor_keeps_start_end_and_max(self):
+        """처음 값, 마지막 값, 그사이 최댓값을 남기고, 읽지 못한 샘플은 건너뛴다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        self.assertIsNone(monitor.swap_mb)
+        for used in [100, None, 300, 200]:
+            monitor._record_swap(used)
+        self.assertEqual({'start': 100, 'end': 200, 'max': 300}, monitor.swap_mb)
+
+    def test_written_for_every_run(self):
+        """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
+        self.assertEqual('100 → 200MB(300MB)', run.swap_text({'swap_mb': {'start': 100, 'end': 200, 'max': 300}}))
+        self.assertEqual('확인 못 함', run.swap_text({'swap_mb': None}))
+        self.assertEqual('확인 못 함', run.swap_text({}))
+
+
+class MemoryRecordTest(unittest.TestCase):
+    """측정하는 동안 k6가 쓴 메모리와 장비 스왑을 1초마다 남긴다(부하 측정 명세 4절, 7절). 판정에는 쓰지 않는다."""
+
+    def test_reads_running_process(self):
+        """지금 장비(macOS, Linux)에서 살아 있는 프로세스는 쓰는 메모리를, 없는 프로세스는 None을 돌려준다"""
+        self.assertGreater(run.used_memory_mb(os.getpid()), 0)
+        self.assertIsNone(run.used_memory_mb(2 ** 30))
+
+    def test_linux_adds_swapped_part(self):
+        """Linux는 실제 메모리에 있는 몫(VmRSS)과 스왑으로 옮겨진 몫(VmSwap)을 더하고, VmRSS가 없으면 None이다"""
+        for status, expected in [('VmPeak:\t 9999999 kB\nVmRSS:\t 1048576 kB\nVmSwap:\t 2097152 kB\n', 3072),
+                                 ('VmRSS:\t 1048576 kB\n', 1024), ('State:\tZ (zombie)\n', None)]:
+            with self.subTest(status=status), mock.patch.object(run.platform, 'system', return_value='Linux'), \
+                    mock.patch('builtins.open', mock.mock_open(read_data=status)):
+                self.assertEqual(expected, run.used_memory_mb(1))
+
+    def test_one_line_per_sample(self):
+        """샘플마다 시각과 세 값을 한 줄로 남기고 읽지 못한 값은 빈칸으로 두며, 쓴 메모리는 최댓값도 남긴다"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'k6-memory.tsv')
+            monitor = run.Monitor(mock.Mock(), 3072, path)
+            for values in [(900.4, 1500.6, 100), (800, None, None), (None, 1400, 300)]:
+                monitor._record_memory(*values)
+            with open(path) as f:
+                rows = [line.rstrip('\n').split('\t') for line in f]
+        self.assertEqual(run.MEMORY_COLUMNS, rows[0])
+        self.assertEqual([['900', '1501', '100'], ['800', '', ''], ['', '1400', '300']], [row[1:] for row in rows[1:]])
+        self.assertTrue(all(run.dt.datetime.fromisoformat(row[0]).tzinfo for row in rows[1:]))
+        self.assertEqual(1500.6, monitor.used_memory_max_mb)
+
+    def test_write_failure_does_not_stop_monitor(self):
+        """파일로 남기지 못해도 예외를 내지 않고 최댓값은 남긴다"""
+        with tempfile.TemporaryDirectory() as d:
+            monitor = run.Monitor(mock.Mock(), 3072, os.path.join(d, 'missing', 'k6-memory.tsv'))
+            monitor._record_memory(900, 1500, 100)
+        self.assertEqual(1500, monitor.used_memory_max_mb)
+
+    def test_written_for_every_run(self):
+        """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
+        self.assertEqual('1501MB', run.used_memory_text({'k6_used_memory_max_mb': 1500.6}))
+        self.assertEqual('확인 못 함', run.used_memory_text({'k6_used_memory_max_mb': None}))
+        self.assertEqual('확인 못 함', run.used_memory_text({}))
+
+
+class MemoryLimitTest(unittest.TestCase):
+    """k6 메모리가 상한을 넘으면 k6를 멈춘다. 판정에 쓰지 않는 기록이 이 감시와 측정 끝 정리를 늦추면 안 된다."""
+
+    def test_limit_checked_before_recording(self):
+        """상한을 넘은 k6를 멈춘 다음에 스왑과 쓴 메모리를 기록한다"""
+        order = []
+        k6 = mock.Mock(pid=4242)
+        k6.send_signal.side_effect = lambda _: order.append('멈춤')
+        monitor = run.Monitor(k6, 3072)
+        with mock.patch.object(monitor._stop, 'wait', side_effect=[False, True]), \
+                mock.patch.object(run.subprocess, 'run', return_value=mock.Mock(stdout=f'{4096 * 1024}\n')), \
+                mock.patch.object(run, 'cpu_seconds', return_value=1.0), \
+                mock.patch.object(run, 'swap_used_mb', side_effect=lambda: order.append('스왑')), \
+                mock.patch.object(run, 'used_memory_mb', side_effect=lambda _: order.append('쓴 메모리')), \
+                mock.patch.object(run.threading, 'Timer'):
+            monitor._sample()
+        self.assertTrue(monitor.memory_exceeded)
+        self.assertEqual(['멈춤', '스왑', '쓴 메모리'], order)
+
+    def test_sysctl_is_bounded(self):
+        """스왑을 읽는 sysctl에 시간 제한을 두고, 넘기면 읽지 못한 것으로 보고 다음 샘플로 넘어간다"""
+        timeout = run.subprocess.TimeoutExpired('sysctl', run.SYSCTL_TIMEOUT_SECONDS)
+        with mock.patch.object(run.platform, 'system', return_value='Darwin'), \
+                mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            self.assertIsNone(run.swap_used_mb())
+        self.assertEqual(run.SYSCTL_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
+    def test_stop_does_not_wait_forever(self):
+        """감시가 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어가고, 끝까지 보지 못했다고 남긴다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        monitor._thread = mock.Mock()
+        monitor._thread.is_alive.return_value = True
+        monitor.stop()
+        self.assertIsNotNone(monitor._thread.join.call_args.kwargs.get('timeout'))
+        self.assertIsNotNone(monitor.error)
+
+    def test_stop_after_normal_end_leaves_no_error(self):
+        """감시가 제때 끝났으면 이유를 남기지 않는다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        monitor._thread = mock.Mock()
+        monitor._thread.is_alive.return_value = False
+        monitor.stop()
+        self.assertIsNone(monitor.error)
+
+
+class ComparisonUseTest(unittest.TestCase):
+    """장비 메모리가 모자랐던 결과는 전략 비교에 쓰지 않는다(부하 측정 명세 4절). 결과 요약만 읽는 사람도 알 수 있게 적는다."""
+
+    def usage(self, *runs):
+        return run.comparison_use_line([{'n': n, 'k6_memory_max_mb': resident, 'k6_used_memory_max_mb': used,
+                                         'swap_mb': swap} for n, (resident, used, swap) in enumerate(runs, 1)])
+
+    def test_enough_memory_is_for_comparison(self):
+        """차이가 300MB, 스왑 증가가 200MB까지면 전략끼리의 상대 비교에 쓴다고 적는다"""
+        line = self.usage((290, 270, {'start': 1900, 'end': 1900, 'max': 1900}),
+                          (1000, 1300, {'start': 100, 'end': 100, 'max': 300}))
+        self.assertIn('전략끼리의 상대 비교에 쓴다', line)
+        self.assertNotIn('모자', line)
+
+    def test_shortage_in_one_run_rules_out_comparison(self):
+        """한 번이라도 넘으면 모자란 반복을 밝히고 비교와 출발점에 쓰지 않는다고 적는다"""
+        enough = (290, 270, {'start': 0, 'end': 0, 'max': 0})
+        for short in [(1000, 1301, {'start': 0, 'end': 0, 'max': 0}), (290, 270, {'start': 100, 'end': 100, 'max': 301})]:
+            with self.subTest(short=short):
+                line = self.usage(enough, short, enough)
+                self.assertIn('장비 메모리가 모자랐던 반복이 있어(2)', line)
+                self.assertIn('쓰지 않는다', line)
+                self.assertNotIn('상대 비교에 쓴다', line)
+
+    def test_runs_without_records_keep_sentence(self):
+        """기록이 없거나 읽지 못한 반복은 모자랐다고 보지 않는다"""
+        self.assertIn('상대 비교에 쓴다', self.usage((1000, None, None)))
+        self.assertIn('상대 비교에 쓴다', run.comparison_use_line([{'n': 1}]))
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:
             return up
         return mysql if 'job="mysql"' in query else app
     return value
+
+
+class LoginRetryTest(unittest.TestCase):
+    """측정용 로그인은 k6가 다시 시도하는 준비 작업이라, 끝내 실패했을 때만 판정에 넣는다(부하 측정 명세 2.4절, 4절)."""
+
+    def analyse(self, *rows):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'raw.csv.gz')
+            with run.gzip.open(path, 'wt', newline='') as f:
+                writer = run.csv.writer(f)
+                writer.writerow(['metric_name', 'timestamp', 'metric_value', 'status', 'error', 'extra_tags'])
+                for i, (kind, error) in enumerate(rows):
+                    writer.writerow(['http_req_duration', 1000 + i, 5, '0', error, f'kind={kind}'])
+            return run.analyse_raw(path)
+
+    def test_login_connection_errors_are_not_server_failure(self):
+        """측정용 로그인의 연결이 끊기거나 거부돼도 서버 실패로 세지 않고, k6 쪽 오류로 잘못 세지도 않는다"""
+        result = self.analyse(('login', 'read: connection reset by peer'), ('login', 'EOF'),
+                              ('login', 'connect: connection refused'))
+        self.assertEqual([], result['server_failures'])
+        self.assertEqual([], result['invalid'])
+
+    def test_other_requests_are_still_server_failure(self):
+        """준비용 공연 조회나 러시 요청의 연결이 끊기거나 거부되면 그대로 서버 실패다"""
+        result = self.analyse(('login', 'read: connection reset by peer'), ('warmup', 'read: connection reset by peer'),
+                              ('hold', 'EOF'), ('refresh', 'connect: connection refused'))
+        self.assertEqual(2, len(result['server_failures']))
+        self.assertTrue(any('거부했다(1건' in reason for reason in result['server_failures']))
+        self.assertTrue(any('끊었다(2건' in reason for reason in result['server_failures']))
+
+    def test_client_side_login_errors_are_invalid(self):
+        """k6 쪽 오류(로컬 포트 고갈 등)는 측정용 로그인에서 나도 무효다"""
+        result = self.analyse(('login', "connect: can't assign requested address"))
+        self.assertEqual([], result['server_failures'])
+        self.assertTrue(any('k6 쪽 오류' in reason for reason in result['invalid']))
+
+    def judge(self, **counts):
+        result = new_run()
+        summary = {'metrics': {name.replace('step_', 'session_steps{step:') + ('}' if name.startswith('step_') else ''):
+                               {'values': {'count': count}} for name, count in counts.items()}}
+        run.judge_invalid(result, summary)
+        return result
+
+    def test_retried_login_is_recorded_only(self):
+        """다시 시도해 모두 로그인했으면 횟수만 남기고 무효로 보지 않는다"""
+        result = self.judge(step_arrived=6, login_retries=3)
+        self.assertEqual(3, result['login_retries'])
+        self.assertEqual([], result['invalid'])
+
+    def test_login_that_never_succeeds_is_invalid(self):
+        """러시 10초 전까지 다시 시도해도 실패한 로그인이 있으면 무효다"""
+        result = self.judge(step_arrived=5, step_login_failed=1, login_retries=9)
+        self.assertEqual(['측정용 로그인 1건이 실패했다(측정 준비 실패)'], result['invalid'])
+
+    def test_old_summary_without_retries(self):
+        """다시 시도한 횟수를 세지 않던 예전 요약은 None으로 남긴다"""
+        self.assertIsNone(self.judge(step_arrived=6)['login_retries'])
+
+
+class PhaseLengthTest(unittest.TestCase):
+    """구간 길이는 k6 스크립트와 run.py에 따로 있다. 한쪽만 바뀌면 결과에 남긴 대시보드 주소가 다른 구간을 연다."""
+
+    def test_same_as_k6_script(self):
+        """준비 구간과 소진 뒤 구간의 길이가 k6 스크립트와 같다"""
+        with open(run.SCRIPT, encoding='utf-8') as f:
+            seconds = dict(re.findall(r'^const (SETTLE|WARMUP|AFTER)_SECONDS = (\d+);$', f.read(), re.MULTILINE))
+        self.assertEqual(run.PREPARE_SECONDS, int(seconds['SETTLE']) + int(seconds['WARMUP']))
+        self.assertEqual(run.AFTER_SECONDS, int(seconds['AFTER']))
+
+    def test_dashboard_covers_whole_run(self):
+        """대시보드 주소는 준비 구간 시작(러시 2분 전)부터 측정 끝(러시가 끝나고 3분 뒤)까지를 연다"""
+        result = {}
+        with mock.patch.object(run, 'collect_rush_peaks', return_value=({}, None)):
+            run.record_rush_window(result, 1_000_000, 1_010_000, 10)
+        self.assertTrue(result['dashboard_url'].endswith('from=880000&to=1190000'), result['dashboard_url'])
 
 
 class RushPeaksTest(unittest.TestCase):

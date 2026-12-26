@@ -11,6 +11,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
@@ -26,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class LoadTestBuyerService {
 
     private static final String PUBLIC_ID_PREFIX = "b_";
+    private static final int PUBLIC_ID_RANDOM_LENGTH = 16;
     private static final String NICKNAME_PREFIX = "측정구매자";
     private static final int BATCH_SIZE = 1_000;
 
@@ -52,10 +54,13 @@ public class LoadTestBuyerService {
                     new MapSqlParameterSource("type", BuyerType.LOAD_TEST.name()).addValue("kept", keptBuyerIds));
         }
         LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+        // k6는 측정 데이터를 세션마다 복사한다. 세션이 구매자 목록 없이 자기 ID를 만들 수 있게 같은 앞부분에 번호를 이어 붙인다
+        String numberedIdPrefix = RandomToken.generate(PUBLIC_ID_PREFIX)
+                .substring(0, PUBLIC_ID_PREFIX.length() + PUBLIC_ID_RANDOM_LENGTH);
         List<String> publicIds = new ArrayList<>(count);
         List<Object[]> rows = new ArrayList<>(count);
         for (int number = 1; number <= count; number++) {
-            String publicId = RandomToken.generate(PUBLIC_ID_PREFIX);
+            String publicId = numberedIdPrefix + String.format(Locale.ROOT, "%06d", number);
             publicIds.add(publicId);
             rows.add(new Object[]{publicId, BuyerType.LOAD_TEST.name(), NICKNAME_PREFIX + number, now, now});
         }
