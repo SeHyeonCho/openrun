@@ -1,6 +1,13 @@
 KAKAO_CLIENT_ID: test-kakao-client-id
 KAKAO_CLIENT_SECRET: test-kakao-client-secret
 LOADTEST_TOKEN: test-loadtest-token-0123456789abcdef
+spring:
+  datasource:
+    hikari:
+      # 장비가 느려지거나 테스트가 잠금을 쥔 채 다른 요청을 기다려도(최대 10초) 대기 상한에 걸려 실패하지 않게 운영보다 늘린다.
+      # 운영 상한은 ProductionWaitLimits를 쓰는 테스트가 확인한다
+      connection-timeout: 30000
+      connection-init-sql: SET SESSION innodb_lock_wait_timeout = 30
 server:
   tomcat:
     mbeanregistry:

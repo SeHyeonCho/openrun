@@ -8,6 +8,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 import com.openrun.reservation.DatabaseCleaner;
+import com.openrun.reservation.ProductionWaitLimits;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
@@ -33,11 +34,13 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.RequestBuilder;
 
 @SpringBootTest(properties = "spring.datasource.hikari.maximum-pool-size=" + ConnectionPoolExhaustedApiTest.POOL_SIZE)
 @Import({TestcontainersConfiguration.class, DatabaseCleaner.class})
+@ContextConfiguration(initializers = ProductionWaitLimits.class)
 @AutoConfigureMockMvc
 class ConnectionPoolExhaustedApiTest {
 
