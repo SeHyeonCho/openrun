@@ -1046,6 +1046,51 @@ class MemoryRecordTest(unittest.TestCase):
         self.assertEqual('확인 못 함', run.used_memory_text({}))
 
 
+class MemoryLimitTest(unittest.TestCase):
+    """k6 메모리가 상한을 넘으면 k6를 멈춘다. 판정에 쓰지 않는 기록이 이 감시와 측정 끝 정리를 늦추면 안 된다."""
+
+    def test_limit_checked_before_recording(self):
+        """상한을 넘은 k6를 멈춘 다음에 스왑과 쓴 메모리를 기록한다"""
+        order = []
+        k6 = mock.Mock(pid=4242)
+        k6.send_signal.side_effect = lambda _: order.append('멈춤')
+        monitor = run.Monitor(k6, 3072)
+        with mock.patch.object(monitor._stop, 'wait', side_effect=[False, True]), \
+                mock.patch.object(run.subprocess, 'run', return_value=mock.Mock(stdout=f'{4096 * 1024}\n')), \
+                mock.patch.object(run, 'cpu_seconds', return_value=1.0), \
+                mock.patch.object(run, 'swap_used_mb', side_effect=lambda: order.append('스왑')), \
+                mock.patch.object(run, 'used_memory_mb', side_effect=lambda _: order.append('쓴 메모리')), \
+                mock.patch.object(run.threading, 'Timer'):
+            monitor._sample()
+        self.assertTrue(monitor.memory_exceeded)
+        self.assertEqual(['멈춤', '스왑', '쓴 메모리'], order)
+
+    def test_sysctl_is_bounded(self):
+        """스왑을 읽는 sysctl에 시간 제한을 두고, 넘기면 읽지 못한 것으로 보고 다음 샘플로 넘어간다"""
+        timeout = run.subprocess.TimeoutExpired('sysctl', run.SYSCTL_TIMEOUT_SECONDS)
+        with mock.patch.object(run.platform, 'system', return_value='Darwin'), \
+                mock.patch.object(run.subprocess, 'run', side_effect=timeout) as called:
+            self.assertIsNone(run.swap_used_mb())
+        self.assertEqual(run.SYSCTL_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
+    def test_stop_does_not_wait_forever(self):
+        """감시가 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어가고, 끝까지 보지 못했다고 남긴다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        monitor._thread = mock.Mock()
+        monitor._thread.is_alive.return_value = True
+        monitor.stop()
+        self.assertIsNotNone(monitor._thread.join.call_args.kwargs.get('timeout'))
+        self.assertIsNotNone(monitor.error)
+
+    def test_stop_after_normal_end_leaves_no_error(self):
+        """감시가 제때 끝났으면 이유를 남기지 않는다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        monitor._thread = mock.Mock()
+        monitor._thread.is_alive.return_value = False
+        monitor.stop()
+        self.assertIsNone(monitor.error)
+
+
 def fake_prometheus(up, app=2.0, mysql=0.0):
     def value(query, at_ms, deadline=None):
         if 'sum_over_time(up' in query:

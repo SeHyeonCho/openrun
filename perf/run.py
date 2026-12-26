@@ -524,6 +524,8 @@ def wait_until_ready(app, run_dir):
 
 LSOF_TIMEOUT_SECONDS = 5
 WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
+SYSCTL_TIMEOUT_SECONDS = 5
+MONITOR_STOP_SECONDS = SYSCTL_TIMEOUT_SECONDS + 5
 
 
 def app_listening(app):
@@ -679,8 +681,11 @@ class Monitor:
         self._thread.start()
 
     def stop(self):
+        # 조회가 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다. 그때는 끝까지 보지 못한 것이라 이유를 남긴다
         self._stop.set()
-        self._thread.join()
+        self._thread.join(timeout=MONITOR_STOP_SECONDS)
+        if self._thread.is_alive():
+            self.error = self.error or f'{MONITOR_STOP_SECONDS}초를 기다려도 감시가 끝나지 않았다'
 
     def _run(self):
         try:
@@ -691,8 +696,16 @@ class Monitor:
     def _sample(self):
         last = None
         while not self._stop.wait(1):
-            swap = swap_used_mb()
-            self._record_swap(swap)
+            out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
+            parts = out.stdout.split()
+            resident = float(parts[0]) / 1024 if len(parts) == 1 else None
+            if resident is not None:
+                self.memory_samples += 1
+                self.memory_max_mb = max(self.memory_max_mb, resident)
+                if resident > self.memory_limit_mb and not self.memory_exceeded:
+                    self.memory_exceeded = True
+                    self.k6.send_signal(signal.SIGINT)
+                    threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
@@ -701,18 +714,10 @@ class Monitor:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
                     self.cpu_samples += 1
                 last = (now, cpu)
-            out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
-            parts = out.stdout.split()
-            resident = float(parts[0]) / 1024 if len(parts) == 1 else None
+            # 판정에 쓰지 않는 기록은 상한 감시 뒤에 둔다. 스왑 조회가 걸려도 시간 제한 뒤 다음 샘플로 넘어간다
+            swap = swap_used_mb()
+            self._record_swap(swap)
             self._record_memory(resident, used_memory_mb(self.k6.pid), swap)
-            if resident is None:
-                continue
-            self.memory_samples += 1
-            self.memory_max_mb = max(self.memory_max_mb, resident)
-            if resident > self.memory_limit_mb and not self.memory_exceeded:
-                self.memory_exceeded = True
-                self.k6.send_signal(signal.SIGINT)
-                threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
 
     def _record_swap(self, used):
         if used is None:
@@ -1006,12 +1011,13 @@ def command_output(command):
 
 
 def sysctl_value(key):
-    """macOS sysctl 값. macOS가 아니거나 읽지 못하면 None."""
+    """macOS sysctl 값. macOS가 아니거나 시간 안에 읽지 못하면 None."""
     if platform.system() != 'Darwin':
         return None
     try:
-        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True)
-    except OSError:
+        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True,
+                                timeout=SYSCTL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
