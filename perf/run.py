@@ -801,6 +801,9 @@ class MemoryRecorder(Sampler):
     def _sample(self):
         while not self._stop.wait(SAMPLE_SECONDS):
             used = self._got('k6가 쓴 메모리', used_memory_mb(self.k6.pid))
+            if used is not None:
+                # 이어지는 스왑 조회가 걸려 stop()이 기다리다 돌아와도, 이미 읽은 값은 판정에 들어가게 바로 넣는다
+                self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
             swap = self._got('장비 스왑', swap_used_mb())
             if used is None and swap is None and self.k6.poll() is not None:
                 return
@@ -814,8 +817,6 @@ class MemoryRecorder(Sampler):
         self.swap_mb = {'start': first['start'], 'end': used, 'max': max(first['max'], used)}
 
     def _record_memory(self, resident, used, swap):
-        if used is not None:
-            self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
         try:
             new = not os.path.exists(self.memory_log)
             with open(self.memory_log, 'a') as f:

@@ -1046,7 +1046,7 @@ class MemoryRecordTest(unittest.TestCase):
                 self.assertEqual(expected, run.used_memory_mb(1))
 
     def test_one_line_per_sample(self):
-        """샘플마다 시각과 세 값을 한 줄로 남기고 읽지 못한 값은 빈칸으로 두며, 쓴 메모리는 최댓값도 남긴다"""
+        """샘플마다 시각과 세 값을 한 줄로 남기고 읽지 못한 값은 빈칸으로 둔다"""
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'k6-memory.tsv')
             recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), path)
@@ -1057,10 +1057,9 @@ class MemoryRecordTest(unittest.TestCase):
         self.assertEqual(run.MEMORY_COLUMNS, rows[0])
         self.assertEqual([['900', '1501', '100'], ['800', '', ''], ['', '1400', '300']], [row[1:] for row in rows[1:]])
         self.assertTrue(all(run.dt.datetime.fromisoformat(row[0]).tzinfo for row in rows[1:]))
-        self.assertEqual(1500.6, recorder.used_memory_max_mb)
 
     def test_write_failure_leaves_reason(self):
-        """한 번이라도 파일로 남기지 못하면 이유를 남기고, 그 뒤로도 기록과 최댓값은 이어서 남긴다"""
+        """한 번이라도 파일로 남기지 못하면 이유를 남기고, 그 뒤로도 기록은 이어서 남긴다"""
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'run', 'k6-memory.tsv')
             recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), path)
@@ -1069,7 +1068,6 @@ class MemoryRecordTest(unittest.TestCase):
             recorder._record_memory(900, 1600, 100)
             with open(path) as f:
                 self.assertEqual(['900', '1600', '100'], f.read().splitlines()[1].split('\t')[1:])
-        self.assertEqual(1600, recorder.used_memory_max_mb)
         self.assertIn('k6-memory.tsv에 쓰지 못함', recorder.error)
         self.assertNotIn(d, recorder.error)
 
@@ -1087,10 +1085,12 @@ class MemoryRecordTest(unittest.TestCase):
         self.assertEqual({'start': 100, 'end': 100, 'max': 100}, recorder.swap_mb)
 
     def test_values_read_after_k6_ends_are_dropped(self):
-        """k6가 끝난 뒤에 얻은 값은 세지도 쓰지도 않는다. 끝나기 전에 얻은 값은, 이어서 스왑을 읽는 사이 k6가 끝났어도 남긴다"""
-        k6, swaps = running_k6(), [100, 900, 900]
+        """k6가 끝난 뒤에 얻은 값은 세지도 쓰지도 않는다. 끝나기 전에 읽은 메모리는 이어지는 스왑 조회를 기다리지 않고 최댓값에
+        넣고, 스왑을 읽는 사이 k6가 끝났어도 남긴다"""
+        k6, swaps, maxima = running_k6(), [100, 900, 900], []
 
         def read_swap():
+            maxima.append(recorder.used_memory_max_mb)
             if len(swaps) == 2:
                 k6.poll.return_value = 0
             return swaps.pop(0)
@@ -1106,21 +1106,23 @@ class MemoryRecordTest(unittest.TestCase):
                 rows = [line.split('\t')[1:] for line in f.read().splitlines()[1:]]
         self.assertEqual([['900', '1500', '100'], ['900', '1600', '']], rows)
         self.assertEqual({'start': 100, 'end': 100, 'max': 100}, recorder.swap_mb)
-        self.assertEqual(1600, recorder.used_memory_max_mb)
+        self.assertEqual([1500, 1600, 1600], maxima)
         self.assertIsNone(recorder.error)
 
     def test_write_failure_counts_only_while_k6_runs(self):
-        """k6가 도는 동안 파일로 남기지 못하면 이유를 남기고, k6가 끝난 뒤의 샘플은 쓰지 않으므로 남길 이유도 없다"""
-        for exit_code, left in [(None, True), (0, False)]:
+        """k6가 도는 동안 얻은 값을 파일로 남기지 못하면 쓰기 전에 k6가 끝났어도 이유를 남기고, 두 값을 모두 끝난 뒤에 얻은
+        샘플은 쓰지 않으므로 남길 이유도 없다. 쓰지 못해도 얻은 메모리는 최댓값에 넣는다"""
+        for got_before_end, left in [(2, True), (1, True), (0, False)]:
             k6 = running_k6()
-            k6.poll.return_value = exit_code
-            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as d, \
+            k6.poll.side_effect = [None] * got_before_end + [0] * 3
+            with self.subTest(got_before_end=got_before_end), tempfile.TemporaryDirectory() as d, \
                     mock.patch.object(run, 'swap_used_mb', return_value=100), \
                     mock.patch.object(run, 'used_memory_mb', return_value=1500):
                 recorder = run.MemoryRecorder(k6, mock.Mock(resident_mb=900), os.path.join(d, 'run', 'k6-memory.tsv'))
                 with mock.patch.object(recorder._stop, 'wait', side_effect=[False, True]):
                     recorder._run()
                 self.assertEqual(left, recorder.error is not None)
+                self.assertEqual(1500 if got_before_end else None, recorder.used_memory_max_mb)
 
     def test_written_for_every_run(self):
         """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
