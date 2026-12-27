@@ -288,20 +288,25 @@ def run_once(args, preset, jar, label, n):
                        env=k6_environment(token))
             watcher = AppWatcher(k6, app)
             watcher.start()
-            monitor = Monitor(k6, args.k6_memory_limit_mb, os.path.join(run_dir, 'k6-memory.tsv'))
+            monitor = Monitor(k6, args.k6_memory_limit_mb)
             monitor.start()
+            recorder = MemoryRecorder(k6, monitor, os.path.join(run_dir, 'k6-memory.tsv'))
+            recorder.start()
             k6.wait()
             monitor.stop()
+            recorder.stop()
             watcher.stop()
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
-        run['k6_used_memory_max_mb'] = monitor.used_memory_max_mb
-        run['swap_mb'] = monitor.swap_mb
+        run['k6_used_memory_max_mb'] = recorder.used_memory_max_mb
+        run['swap_mb'] = recorder.swap_mb
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
+        if recorder.error:
+            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 끝까지 기록하지 못했다({recorder.error})')
         if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
         if watcher.listener_lost:
@@ -525,7 +530,8 @@ def wait_until_ready(app, run_dir):
 LSOF_TIMEOUT_SECONDS = 5
 WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
 SYSCTL_TIMEOUT_SECONDS = 5
-MONITOR_STOP_SECONDS = SYSCTL_TIMEOUT_SECONDS + 5
+SAMPLE_SECONDS = 1
+SAMPLER_STOP_SECONDS = SYSCTL_TIMEOUT_SECONDS + 5
 
 
 def app_listening(app):
@@ -653,27 +659,13 @@ class AppWatcher:
             self.k6.kill()
 
 
-MEMORY_COLUMNS = ['time', 'k6_resident_mb', 'k6_used_mb', 'swap_used_mb']
+class Sampler:
+    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값을 읽는다. 읽는 일은 하위 클래스의 _sample이 한다.
+    예외로 끝났거나 멈추라고 한 뒤에도 끝나지 않으면 끝까지 보지 못한 것이라 error에 이유를 남긴다."""
 
-
-class Monitor:
-    """k6의 CPU·메모리와 장비의 스왑 사용량을 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
-    메모리는 실제 메모리에 올라와 있는 크기(memory_max_mb, 상한 판정에 쓴다)와 압축되거나 스왑으로 옮겨진 몫까지 센
-    크기(used_memory_max_mb)를 본다. 장비 메모리가 모자라면 앞의 값은 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
-    뒤의 값과 스왑은 비교에 쓸 수 있는 결과인지 보려고 기록하고(short_of_memory), 읽지 못해도 판정에 넣지 않는다.
-    memory_log를 주면 샘플마다 그 파일에 한 줄을 남긴다."""
-
-    def __init__(self, k6, memory_limit_mb, memory_log=None):
-        self.k6, self.memory_limit_mb, self.memory_log = k6, memory_limit_mb, memory_log
-        self.cpu_max_ratio = 0.0
-        self.memory_max_mb = 0.0
-        self.used_memory_max_mb = None
-        self.memory_exceeded = False
-        self.cpu_samples = 0
-        self.memory_samples = 0
-        self.swap_mb = None
+    def __init__(self, k6):
+        self.k6 = k6
         self.error = None
-        self.cores = os.cpu_count() or 1
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -681,11 +673,11 @@ class Monitor:
         self._thread.start()
 
     def stop(self):
-        # 조회가 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다. 그때는 끝까지 보지 못한 것이라 이유를 남긴다
+        # 조회나 파일 쓰기가 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
         self._stop.set()
-        self._thread.join(timeout=MONITOR_STOP_SECONDS)
+        self._thread.join(timeout=SAMPLER_STOP_SECONDS)
         if self._thread.is_alive():
-            self.error = self.error or f'{MONITOR_STOP_SECONDS}초를 기다려도 감시가 끝나지 않았다'
+            self.error = self.error or f'{SAMPLER_STOP_SECONDS}초를 기다려도 끝나지 않았다'
 
     def _run(self):
         try:
@@ -693,16 +685,32 @@ class Monitor:
         except Exception as e:
             self.error = repr(e)
 
+
+class Monitor(Sampler):
+    """k6의 CPU와 메모리를 보고, 메모리가 상한을 넘으면 k6를 멈춘다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
+    메모리는 실제 메모리에 올라와 있는 크기를 본다."""
+
+    def __init__(self, k6, memory_limit_mb):
+        super().__init__(k6)
+        self.memory_limit_mb = memory_limit_mb
+        self.cpu_max_ratio = 0.0
+        self.resident_mb = None
+        self.memory_max_mb = 0.0
+        self.memory_exceeded = False
+        self.cpu_samples = 0
+        self.memory_samples = 0
+        self.cores = os.cpu_count() or 1
+
     def _sample(self):
         last = None
-        while not self._stop.wait(1):
+        while not self._stop.wait(SAMPLE_SECONDS):
             out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
             parts = out.stdout.split()
-            resident = float(parts[0]) / 1024 if len(parts) == 1 else None
-            if resident is not None:
+            self.resident_mb = float(parts[0]) / 1024 if len(parts) == 1 else None
+            if self.resident_mb is not None:
                 self.memory_samples += 1
-                self.memory_max_mb = max(self.memory_max_mb, resident)
-                if resident > self.memory_limit_mb and not self.memory_exceeded:
+                self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
+                if self.resident_mb > self.memory_limit_mb and not self.memory_exceeded:
                     self.memory_exceeded = True
                     self.k6.send_signal(signal.SIGINT)
                     threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
@@ -714,10 +722,28 @@ class Monitor:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
                     self.cpu_samples += 1
                 last = (now, cpu)
-            # 판정에 쓰지 않는 기록은 상한 감시 뒤에 둔다. 스왑 조회가 걸려도 시간 제한 뒤 다음 샘플로 넘어간다
-            swap = swap_used_mb()
+
+
+MEMORY_COLUMNS = ['time', 'k6_resident_mb', 'k6_used_mb', 'swap_used_mb']
+
+
+class MemoryRecorder(Sampler):
+    """k6가 쓴 메모리와 장비의 스왑 사용량을 남긴다. k6가 쓴 메모리는 압축되거나 스왑으로 옮겨진 몫까지 센다. 장비 메모리가
+    모자라면 실제 메모리에 올라와 있는 크기(Monitor)는 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
+    비교에 쓸 수 있는 결과인지 보려는 값이다(short_of_memory). 스왑 조회와 파일 쓰기가 늦어져도 메모리 상한 검사가 밀리지 않게
+    Monitor와 다른 스레드에서 돈다. 샘플마다 memory_log에 한 줄을 남기고, 읽지 못한 샘플은 건너뛴다."""
+
+    def __init__(self, k6, monitor, memory_log):
+        super().__init__(k6)
+        self.monitor, self.memory_log = monitor, memory_log
+        self.used_memory_max_mb = None
+        self.swap_mb = None
+
+    def _sample(self):
+        while not self._stop.wait(SAMPLE_SECONDS):
+            used, swap = used_memory_mb(self.k6.pid), swap_used_mb()
             self._record_swap(swap)
-            self._record_memory(resident, used_memory_mb(self.k6.pid), swap)
+            self._record_memory(self.monitor.resident_mb, used, swap)
 
     def _record_swap(self, used):
         if used is None:
@@ -728,9 +754,7 @@ class Monitor:
     def _record_memory(self, resident, used, swap):
         if used is not None:
             self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
-        if self.memory_log is None:
-            return
-        # 남기지 못해도(디스크 부족 등) k6 메모리 상한 감시는 이어간다
+        # 파일로 남기지 못해도(디스크 부족 등) 결과 요약에 적을 최댓값은 이어서 본다
         with contextlib.suppress(OSError):
             new = not os.path.exists(self.memory_log)
             with open(self.memory_log, 'a') as f:
