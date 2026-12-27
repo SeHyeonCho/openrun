@@ -683,9 +683,10 @@ def longest_gap(times, ended):
 
 
 class Sampler:
-    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 값을 얻으면
-    바로 _got으로 알린다. 예외로 끝났거나, k6가 도는 동안 한 값이라도 한 번도 얻지 못하거나 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면
-    (조회가 이어서 실패함, 조회나 파일 쓰기에 걸려 있음) error에 이유를 남긴다. 끝까지 얻지 못한 값과 그 이유는 lost에 남긴다."""
+    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 읽은 결과는
+    바로 _got을 거친다. 예외로 끝났거나, k6가 도는 동안 한 값이라도 한 번도 얻지 못하거나 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면
+    (조회가 이어서 실패함, 조회나 파일 쓰기에 걸려 있음) error에 이유를 남긴다. 끝까지 얻지 못한 값과 그 이유는 lost에 남긴다.
+    k6가 끝난 뒤에 얻은 값과 예외는 끝난 측정의 판정을 바꾸지 않게 버린다."""
 
     values = ()
 
@@ -712,14 +713,19 @@ class Sampler:
                 self.lost[value] = f'{value}: {gap:.0f}초 동안 얻지 못함'
         self.error = self.error or next(iter(self.lost.values()), None)
 
-    def _got(self, value):
+    def _got(self, value, read):
+        """읽은 결과를 돌려주고 얻은 시각을 남긴다. 읽지 못했거나 읽고 보니 k6가 끝났으면 None이다."""
+        if read is None or self.k6.poll() is not None:
+            return None
         self._times[value].append(time.monotonic())
+        return read
 
     def _run(self):
         try:
             self._sample()
         except Exception as e:
-            self.error = repr(e)
+            if self.k6.poll() is None:
+                self.error = repr(e)
 
 
 class Monitor(Sampler):
@@ -750,19 +756,17 @@ class Monitor(Sampler):
         while not self._stop.wait(SAMPLE_SECONDS):
             self._check_memory()
             before = time.monotonic()
-            cpu = cpu_seconds(self.k6.pid)
+            cpu = self._got('k6 CPU', cpu_seconds(self.k6.pid))
             now = (before + time.monotonic()) / 2
             if cpu is not None:
-                self._got('k6 CPU')
                 if last is not None and now > last[0]:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
                 last = (now, cpu)
 
     def _check_memory(self):
-        resident = ps_value('rss', self.k6.pid)
+        resident = self._got('k6 메모리', ps_value('rss', self.k6.pid))
         self.resident_mb = float(resident) / 1024 if resident else None
         if self.resident_mb is not None:
-            self._got('k6 메모리')
             self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
             if self.resident_mb > self.memory_limit_mb:
                 self.memory_exceeded = True
@@ -796,12 +800,10 @@ class MemoryRecorder(Sampler):
 
     def _sample(self):
         while not self._stop.wait(SAMPLE_SECONDS):
-            used = used_memory_mb(self.k6.pid)
-            if used is not None:
-                self._got('k6가 쓴 메모리')
-            swap = swap_used_mb()
-            if swap is not None:
-                self._got('장비 스왑')
+            used = self._got('k6가 쓴 메모리', used_memory_mb(self.k6.pid))
+            swap = self._got('장비 스왑', swap_used_mb())
+            if used is None and swap is None and self.k6.poll() is not None:
+                return
             self._record_swap(swap)
             self._record_memory(self.monitor.resident_mb, used, swap)
 

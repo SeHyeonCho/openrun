@@ -1023,6 +1023,11 @@ class SwapUsageTest(unittest.TestCase):
         self.assertEqual('확인 못 함', run.swap_text({}))
 
 
+def running_k6():
+    """아직 끝나지 않은 k6."""
+    return mock.Mock(pid=4242, **{'poll.return_value': None})
+
+
 class MemoryRecordTest(unittest.TestCase):
     """측정하는 동안 k6가 쓴 메모리와 장비 스왑을 1초마다 남긴다(부하 측정 명세 4절, 7절). 값이 크다는 것만으로 판정을
     바꾸지는 않고, 기록하지 못한 반복은 비교에 쓸 수 있는지 알 수 없어 무효다."""
@@ -1072,7 +1077,7 @@ class MemoryRecordTest(unittest.TestCase):
         """실제 메모리에 올라와 있는 크기는 Monitor가 마지막으로 읽은 값을 적는다"""
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'k6-memory.tsv')
-            recorder = run.MemoryRecorder(mock.Mock(pid=4242), mock.Mock(resident_mb=900), path)
+            recorder = run.MemoryRecorder(running_k6(), mock.Mock(resident_mb=900), path)
             with mock.patch.object(recorder._stop, 'wait', side_effect=[False, True]), \
                     mock.patch.object(run, 'swap_used_mb', return_value=100), \
                     mock.patch.object(run, 'used_memory_mb', return_value=1500):
@@ -1080,6 +1085,42 @@ class MemoryRecordTest(unittest.TestCase):
             with open(path) as f:
                 self.assertEqual(['900', '1500', '100'], f.read().splitlines()[1].split('\t')[1:])
         self.assertEqual({'start': 100, 'end': 100, 'max': 100}, recorder.swap_mb)
+
+    def test_values_read_after_k6_ends_are_dropped(self):
+        """k6가 끝난 뒤에 얻은 값은 세지도 쓰지도 않는다. 끝나기 전에 얻은 값은, 이어서 스왑을 읽는 사이 k6가 끝났어도 남긴다"""
+        k6, swaps = running_k6(), [100, 900, 900]
+
+        def read_swap():
+            if len(swaps) == 2:
+                k6.poll.return_value = 0
+            return swaps.pop(0)
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'k6-memory.tsv')
+            recorder = run.MemoryRecorder(k6, mock.Mock(resident_mb=900), path)
+            with mock.patch.object(recorder._stop, 'wait', side_effect=[False, False, False, True]), \
+                    mock.patch.object(run, 'swap_used_mb', side_effect=read_swap), \
+                    mock.patch.object(run, 'used_memory_mb', side_effect=[1500, 1600, 9000]):
+                recorder._run()
+            with open(path) as f:
+                rows = [line.split('\t')[1:] for line in f.read().splitlines()[1:]]
+        self.assertEqual([['900', '1500', '100'], ['900', '1600', '']], rows)
+        self.assertEqual({'start': 100, 'end': 100, 'max': 100}, recorder.swap_mb)
+        self.assertEqual(1600, recorder.used_memory_max_mb)
+        self.assertIsNone(recorder.error)
+
+    def test_write_failure_counts_only_while_k6_runs(self):
+        """k6가 도는 동안 파일로 남기지 못하면 이유를 남기고, k6가 끝난 뒤의 샘플은 쓰지 않으므로 남길 이유도 없다"""
+        for exit_code, left in [(None, True), (0, False)]:
+            k6 = running_k6()
+            k6.poll.return_value = exit_code
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(run, 'swap_used_mb', return_value=100), \
+                    mock.patch.object(run, 'used_memory_mb', return_value=1500):
+                recorder = run.MemoryRecorder(k6, mock.Mock(resident_mb=900), os.path.join(d, 'run', 'k6-memory.tsv'))
+                with mock.patch.object(recorder._stop, 'wait', side_effect=[False, True]):
+                    recorder._run()
+                self.assertEqual(left, recorder.error is not None)
 
     def test_written_for_every_run(self):
         """결과 요약에 반복마다 적고, 기록이 없는 반복은 "확인 못 함"이라고 적는다"""
@@ -1114,7 +1155,7 @@ class MemoryLimitTest(unittest.TestCase):
     def test_stuck_recording_does_not_delay_limit_check(self):
         """스왑 조회가 걸려 있는 동안 메모리가 상한을 넘어도 k6를 멈춘다"""
         recording, stopped, release = threading.Event(), threading.Event(), threading.Event()
-        k6 = mock.Mock(pid=4242)
+        k6 = running_k6()
         k6.send_signal.side_effect = lambda _: stopped.set()
         monitor = run.Monitor(k6, 3072)
         recorder = run.MemoryRecorder(k6, monitor, os.devnull)
@@ -1146,7 +1187,7 @@ class MemoryLimitTest(unittest.TestCase):
     def test_unreadable_memory_stops_k6(self):
         """k6 메모리를 10초 넘게 읽지 못해 상한을 넘었는지 알 수 없으면 k6를 한 번 멈추고, 그 전에 다시 읽으면 멈추지 않는다"""
         for reads, stopped in [(['102400', None, None, None, None], True), (['102400', None, '102400', None], False)]:
-            clock, k6 = FakeClock(samples=len(reads), seconds=4), mock.Mock(pid=4242)
+            clock, k6 = FakeClock(samples=len(reads), seconds=4), running_k6()
             with self.subTest(reads=reads), mock.patch.object(run.time, 'monotonic', clock.now), \
                     mock.patch.object(run, 'ps_value', side_effect=reads), \
                     mock.patch.object(run, 'cpu_seconds', return_value=1.0), mock.patch.object(run.threading, 'Timer'):
@@ -1158,7 +1199,7 @@ class MemoryLimitTest(unittest.TestCase):
 
     def test_lost_monitor_stops_k6(self):
         """감시가 예외로 끝나면 상한을 더 볼 수 없으므로 k6를 멈추고 이유를 남긴다"""
-        monitor = run.Monitor(mock.Mock(), 3072)
+        monitor = run.Monitor(running_k6(), 3072)
         with mock.patch.object(monitor, '_sample', side_effect=ValueError('bad output')), \
                 mock.patch.object(run.threading, 'Timer'):
             monitor._run()
@@ -1185,7 +1226,7 @@ class SampleGapTest(unittest.TestCase):
     """1초마다 읽는 값이 k6가 도는 동안 10초 넘게 비면 끝까지 얻지 못한 것이라 무효다(부하 측정 명세 4절)."""
 
     def samplers(self):
-        return [run.Monitor(mock.Mock(), 3072), run.MemoryRecorder(mock.Mock(), mock.Mock(), os.devnull)]
+        return [run.Monitor(running_k6(), 3072), run.MemoryRecorder(running_k6(), mock.Mock(), os.devnull)]
 
     def test_longest_gap_until_k6_ends(self):
         """처음, 가운데, 끝 가운데 가장 길게 빈 시간을 재고, k6가 끝난 뒤는 세지 않는다"""
@@ -1215,7 +1256,7 @@ class SampleGapTest(unittest.TestCase):
             with self.subTest(swaps=swaps), mock.patch.object(run.time, 'monotonic', clock.now), \
                     mock.patch.object(run, 'used_memory_mb', return_value=1500), \
                     mock.patch.object(run, 'swap_used_mb', side_effect=swaps):
-                recorder = run.MemoryRecorder(mock.Mock(pid=4242), mock.Mock(resident_mb=900), os.devnull)
+                recorder = run.MemoryRecorder(running_k6(), mock.Mock(resident_mb=900), os.devnull)
                 clock.run(recorder)
                 self.assertEqual(error, recorder.error)
 
@@ -1231,7 +1272,7 @@ class SampleGapTest(unittest.TestCase):
         with mock.patch.object(run.time, 'monotonic', clock.now), \
                 mock.patch.object(run, 'used_memory_mb', side_effect=[1500, None, None, 1500]), \
                 mock.patch.object(run, 'swap_used_mb', side_effect=slow_swap):
-            recorder = run.MemoryRecorder(mock.Mock(pid=4242), mock.Mock(resident_mb=900), os.devnull)
+            recorder = run.MemoryRecorder(running_k6(), mock.Mock(resident_mb=900), os.devnull)
             clock.run(recorder)
         self.assertEqual('k6가 쓴 메모리: 11초 동안 얻지 못함', recorder.error)
 
@@ -1254,18 +1295,21 @@ class SampleGapTest(unittest.TestCase):
             with self.subTest(sampler=type(sampler).__name__):
                 sampler._thread = mock.Mock()
                 for value in sampler.values:
-                    sampler._got(value)
+                    sampler._got(value, 1)
                 sampler.stop(run.time.monotonic())
                 self.assertIsNotNone(sampler._thread.join.call_args.kwargs.get('timeout'))
                 self.assertIsNone(sampler.error)
 
     def test_unexpected_error_is_left(self):
-        """예외로 끝난 감시와 기록은 이유를 남긴다"""
+        """k6가 도는 동안 예외로 끝난 감시와 기록은 이유를 남기고, k6가 끝난 뒤의 예외는 남기지 않는다"""
         for sampler in self.samplers():
             with self.subTest(sampler=type(sampler).__name__), mock.patch.object(run.threading, 'Timer'), \
                     mock.patch.object(sampler, '_sample', side_effect=RuntimeError('read failed')):
                 sampler._run()
                 self.assertIn('read failed', sampler.error)
+                sampler.error, sampler.k6.poll.return_value = None, 0
+                sampler._run()
+                self.assertIsNone(sampler.error)
 
 
 class LostValueVerdictTest(unittest.TestCase):
