@@ -1202,7 +1202,7 @@ class SampleGapTest(unittest.TestCase):
             for empty in sampler.values:
                 for seconds, error in [(10, None), (11, f'{empty}: 11초 동안 얻지 못함')]:
                     with self.subTest(value=empty, seconds=seconds):
-                        sampler.error = None
+                        sampler.error, sampler.lost = None, {}
                         sampler._times = {value: list(range(101 - (seconds if value == empty else 1)))
                                           for value in sampler.values}
                         sampler.stop(100)
@@ -1219,11 +1219,42 @@ class SampleGapTest(unittest.TestCase):
                 clock.run(recorder)
                 self.assertEqual(error, recorder.error)
 
+    def test_slow_swap_read_does_not_hide_gap(self):
+        """쓴 메모리를 읽은 뒤 스왑 조회가 늦어져도, 쓴 메모리가 빈 시간은 그 메모리를 읽은 때부터 잰다"""
+        clock, swap_seconds = FakeClock(samples=4, seconds=1), iter([4, 0, 4, 0])
+        clock.ends = 13
+
+        def slow_swap():
+            clock.at += next(swap_seconds)
+            return 100
+
+        with mock.patch.object(run.time, 'monotonic', clock.now), \
+                mock.patch.object(run, 'used_memory_mb', side_effect=[1500, None, None, 1500]), \
+                mock.patch.object(run, 'swap_used_mb', side_effect=slow_swap):
+            recorder = run.MemoryRecorder(mock.Mock(pid=4242), mock.Mock(resident_mb=900), os.devnull)
+            clock.run(recorder)
+        self.assertEqual('k6가 쓴 메모리: 11초 동안 얻지 못함', recorder.error)
+
+    def test_never_read_while_k6_runs(self):
+        """k6가 곧바로 끝나 한 번도 읽지 못했거나 끝난 뒤에야 읽은 값은, 10초가 지나지 않았어도 이유를 남긴다"""
+        for sampler in self.samplers():
+            sampler._thread = mock.Mock()
+            for missing in sampler.values:
+                for got in [[], [1.2]]:
+                    with self.subTest(value=missing, got=got):
+                        sampler.error, sampler.lost = None, {}
+                        sampler._times = {value: [0] + (got if value == missing else [0.5]) for value in sampler.values}
+                        sampler.stop(0.6)
+                        self.assertEqual(f'{missing}: 한 번도 얻지 못함', sampler.error)
+                        self.assertEqual([missing], list(sampler.lost))
+
     def test_stop_does_not_wait_forever(self):
         """감시나 기록이 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어간다"""
         for sampler in self.samplers():
             with self.subTest(sampler=type(sampler).__name__):
                 sampler._thread = mock.Mock()
+                for value in sampler.values:
+                    sampler._got(value)
                 sampler.stop(run.time.monotonic())
                 self.assertIsNotNone(sampler._thread.join.call_args.kwargs.get('timeout'))
                 self.assertIsNone(sampler.error)
@@ -1240,8 +1271,9 @@ class SampleGapTest(unittest.TestCase):
 class LostValueVerdictTest(unittest.TestCase):
     """감시나 기록이 이유를 남긴 반복은 판정하거나 비교에 쓸 수 없어 무효다(부하 측정 명세 4절)."""
 
-    def run_once(self, server_failures=(), **errors):
-        watched = {'Monitor': {'cpu_max_ratio': 0.1, 'memory_max_mb': 100, 'memory_exceeded': False},
+    def run_once(self, server_failures=(), lost=None, **errors):
+        watched = {'Monitor': {'cpu_max_ratio': 0.1, 'memory_max_mb': 100, 'memory_exceeded': False,
+                               'lost': lost or {}},
                    'MemoryRecorder': {'used_memory_max_mb': 100, 'swap_mb': None},
                    'AppWatcher': {'app_died': False, 'listener_lost': False}}
         replaced = {name: mock.Mock(return_value=mock.Mock(error=errors.get(name), **values))
@@ -1270,10 +1302,14 @@ class LostValueVerdictTest(unittest.TestCase):
                 self.assertIn('(이유)', result['invalid'][0])
 
     def test_server_failure_without_record_is_not_for_comparison(self):
-        """서버 실패를 먼저 보므로 메모리 기록이 빠져도 서버 실패로 남고, 결과 요약에는 비교에 쓰지 않는다고 적는다"""
-        result = self.run_once(server_failures=['서버가 연결을 끊었다'], MemoryRecorder='이유')
-        self.assertEqual('server_failure', result['verdict'])
-        self.assertNotIn('상대 비교에 쓴다', run.comparison_use_line([result]))
+        """서버 실패를 먼저 보므로 메모리 기록이 빠져도 서버 실패로 남고, 결과 요약에는 비교에 쓰지 않는다고 적는다. 메모리가
+        모자랐는지 보는 데 쓰지 않는 k6 CPU만 빠진 것은 상관없다"""
+        for missing, usable in [({'MemoryRecorder': '이유'}, False), ({'Monitor': '이유', 'lost': {'k6 메모리': '이유'}}, False),
+                                ({'Monitor': '이유', 'lost': {'k6 CPU': '이유'}}, True)]:
+            with self.subTest(missing=missing):
+                result = self.run_once(server_failures=['서버가 연결을 끊었다'], **missing)
+                self.assertEqual('server_failure', result['verdict'])
+                self.assertEqual(usable, '상대 비교에 쓴다' in run.comparison_use_line([result]))
 
 
 class ComparisonUseTest(unittest.TestCase):

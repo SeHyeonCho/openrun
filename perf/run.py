@@ -302,7 +302,8 @@ def run_once(args, preset, jar, label, n):
         run['k6_memory_max_mb'] = monitor.memory_max_mb
         run['k6_used_memory_max_mb'] = recorder.used_memory_max_mb
         run['swap_mb'] = recorder.swap_mb
-        run['memory_record_error'] = recorder.error
+        # 장비 메모리가 모자랐는지 보는 세 값(short_of_memory) 가운데 하나라도 끝까지 얻지 못한 이유
+        run['memory_record_error'] = recorder.error or monitor.lost.get('k6 메모리')
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error:
@@ -682,15 +683,16 @@ def longest_gap(times, ended):
 
 
 class Sampler:
-    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 얻은 값은
-    _got으로 알린다. 예외로 끝났거나 k6가 도는 동안 한 값이라도 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면(조회가 이어서 실패함, 조회나
-    파일 쓰기에 걸려 있음) 끝까지 얻지 못한 것이라 error에 이유를 남긴다."""
+    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 값을 얻으면
+    바로 _got으로 알린다. 예외로 끝났거나, k6가 도는 동안 한 값이라도 한 번도 얻지 못하거나 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면
+    (조회가 이어서 실패함, 조회나 파일 쓰기에 걸려 있음) error에 이유를 남긴다. 끝까지 얻지 못한 값과 그 이유는 lost에 남긴다."""
 
     values = ()
 
     def __init__(self, k6):
         self.k6 = k6
         self.error = None
+        self.lost = {}
         self._times = {value: [time.monotonic()] for value in self.values}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -704,8 +706,11 @@ class Sampler:
         self._thread.join(timeout=SAMPLER_STOP_SECONDS)
         for value, times in self._times.items():
             gap = longest_gap(times, k6_ended)
-            if gap > SAMPLE_GAP_LIMIT_SECONDS:
-                self.error = self.error or f'{value}: {gap:.0f}초 동안 얻지 못함'
+            if not any(at < k6_ended for at in times[1:]):
+                self.lost[value] = f'{value}: 한 번도 얻지 못함'
+            elif gap > SAMPLE_GAP_LIMIT_SECONDS:
+                self.lost[value] = f'{value}: {gap:.0f}초 동안 얻지 못함'
+        self.error = self.error or next(iter(self.lost.values()), None)
 
     def _got(self, value):
         self._times[value].append(time.monotonic())
@@ -791,12 +796,14 @@ class MemoryRecorder(Sampler):
 
     def _sample(self):
         while not self._stop.wait(SAMPLE_SECONDS):
-            used, swap = used_memory_mb(self.k6.pid), swap_used_mb()
+            used = used_memory_mb(self.k6.pid)
+            if used is not None:
+                self._got('k6가 쓴 메모리')
+            swap = swap_used_mb()
+            if swap is not None:
+                self._got('장비 스왑')
             self._record_swap(swap)
             self._record_memory(self.monitor.resident_mb, used, swap)
-            for value, read in zip(self.values, (used, swap)):
-                if read is not None:
-                    self._got(value)
 
     def _record_swap(self, used):
         if used is None:
