@@ -293,8 +293,9 @@ def run_once(args, preset, jar, label, n):
             recorder = MemoryRecorder(k6, monitor, os.path.join(run_dir, 'k6-memory.tsv'))
             recorder.start()
             k6.wait()
-            monitor.stop()
-            recorder.stop()
+            k6_ended = time.monotonic()
+            monitor.stop(k6_ended)
+            recorder.stop(k6_ended)
             watcher.stop()
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
@@ -303,16 +304,16 @@ def run_once(args, preset, jar, label, n):
         run['swap_mb'] = recorder.swap_mb
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
-        if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
-            run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
-        if recorder.missing():
-            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 기록하지 못해 비교에 쓸 수 있는 결과인지 알 수 없다({recorder.missing()})')
+        if monitor.error:
+            run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error})')
+        if recorder.error:
+            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 기록하지 못해 비교에 쓸 수 있는 결과인지 알 수 없다({recorder.error})')
         if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
         if watcher.listener_lost:
             run['server_failures'].append('측정 중 앱이 8080을 더 듣지 않았다(확인한 뒤 k6도 멈췄다)')
         if watcher.error:
-            run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
+            run['invalid'].append(f'앱 감시가 끝까지 돌지 못했다({watcher.error})')
     finally:
         shutdown_seconds = stop_children(children)
     run['aggregated_at'] = iso_now()
@@ -531,6 +532,7 @@ LSOF_TIMEOUT_SECONDS = 5
 WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
 SYSCTL_TIMEOUT_SECONDS = 5
 SAMPLE_SECONDS = 1
+SAMPLE_GAP_LIMIT_SECONDS = 10  # 1초마다 읽는 값이 이보다 길게 비면 끝까지 얻지 못한 것이다(부하 측정 명세 4절)
 SAMPLER_STOP_SECONDS = SYSCTL_TIMEOUT_SECONDS + 5
 
 
@@ -635,9 +637,11 @@ class AppWatcher:
         self._thread.start()
 
     def stop(self):
-        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
+        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다. 걸려 있으면 앱이 살아 있었는지 알 수 없다
         self._stop.set()
         self._thread.join(timeout=WATCHER_STOP_SECONDS)
+        if self._thread.is_alive():
+            self.error = self.error or f'{WATCHER_STOP_SECONDS}초를 기다려도 끝나지 않음'
 
     def check(self):
         if self.app_died or self.listener_lost:
@@ -655,29 +659,44 @@ class AppWatcher:
             while not self._stop.wait(1):
                 self.check()
         except Exception as e:
-            self.error = repr(e)
+            self.error = f'{e!r}, k6를 멈춤'
             self.k6.kill()
 
 
+def longest_gap(times, ended):
+    """times는 읽기 시작한 시각과 그 뒤 값을 얻은 시각들이다. ended까지 값을 얻지 못한 가장 긴 시간(초)을 돌려준다."""
+    points = [at for at in times if at < ended] + [ended]
+    return max(later - earlier for earlier, later in zip(points, points[1:]))
+
+
 class Sampler:
-    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값을 읽는다. 읽는 일은 하위 클래스의 _sample이 한다.
-    예외로 끝났거나 멈추라고 한 뒤에도 끝나지 않으면 끝까지 보지 못한 것이라 error에 이유를 남긴다."""
+    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 얻은 값은
+    _got으로 알린다. 예외로 끝났거나 k6가 도는 동안 한 값이라도 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면(조회가 이어서 실패함, 조회나
+    파일 쓰기에 걸려 있음) 끝까지 얻지 못한 것이라 error에 이유를 남긴다."""
+
+    values = ()
 
     def __init__(self, k6):
         self.k6 = k6
         self.error = None
+        self._times = {value: [time.monotonic()] for value in self.values}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
         self._thread.start()
 
-    def stop(self):
+    def stop(self, k6_ended):
         # 조회나 파일 쓰기가 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
         self._stop.set()
         self._thread.join(timeout=SAMPLER_STOP_SECONDS)
-        if self._thread.is_alive():
-            self.error = self.error or f'{SAMPLER_STOP_SECONDS}초를 기다려도 끝나지 않았다'
+        for value, times in self._times.items():
+            gap = longest_gap(times, k6_ended)
+            if gap > SAMPLE_GAP_LIMIT_SECONDS:
+                self.error = self.error or f'{value}: {gap:.0f}초 동안 얻지 못함'
+
+    def _got(self, value):
+        self._times[value].append(time.monotonic())
 
     def _run(self):
         try:
@@ -690,6 +709,8 @@ class Monitor(Sampler):
     """k6의 CPU와 메모리를 보고, 메모리가 상한을 넘으면 k6를 멈춘다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
     메모리는 실제 메모리에 올라와 있는 크기를 본다."""
 
+    values = ('k6 메모리', 'k6 CPU')
+
     def __init__(self, k6, memory_limit_mb):
         super().__init__(k6)
         self.memory_limit_mb = memory_limit_mb
@@ -697,8 +718,6 @@ class Monitor(Sampler):
         self.resident_mb = None
         self.memory_max_mb = 0.0
         self.memory_exceeded = False
-        self.cpu_samples = 0
-        self.memory_samples = 0
         self.cores = os.cpu_count() or 1
 
     def _sample(self):
@@ -708,7 +727,7 @@ class Monitor(Sampler):
             parts = out.stdout.split()
             self.resident_mb = float(parts[0]) / 1024 if len(parts) == 1 else None
             if self.resident_mb is not None:
-                self.memory_samples += 1
+                self._got('k6 메모리')
                 self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
                 if self.resident_mb > self.memory_limit_mb and not self.memory_exceeded:
                     self.memory_exceeded = True
@@ -718,9 +737,9 @@ class Monitor(Sampler):
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
             if cpu is not None:
+                self._got('k6 CPU')
                 if last is not None and now > last[0]:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
-                    self.cpu_samples += 1
                 last = (now, cpu)
 
 
@@ -731,7 +750,9 @@ class MemoryRecorder(Sampler):
     """k6가 쓴 메모리와 장비의 스왑 사용량을 남긴다. k6가 쓴 메모리는 압축되거나 스왑으로 옮겨진 몫까지 센다. 장비 메모리가
     모자라면 실제 메모리에 올라와 있는 크기(Monitor)는 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
     비교에 쓸 수 있는 결과인지 보려는 값이다(short_of_memory). 스왑 조회와 파일 쓰기가 늦어져도 메모리 상한 검사가 밀리지 않게
-    Monitor와 다른 스레드에서 돈다. 샘플마다 memory_log에 한 줄을 남기고, 읽지 못한 샘플은 건너뛴다."""
+    Monitor와 다른 스레드에서 돈다. 샘플마다 memory_log에 한 줄을 남기고, 읽지 못한 값은 빈칸으로 둔다."""
+
+    values = ('k6가 쓴 메모리', '장비 스왑')
 
     def __init__(self, k6, monitor, memory_log):
         super().__init__(k6)
@@ -739,15 +760,14 @@ class MemoryRecorder(Sampler):
         self.used_memory_max_mb = None
         self.swap_mb = None
 
-    def missing(self):
-        """끝까지 기록하지 못했거나 한 번도 읽지 못한 값이 있으면 그 이유, 없으면 None."""
-        return self.error or ('샘플 없음' if self.used_memory_max_mb is None or self.swap_mb is None else None)
-
     def _sample(self):
         while not self._stop.wait(SAMPLE_SECONDS):
             used, swap = used_memory_mb(self.k6.pid), swap_used_mb()
             self._record_swap(swap)
             self._record_memory(self.monitor.resident_mb, used, swap)
+            for value, read in zip(self.values, (used, swap)):
+                if read is not None:
+                    self._got(value)
 
     def _record_swap(self, used):
         if used is None:
@@ -758,14 +778,16 @@ class MemoryRecorder(Sampler):
     def _record_memory(self, resident, used, swap):
         if used is not None:
             self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
-        # 파일로 남기지 못해도(디스크 부족 등) 결과 요약에 적을 최댓값은 이어서 본다
-        with contextlib.suppress(OSError):
+        try:
             new = not os.path.exists(self.memory_log)
             with open(self.memory_log, 'a') as f:
                 if new:
                     f.write('\t'.join(MEMORY_COLUMNS) + '\n')
                 values = ['' if value is None else f'{value:.0f}' for value in (resident, used, swap)]
                 f.write('\t'.join([local_iso(time.time() * 1000)] + values) + '\n')
+        except OSError as e:
+            # 디스크 부족 등으로 한 줄이라도 남기지 못하면 무효지만, 결과 요약에 적을 최댓값은 이어서 본다
+            self.error = self.error or f'{os.path.basename(self.memory_log)}에 쓰지 못함({e!r})'
 
 
 def analyse_raw(path):

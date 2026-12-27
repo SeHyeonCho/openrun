@@ -319,6 +319,16 @@ class StopK6WithAppTest(unittest.TestCase):
         watcher.stop()
         self.assertIsNotNone(watcher._thread.join.call_args.kwargs.get('timeout'))
 
+    def test_stuck_watcher_leaves_reason(self):
+        """멈추라고 한 뒤에도 감시가 걸려 있으면 앱이 살아 있었는지 알 수 없어 이유를 남기고, 제때 끝났으면 남기지 않는다"""
+        for stuck in [True, False]:
+            with self.subTest(stuck=stuck):
+                watcher = run.AppWatcher(mock.Mock(), mock.Mock())
+                watcher._thread = mock.Mock()
+                watcher._thread.is_alive.return_value = stuck
+                watcher.stop()
+                self.assertEqual(stuck, watcher.error is not None)
+
     def test_watcher_checks_right_away(self):
         """감시는 1초를 기다리기 전에 바로 한 번 확인해, k6를 띄운 직후의 틈을 줄인다"""
         k6, app = mock.Mock(), mock.Mock()
@@ -1044,22 +1054,19 @@ class MemoryRecordTest(unittest.TestCase):
         self.assertTrue(all(run.dt.datetime.fromisoformat(row[0]).tzinfo for row in rows[1:]))
         self.assertEqual(1500.6, recorder.used_memory_max_mb)
 
-    def test_write_failure_does_not_stop_recorder(self):
-        """파일로 남기지 못해도 예외를 내지 않고 최댓값은 남긴다"""
+    def test_write_failure_leaves_reason(self):
+        """한 번이라도 파일로 남기지 못하면 이유를 남기고, 그 뒤로도 기록과 최댓값은 이어서 남긴다"""
         with tempfile.TemporaryDirectory() as d:
-            recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), os.path.join(d, 'missing', 'k6-memory.tsv'))
+            path = os.path.join(d, 'run', 'k6-memory.tsv')
+            recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), path)
             recorder._record_memory(900, 1500, 100)
-        self.assertEqual(1500, recorder.used_memory_max_mb)
-
-    def test_missing_record_has_reason(self):
-        """끝까지 기록하지 못했거나 한 번도 읽지 못한 값이 있으면 이유를 돌려준다. 이런 반복은 무효다"""
-        swap = {'start': 100, 'end': 100, 'max': 100}
-        for used, recorded, error, expected in [(1500, swap, None, None), (None, swap, None, '샘플 없음'),
-                                                (1500, None, None, '샘플 없음'), (1500, swap, 'read failed', 'read failed')]:
-            with self.subTest(used=used, swap=recorded, error=error):
-                recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), os.devnull)
-                recorder.used_memory_max_mb, recorder.swap_mb, recorder.error = used, recorded, error
-                self.assertEqual(expected, recorder.missing())
+            os.mkdir(os.path.dirname(path))
+            recorder._record_memory(900, 1600, 100)
+            with open(path) as f:
+                self.assertEqual(['900', '1600', '100'], f.read().splitlines()[1].split('\t')[1:])
+        self.assertEqual(1600, recorder.used_memory_max_mb)
+        self.assertIn('k6-memory.tsv에 쓰지 못함', recorder.error)
+        self.assertNotIn(d, recorder.error)
 
     def test_resident_size_comes_from_monitor(self):
         """실제 메모리에 올라와 있는 크기는 Monitor가 마지막으로 읽은 값을 적는다"""
@@ -1079,6 +1086,26 @@ class MemoryRecordTest(unittest.TestCase):
         self.assertEqual('1501MB', run.used_memory_text({'k6_used_memory_max_mb': 1500.6}))
         self.assertEqual('확인 못 함', run.used_memory_text({'k6_used_memory_max_mb': None}))
         self.assertEqual('확인 못 함', run.used_memory_text({}))
+
+
+class FakeClock:
+    """샘플 사이에 seconds초가 지나는 것으로 두고 samples번 읽게 한 뒤, 그다음 때에 k6가 끝난 것으로 한다."""
+
+    def __init__(self, samples, seconds):
+        self.at, self.seconds, self.ends = 0, seconds, (samples + 1) * seconds
+
+    def now(self):
+        return self.at
+
+    def run(self, sampler):
+        with mock.patch.object(sampler._stop, 'wait', side_effect=self.wait):
+            sampler._run()
+        sampler._thread = mock.Mock()
+        sampler.stop(self.ends)
+
+    def wait(self, _):
+        self.at += self.seconds
+        return self.at >= self.ends
 
 
 class MemoryLimitTest(unittest.TestCase):
@@ -1111,8 +1138,9 @@ class MemoryLimitTest(unittest.TestCase):
                 self.assertTrue(stopped.wait(5))
             finally:
                 release.set()
-                monitor.stop()
-                recorder.stop()
+                k6_ended = run.time.monotonic()
+                monitor.stop(k6_ended)
+                recorder.stop(k6_ended)
         self.assertTrue(monitor.memory_exceeded)
 
     def test_sysctl_is_bounded(self):
@@ -1123,26 +1151,52 @@ class MemoryLimitTest(unittest.TestCase):
             self.assertIsNone(run.swap_used_mb())
         self.assertEqual(run.SYSCTL_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
 
+
+class SampleGapTest(unittest.TestCase):
+    """1초마다 읽는 값이 k6가 도는 동안 10초 넘게 비면 끝까지 얻지 못한 것이라 무효다(부하 측정 명세 4절)."""
+
     def samplers(self):
         return [run.Monitor(mock.Mock(), 3072), run.MemoryRecorder(mock.Mock(), mock.Mock(), os.devnull)]
 
-    def test_stop_does_not_wait_forever(self):
-        """감시나 기록이 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어가고, 끝까지 보지 못했다고 남긴다"""
-        for sampler in self.samplers():
-            with self.subTest(sampler=type(sampler).__name__):
-                sampler._thread = mock.Mock()
-                sampler._thread.is_alive.return_value = True
-                sampler.stop()
-                self.assertIsNotNone(sampler._thread.join.call_args.kwargs.get('timeout'))
-                self.assertIsNotNone(sampler.error)
+    def test_longest_gap_until_k6_ends(self):
+        """처음, 가운데, 끝 가운데 가장 길게 빈 시간을 재고, k6가 끝난 뒤는 세지 않는다"""
+        for case, times, ended, expected in [('한 번도 얻지 못함', [0], 300, 300), ('처음', [0, 12, 13], 14, 12),
+                                             ('가운데', [0, 1, 14, 15], 16, 13), ('끝', [0, 1, 2], 14, 12),
+                                             ('비지 않음', [0, 1, 2], 3, 1), ('k6가 끝난 뒤에 얻음', [0, 1, 2, 14], 3, 1)]:
+            with self.subTest(case):
+                self.assertEqual(expected, run.longest_gap(times, ended))
 
-    def test_stop_after_normal_end_leaves_no_error(self):
-        """감시와 기록이 제때 끝났으면 이유를 남기지 않는다"""
+    def test_each_value_is_checked(self):
+        """감시와 기록이 읽는 값마다 10초까지 빈 것은 넘어가고, 10초 넘게 비면 그 값의 이름을 이유로 남긴다"""
+        for sampler in self.samplers():
+            sampler._thread = mock.Mock()
+            for empty in sampler.values:
+                for seconds, error in [(10, None), (11, f'{empty}: 11초 동안 얻지 못함')]:
+                    with self.subTest(value=empty, seconds=seconds):
+                        sampler.error = None
+                        sampler._times = {value: list(range(101 - (seconds if value == empty else 1)))
+                                          for value in sampler.values}
+                        sampler.stop(100)
+                        self.assertEqual(error, sampler.error)
+
+    def test_swap_lost_before_k6_ends(self):
+        """스왑을 처음에 읽었어도 k6가 끝날 때까지 이어서 읽지 못하면 이유를 남기고, 10초 안에 다시 읽으면 남기지 않는다"""
+        for swaps, error in [([100, None, None, None], '장비 스왑: 16초 동안 얻지 못함'), ([100, None, 200, None], None)]:
+            clock = FakeClock(samples=len(swaps), seconds=4)
+            with self.subTest(swaps=swaps), mock.patch.object(run.time, 'monotonic', clock.now), \
+                    mock.patch.object(run, 'used_memory_mb', return_value=1500), \
+                    mock.patch.object(run, 'swap_used_mb', side_effect=swaps):
+                recorder = run.MemoryRecorder(mock.Mock(pid=4242), mock.Mock(resident_mb=900), os.devnull)
+                clock.run(recorder)
+                self.assertEqual(error, recorder.error)
+
+    def test_stop_does_not_wait_forever(self):
+        """감시나 기록이 걸려 있어도 stop()은 시간 제한 뒤 돌아와 앱 정리로 넘어간다"""
         for sampler in self.samplers():
             with self.subTest(sampler=type(sampler).__name__):
                 sampler._thread = mock.Mock()
-                sampler._thread.is_alive.return_value = False
-                sampler.stop()
+                sampler.stop(run.time.monotonic())
+                self.assertIsNotNone(sampler._thread.join.call_args.kwargs.get('timeout'))
                 self.assertIsNone(sampler.error)
 
     def test_unexpected_error_is_left(self):
@@ -1152,6 +1206,38 @@ class MemoryLimitTest(unittest.TestCase):
                     mock.patch.object(sampler, '_sample', side_effect=RuntimeError('read failed')):
                 sampler._run()
                 self.assertIn('read failed', sampler.error)
+
+
+class LostValueVerdictTest(unittest.TestCase):
+    """감시나 기록이 이유를 남긴 반복은 판정하거나 비교에 쓸 수 없어 무효다(부하 측정 명세 4절)."""
+
+    def run_once(self, **errors):
+        watched = {'Monitor': {'cpu_max_ratio': 0.1, 'memory_max_mb': 100, 'memory_exceeded': False},
+                   'MemoryRecorder': {'used_memory_max_mb': 100, 'swap_mb': None},
+                   'AppWatcher': {'app_died': False, 'listener_lost': False}}
+        replaced = {name: mock.Mock(return_value=mock.Mock(error=errors.get(name), **values))
+                    for name, values in watched.items()}
+        for name in ['require_port_free', 'loadtest_token', 'start_app', 'k6_command', 'k6_environment',
+                     'require_started_app_listening', 'judge_summary']:
+            replaced[name] = mock.Mock()
+        preset = {'seats': 4, 'rows': 1, 'columns': 4, 'r': 1, 'b': 1.2, 'w': 10}
+        args = mock.Mock(seat_type='RESERVED', seat_lock='for-update', k6_memory_limit_mb=3072)
+        with tempfile.TemporaryDirectory() as out, mock.patch.multiple(
+                run, OUT_DIR=out, git_head=mock.Mock(return_value='abc'), git_branch=mock.Mock(return_value='b'),
+                git_dirty=mock.Mock(return_value=False), spawn=mock.Mock(return_value=mock.Mock(returncode=0)),
+                stop_children=mock.Mock(return_value=1.0), load_json=mock.Mock(return_value=None),
+                analyse_raw=mock.Mock(return_value={'server_failures': [], 'invalid': []}), **replaced):
+            return run.run_once(args, preset, 'app.jar', 'baseline', 1)
+
+    def test_lost_value_makes_run_invalid(self):
+        """k6 감시, 메모리 기록, 앱 감시 가운데 하나라도 이유를 남기면 무효이고 그 이유를 적는다. 없으면 무효가 아니다"""
+        self.assertEqual('ok', self.run_once()['verdict'])
+        for name in ['Monitor', 'MemoryRecorder', 'AppWatcher']:
+            with self.subTest(name):
+                result = self.run_once(**{name: '이유'})
+                self.assertEqual('invalid', result['verdict'])
+                self.assertEqual(1, len(result['invalid']))
+                self.assertIn('(이유)', result['invalid'][0])
 
 
 class ComparisonUseTest(unittest.TestCase):
