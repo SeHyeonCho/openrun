@@ -1143,6 +1143,35 @@ class MemoryLimitTest(unittest.TestCase):
                 recorder.stop(k6_ended)
         self.assertTrue(monitor.memory_exceeded)
 
+    def test_unreadable_memory_stops_k6(self):
+        """k6 메모리를 10초 넘게 읽지 못해 상한을 넘었는지 알 수 없으면 k6를 한 번 멈추고, 그 전에 다시 읽으면 멈추지 않는다"""
+        for reads, stopped in [(['102400', None, None, None, None], True), (['102400', None, '102400', None], False)]:
+            clock, k6 = FakeClock(samples=len(reads), seconds=4), mock.Mock(pid=4242)
+            with self.subTest(reads=reads), mock.patch.object(run.time, 'monotonic', clock.now), \
+                    mock.patch.object(run, 'ps_value', side_effect=reads), \
+                    mock.patch.object(run, 'cpu_seconds', return_value=1.0), mock.patch.object(run.threading, 'Timer'):
+                monitor = run.Monitor(k6, 3072)
+                clock.run(monitor)
+                self.assertEqual(int(stopped), k6.send_signal.call_count)
+                self.assertFalse(monitor.memory_exceeded)
+                self.assertEqual(stopped, monitor.error is not None)
+
+    def test_lost_monitor_stops_k6(self):
+        """감시가 예외로 끝나면 상한을 더 볼 수 없으므로 k6를 멈추고 이유를 남긴다"""
+        monitor = run.Monitor(mock.Mock(), 3072)
+        with mock.patch.object(monitor, '_sample', side_effect=ValueError('bad output')), \
+                mock.patch.object(run.threading, 'Timer'):
+            monitor._run()
+        monitor.k6.send_signal.assert_called_once()
+        self.assertIn('bad output', monitor.error)
+
+    def test_ps_is_bounded(self):
+        """k6 CPU·메모리를 읽는 ps에 시간 제한을 두고, 넘기거나 실행하지 못하면 읽지 못한 것으로 보고 다음 샘플로 넘어간다"""
+        for error in [run.subprocess.TimeoutExpired('ps', run.PS_TIMEOUT_SECONDS), OSError('fork failed')]:
+            with self.subTest(error=error), mock.patch.object(run.subprocess, 'run', side_effect=error) as called:
+                self.assertIsNone(run.ps_value('rss', 4242))
+                self.assertEqual(run.PS_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
+
     def test_sysctl_is_bounded(self):
         """스왑을 읽는 sysctl에 시간 제한을 두고, 넘기면 읽지 못한 것으로 보고 다음 샘플로 넘어간다"""
         timeout = run.subprocess.TimeoutExpired('sysctl', run.SYSCTL_TIMEOUT_SECONDS)
@@ -1202,7 +1231,7 @@ class SampleGapTest(unittest.TestCase):
     def test_unexpected_error_is_left(self):
         """예외로 끝난 감시와 기록은 이유를 남긴다"""
         for sampler in self.samplers():
-            with self.subTest(sampler=type(sampler).__name__), \
+            with self.subTest(sampler=type(sampler).__name__), mock.patch.object(run.threading, 'Timer'), \
                     mock.patch.object(sampler, '_sample', side_effect=RuntimeError('read failed')):
                 sampler._run()
                 self.assertIn('read failed', sampler.error)

@@ -530,6 +530,7 @@ def wait_until_ready(app, run_dir):
 
 LSOF_TIMEOUT_SECONDS = 5
 WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
+PS_TIMEOUT_SECONDS = 5
 SYSCTL_TIMEOUT_SECONDS = 5
 SAMPLE_SECONDS = 1
 SAMPLE_GAP_LIMIT_SECONDS = 10  # 1초마다 읽는 값이 이보다 길게 비면 끝까지 얻지 못한 것이다(부하 측정 명세 4절)
@@ -598,6 +599,16 @@ def stop_app(app):
     return None if elapsed > SHUTDOWN_LIMIT_SECONDS else round(elapsed, 1)
 
 
+def ps_value(column, pid):
+    """ps가 알려 주는 프로세스의 값. 프로세스가 없거나 시간 안에 읽지 못하면 None."""
+    try:
+        result = subprocess.run(['ps', '-o', f'{column}=', '-p', str(pid)], capture_output=True, text=True,
+                                timeout=PS_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() or None
+
+
 def cpu_seconds(pid):
     """프로세스가 지금까지 쓴 CPU 시간(사용자 + 시스템, 초). 읽지 못하면 None.
     Linux는 /proc/<pid>/stat, macOS는 ps의 time(1/100초 단위)에서 읽는다."""
@@ -609,8 +620,8 @@ def cpu_seconds(pid):
         except OSError:
             return None
         return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
-    out = subprocess.run(['ps', '-o', 'time=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
-    if not out:
+    out = ps_value('time', pid)
+    if out is None:
         return None
     days, _, clock = out.rpartition('-')
     seconds = 0.0
@@ -706,8 +717,9 @@ class Sampler:
 
 
 class Monitor(Sampler):
-    """k6의 CPU와 메모리를 보고, 메모리가 상한을 넘으면 k6를 멈춘다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다.
-    메모리는 실제 메모리에 올라와 있는 크기를 본다."""
+    """k6의 CPU와 메모리를 보고, 메모리가 상한을 넘으면 k6를 멈춘다. 메모리를 SAMPLE_GAP_LIMIT_SECONDS 넘게 읽지 못하거나 감시가
+    예외로 끝나 상한을 넘었는지 알 수 없게 돼도 멈춘다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다. 메모리는 실제
+    메모리에 올라와 있는 크기를 본다."""
 
     values = ('k6 메모리', 'k6 CPU')
 
@@ -719,20 +731,18 @@ class Monitor(Sampler):
         self.memory_max_mb = 0.0
         self.memory_exceeded = False
         self.cores = os.cpu_count() or 1
+        self._stopped_k6 = False
+
+    def _run(self):
+        super()._run()
+        if self.error:
+            self.error = f'{self.error}, k6를 멈춤'
+            self._stop_k6()
 
     def _sample(self):
         last = None
         while not self._stop.wait(SAMPLE_SECONDS):
-            out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
-            parts = out.stdout.split()
-            self.resident_mb = float(parts[0]) / 1024 if len(parts) == 1 else None
-            if self.resident_mb is not None:
-                self._got('k6 메모리')
-                self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
-                if self.resident_mb > self.memory_limit_mb and not self.memory_exceeded:
-                    self.memory_exceeded = True
-                    self.k6.send_signal(signal.SIGINT)
-                    threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
+            self._check_memory()
             before = time.monotonic()
             cpu = cpu_seconds(self.k6.pid)
             now = (before + time.monotonic()) / 2
@@ -741,6 +751,24 @@ class Monitor(Sampler):
                 if last is not None and now > last[0]:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
                 last = (now, cpu)
+
+    def _check_memory(self):
+        resident = ps_value('rss', self.k6.pid)
+        self.resident_mb = float(resident) / 1024 if resident else None
+        if self.resident_mb is not None:
+            self._got('k6 메모리')
+            self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
+            if self.resident_mb > self.memory_limit_mb:
+                self.memory_exceeded = True
+                self._stop_k6()
+        elif time.monotonic() - self._times['k6 메모리'][-1] > SAMPLE_GAP_LIMIT_SECONDS:
+            raise RuntimeError(f'k6 메모리를 {SAMPLE_GAP_LIMIT_SECONDS}초 넘게 읽지 못함')
+
+    def _stop_k6(self):
+        if not self._stopped_k6:
+            self._stopped_k6 = True
+            self.k6.send_signal(signal.SIGINT)
+            threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
 
 
 MEMORY_COLUMNS = ['time', 'k6_resident_mb', 'k6_used_mb', 'swap_used_mb']
