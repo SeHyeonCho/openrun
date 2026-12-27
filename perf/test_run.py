@@ -976,7 +976,7 @@ class EnvironmentTest(unittest.TestCase):
 
 
 class SwapUsageTest(unittest.TestCase):
-    """측정하는 동안 장비의 스왑 사용량을 기록한다(부하 측정 명세 4절). 판정에는 쓰지 않는다."""
+    """측정하는 동안 장비의 스왑 사용량을 기록한다(부하 측정 명세 4절). 값이 크다는 것만으로 판정을 바꾸지는 않는다."""
 
     def used(self, system, sysctl=None, meminfo=None):
         opener = mock.mock_open(read_data=meminfo) if meminfo is not None else mock.Mock(side_effect=OSError('none'))
@@ -1014,7 +1014,8 @@ class SwapUsageTest(unittest.TestCase):
 
 
 class MemoryRecordTest(unittest.TestCase):
-    """측정하는 동안 k6가 쓴 메모리와 장비 스왑을 1초마다 남긴다(부하 측정 명세 4절, 7절). 판정에는 쓰지 않는다."""
+    """측정하는 동안 k6가 쓴 메모리와 장비 스왑을 1초마다 남긴다(부하 측정 명세 4절, 7절). 값이 크다는 것만으로 판정을
+    바꾸지는 않고, 기록하지 못한 반복은 비교에 쓸 수 있는지 알 수 없어 무효다."""
 
     def test_reads_running_process(self):
         """지금 장비(macOS, Linux)에서 살아 있는 프로세스는 쓰는 메모리를, 없는 프로세스는 None을 돌려준다"""
@@ -1049,6 +1050,16 @@ class MemoryRecordTest(unittest.TestCase):
             recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), os.path.join(d, 'missing', 'k6-memory.tsv'))
             recorder._record_memory(900, 1500, 100)
         self.assertEqual(1500, recorder.used_memory_max_mb)
+
+    def test_missing_record_has_reason(self):
+        """끝까지 기록하지 못했거나 한 번도 읽지 못한 값이 있으면 이유를 돌려준다. 이런 반복은 무효다"""
+        swap = {'start': 100, 'end': 100, 'max': 100}
+        for used, recorded, error, expected in [(1500, swap, None, None), (None, swap, None, '샘플 없음'),
+                                                (1500, None, None, '샘플 없음'), (1500, swap, 'read failed', 'read failed')]:
+            with self.subTest(used=used, swap=recorded, error=error):
+                recorder = run.MemoryRecorder(mock.Mock(), mock.Mock(), os.devnull)
+                recorder.used_memory_max_mb, recorder.swap_mb, recorder.error = used, recorded, error
+                self.assertEqual(expected, recorder.missing())
 
     def test_resident_size_comes_from_monitor(self):
         """실제 메모리에 올라와 있는 크기는 Monitor가 마지막으로 읽은 값을 적는다"""

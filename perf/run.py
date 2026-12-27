@@ -305,8 +305,8 @@ def run_once(args, preset, jar, label, n):
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
             run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
-        if recorder.error:
-            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 끝까지 기록하지 못했다({recorder.error})')
+        if recorder.missing():
+            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 기록하지 못해 비교에 쓸 수 있는 결과인지 알 수 없다({recorder.missing()})')
         if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
         if watcher.listener_lost:
@@ -738,6 +738,10 @@ class MemoryRecorder(Sampler):
         self.monitor, self.memory_log = monitor, memory_log
         self.used_memory_max_mb = None
         self.swap_mb = None
+
+    def missing(self):
+        """끝까지 기록하지 못했거나 한 번도 읽지 못한 값이 있으면 그 이유, 없으면 None."""
+        return self.error or ('샘플 없음' if self.used_memory_max_mb is None or self.swap_mb is None else None)
 
     def _sample(self):
         while not self._stop.wait(SAMPLE_SECONDS):
