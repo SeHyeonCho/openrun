@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
@@ -122,6 +123,40 @@ class LoadTestDatasetTest {
         assertShowtime(dataset.showtimeId(), "GENERAL", 300);
         assertThat(labels(dataset.showtimeId())).contains("1", "300").doesNotContain("301");
         assertBuyers(dataset.buyerIds(), 10);
+    }
+
+    @Test
+    @DisplayName("측정용 구매자 ID는 준비할 때마다 다른 앞부분에 1부터 시작하는 여섯 자리 번호를 붙인 값이다")
+    void numbersLoadTestBuyerIds() throws Exception {
+        String body = """
+                {"seatType": "GENERAL", "seats": 1, "buyers": 3,
+                 "salesOpenAt": "%s", "salesCloseAt": "%s"}
+                """.formatted(SALES_OPEN_AT, SALES_CLOSE_AT);
+
+        List<String> first = prepare(body).buyerIds();
+        List<String> second = prepare(body).buyerIds();
+
+        String prefix = first.getFirst().substring(0, 18);
+        assertThat(prefix).matches("b_[A-Za-z0-9_-]{16}");
+        assertThat(first).containsExactly(prefix + "000001", prefix + "000002", prefix + "000003");
+        assertThat(second.getFirst()).doesNotStartWith(prefix);
+    }
+
+    @Test
+    @DisplayName("앱의 기본 로케일이 숫자를 0~9로 쓰지 않아도 측정용 구매자 ID의 번호는 k6가 만드는 것과 같은 0~9다")
+    void numbersLoadTestBuyerIdsRegardlessOfDefaultLocale() throws Exception {
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-u-nu-arab"));
+        try {
+            LoadTestDatasetResponse dataset = prepare("""
+                    {"seatType": "GENERAL", "seats": 1, "buyers": 1,
+                     "salesOpenAt": "%s", "salesCloseAt": "%s"}
+                    """.formatted(SALES_OPEN_AT, SALES_CLOSE_AT));
+
+            assertThat(dataset.buyerIds()).singleElement().asString().endsWith("000001");
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
     }
 
     @Test

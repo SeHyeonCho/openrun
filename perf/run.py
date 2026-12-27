@@ -10,6 +10,7 @@ DB로 세 불변식(확정 중복, 선점 중첩, 1인 한도 초과)과 매진 
 import argparse
 import contextlib
 import csv
+import ctypes
 import datetime as dt
 import glob
 import gzip
@@ -42,7 +43,8 @@ APP_ADDRESS = '127.0.0.1'
 BASE_URL = f'http://{APP_ADDRESS}:8080'
 PROMETHEUS_URL = 'http://localhost:9090'
 GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
-WARMUP_SECONDS = 60
+# perf/k6/hold-session.js의 구간 길이. 준비 구간은 SETTLE_SECONDS와 WARMUP_SECONDS를 더한 값이다
+PREPARE_SECONDS = 120
 AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
 # 지정석 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved의 값): (결과 파일 이름 끝, 결과 요약 제목)
@@ -288,22 +290,32 @@ def run_once(args, preset, jar, label, n):
             watcher.start()
             monitor = Monitor(k6, args.k6_memory_limit_mb)
             monitor.start()
+            recorder = MemoryRecorder(k6, monitor, os.path.join(run_dir, 'k6-memory.tsv'))
+            recorder.start()
             k6.wait()
-            monitor.stop()
+            k6_ended = time.monotonic()
+            monitor.stop(k6_ended)
+            recorder.stop(k6_ended)
             watcher.stop()
         run['k6_exit_code'] = k6.returncode
         run['k6_cpu_max_ratio'] = monitor.cpu_max_ratio
         run['k6_memory_max_mb'] = monitor.memory_max_mb
+        run['k6_used_memory_max_mb'] = recorder.used_memory_max_mb
+        run['swap_mb'] = recorder.swap_mb
+        # 장비 메모리가 모자랐는지 보는 세 값(short_of_memory) 가운데 하나라도 끝까지 얻지 못한 이유
+        run['memory_record_error'] = recorder.error or monitor.lost.get('k6 메모리')
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
-        if monitor.error or not monitor.cpu_samples or not monitor.memory_samples:
-            run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error or "샘플 없음"})')
+        if monitor.error:
+            run['invalid'].append(f'k6 CPU·메모리를 읽지 못해 부하 발생기 한계를 판정할 수 없다({monitor.error})')
+        if recorder.error:
+            run['invalid'].append(f'k6가 쓴 메모리와 장비 스왑을 기록하지 못해 비교에 쓸 수 있는 결과인지 알 수 없다({recorder.error})')
         if watcher.app_died:
             run['server_failures'].append('측정 중 앱 프로세스가 종료됐다(확인한 뒤 k6도 멈췄다)')
         if watcher.listener_lost:
             run['server_failures'].append('측정 중 앱이 8080을 더 듣지 않았다(확인한 뒤 k6도 멈췄다)')
         if watcher.error:
-            run['invalid'].append(f'앱 감시가 멈춰 k6를 멈췄다({watcher.error})')
+            run['invalid'].append(f'앱 감시가 끝까지 돌지 못했다({watcher.error})')
     finally:
         shutdown_seconds = stop_children(children)
     run['aggregated_at'] = iso_now()
@@ -372,7 +384,7 @@ def record_rush_window(run, rush_start_ms, rush_end_ms, rush_seconds):
     if missing:
         run['server_peaks_missing'] = missing
     if run['server_peaks'] is not None:
-        start = rush_start_ms - WARMUP_SECONDS * 1000
+        start = rush_start_ms - PREPARE_SECONDS * 1000
         end = rush_end_ms + AFTER_SECONDS * 1000
         run['dashboard_url'] = f'{GRAFANA_DASHBOARD_URL}?orgId=1&from={start}&to={end}'
 
@@ -520,6 +532,11 @@ def wait_until_ready(app, run_dir):
 
 LSOF_TIMEOUT_SECONDS = 5
 WATCHER_STOP_SECONDS = LSOF_TIMEOUT_SECONDS + 5
+PS_TIMEOUT_SECONDS = 5
+SYSCTL_TIMEOUT_SECONDS = 5
+SAMPLE_SECONDS = 1
+SAMPLE_GAP_LIMIT_SECONDS = 10  # 1초마다 읽는 값이 이보다 길게 비면 끝까지 얻지 못한 것이다(부하 측정 명세 4절)
+SAMPLER_STOP_SECONDS = SYSCTL_TIMEOUT_SECONDS + 5
 
 
 def app_listening(app):
@@ -584,6 +601,16 @@ def stop_app(app):
     return None if elapsed > SHUTDOWN_LIMIT_SECONDS else round(elapsed, 1)
 
 
+def ps_value(column, pid):
+    """ps가 알려 주는 프로세스의 값. 프로세스가 없거나 시간 안에 읽지 못하면 None."""
+    try:
+        result = subprocess.run(['ps', '-o', f'{column}=', '-p', str(pid)], capture_output=True, text=True,
+                                timeout=PS_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() or None
+
+
 def cpu_seconds(pid):
     """프로세스가 지금까지 쓴 CPU 시간(사용자 + 시스템, 초). 읽지 못하면 None.
     Linux는 /proc/<pid>/stat, macOS는 ps의 time(1/100초 단위)에서 읽는다."""
@@ -595,8 +622,8 @@ def cpu_seconds(pid):
         except OSError:
             return None
         return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
-    out = subprocess.run(['ps', '-o', 'time=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
-    if not out:
+    out = ps_value('time', pid)
+    if out is None:
         return None
     days, _, clock = out.rpartition('-')
     seconds = 0.0
@@ -623,9 +650,11 @@ class AppWatcher:
         self._thread.start()
 
     def stop(self):
-        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
+        # 감시가 조회에 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다. 걸려 있으면 앱이 살아 있었는지 알 수 없다
         self._stop.set()
         self._thread.join(timeout=WATCHER_STOP_SECONDS)
+        if self._thread.is_alive():
+            self.error = self.error or f'{WATCHER_STOP_SECONDS}초를 기다려도 끝나지 않음'
 
     def check(self):
         if self.app_died or self.listener_lost:
@@ -643,64 +672,166 @@ class AppWatcher:
             while not self._stop.wait(1):
                 self.check()
         except Exception as e:
-            self.error = repr(e)
+            self.error = f'{e!r}, k6를 멈춤'
             self.k6.kill()
 
 
-class Monitor:
-    """k6의 CPU·메모리를 1초마다 본다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다."""
+def longest_gap(times, ended):
+    """times는 읽기 시작한 시각과 그 뒤 값을 얻은 시각들이다. ended까지 값을 얻지 못한 가장 긴 시간(초)을 돌려준다."""
+    points = [at for at in times if at < ended] + [ended]
+    return max(later - earlier for earlier, later in zip(points, points[1:]))
 
-    def __init__(self, k6, memory_limit_mb):
-        self.k6, self.memory_limit_mb = k6, memory_limit_mb
-        self.cpu_max_ratio = 0.0
-        self.memory_max_mb = 0.0
-        self.memory_exceeded = False
-        self.cpu_samples = 0
-        self.memory_samples = 0
+
+class Sampler:
+    """k6가 도는 동안 따로 도는 스레드에서 1초마다 값(values)을 읽는다. 읽는 일은 하위 클래스의 _sample이 하고, 읽은 결과는
+    바로 _got을 거친다. 예외로 끝났거나, k6가 도는 동안 한 값이라도 한 번도 얻지 못하거나 SAMPLE_GAP_LIMIT_SECONDS 넘게 비면
+    (조회가 이어서 실패함, 조회나 파일 쓰기에 걸려 있음) error에 이유를 남긴다. 끝까지 얻지 못한 값과 그 이유는 lost에 남긴다.
+    k6가 끝난 뒤에 얻은 값과 예외는 끝난 측정의 판정을 바꾸지 않게 버린다."""
+
+    values = ()
+
+    def __init__(self, k6):
+        self.k6 = k6
         self.error = None
-        self.cores = os.cpu_count() or 1
+        self.lost = {}
+        self._times = {value: [time.monotonic()] for value in self.values}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
         self._thread.start()
 
-    def stop(self):
+    def stop(self, k6_ended):
+        # 조회나 파일 쓰기가 걸려 있어도 앱 정리로 넘어가게 끝없이 기다리지 않는다
         self._stop.set()
-        self._thread.join()
+        self._thread.join(timeout=SAMPLER_STOP_SECONDS)
+        for value, times in self._times.items():
+            gap = longest_gap(times, k6_ended)
+            if not any(at < k6_ended for at in times[1:]):
+                self.lost[value] = f'{value}: 한 번도 얻지 못함'
+            elif gap > SAMPLE_GAP_LIMIT_SECONDS:
+                self.lost[value] = f'{value}: {gap:.0f}초 동안 얻지 못함'
+        self.error = self.error or next(iter(self.lost.values()), None)
+
+    def _got(self, value, read):
+        """읽은 결과를 돌려주고 얻은 시각을 남긴다. 읽지 못했거나 읽고 보니 k6가 끝났으면 None이다."""
+        if read is None or self.k6.poll() is not None:
+            return None
+        self._times[value].append(time.monotonic())
+        return read
 
     def _run(self):
         try:
             self._sample()
         except Exception as e:
-            self.error = repr(e)
+            if self.k6.poll() is None:
+                self.error = repr(e)
+
+
+class Monitor(Sampler):
+    """k6의 CPU와 메모리를 보고, 메모리가 상한을 넘으면 k6를 멈춘다. 메모리를 SAMPLE_GAP_LIMIT_SECONDS 넘게 읽지 못하거나 감시가
+    예외로 끝나 상한을 넘었는지 알 수 없게 돼도 멈춘다. CPU는 직전 샘플 뒤 늘어난 CPU 시간을 지난 시간으로 나눈다. 메모리는 실제
+    메모리에 올라와 있는 크기를 본다."""
+
+    values = ('k6 메모리', 'k6 CPU')
+
+    def __init__(self, k6, memory_limit_mb):
+        super().__init__(k6)
+        self.memory_limit_mb = memory_limit_mb
+        self.cpu_max_ratio = 0.0
+        self.resident_mb = None
+        self.memory_max_mb = 0.0
+        self.memory_exceeded = False
+        self.cores = os.cpu_count() or 1
+        self._stopped_k6 = False
+
+    def _run(self):
+        super()._run()
+        if self.error:
+            self.error = f'{self.error}, k6를 멈춤'
+            self._stop_k6()
 
     def _sample(self):
         last = None
-        while not self._stop.wait(1):
+        while not self._stop.wait(SAMPLE_SECONDS):
+            self._check_memory()
             before = time.monotonic()
-            cpu = cpu_seconds(self.k6.pid)
+            cpu = self._got('k6 CPU', cpu_seconds(self.k6.pid))
             now = (before + time.monotonic()) / 2
             if cpu is not None:
                 if last is not None and now > last[0]:
                     self.cpu_max_ratio = max(self.cpu_max_ratio, (cpu - last[1]) / (now - last[0]) / self.cores)
-                    self.cpu_samples += 1
                 last = (now, cpu)
-            out = subprocess.run(['ps', '-o', 'rss=', '-p', str(self.k6.pid)], capture_output=True, text=True)
-            parts = out.stdout.split()
-            if len(parts) != 1:
-                continue
-            rss_kb = float(parts[0])
-            self.memory_samples += 1
-            self.memory_max_mb = max(self.memory_max_mb, rss_kb / 1024)
-            if rss_kb / 1024 > self.memory_limit_mb and not self.memory_exceeded:
+
+    def _check_memory(self):
+        resident = self._got('k6 메모리', ps_value('rss', self.k6.pid))
+        self.resident_mb = float(resident) / 1024 if resident else None
+        if self.resident_mb is not None:
+            self.memory_max_mb = max(self.memory_max_mb, self.resident_mb)
+            if self.resident_mb > self.memory_limit_mb:
                 self.memory_exceeded = True
-                self.k6.send_signal(signal.SIGINT)
-                threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
+                self._stop_k6()
+        elif time.monotonic() - self._times['k6 메모리'][-1] > SAMPLE_GAP_LIMIT_SECONDS:
+            raise RuntimeError(f'k6 메모리를 {SAMPLE_GAP_LIMIT_SECONDS}초 넘게 읽지 못함')
+
+    def _stop_k6(self):
+        if not self._stopped_k6:
+            self._stopped_k6 = True
+            self.k6.send_signal(signal.SIGINT)
+            threading.Timer(15, lambda: self.k6.poll() is None and self.k6.kill()).start()
+
+
+MEMORY_COLUMNS = ['time', 'k6_resident_mb', 'k6_used_mb', 'swap_used_mb']
+
+
+class MemoryRecorder(Sampler):
+    """k6가 쓴 메모리와 장비의 스왑 사용량을 남긴다. k6가 쓴 메모리는 압축되거나 스왑으로 옮겨진 몫까지 센다. 장비 메모리가
+    모자라면 실제 메모리에 올라와 있는 크기(Monitor)는 오히려 줄어, k6가 쓰는 양이 드러나지 않는다.
+    비교에 쓸 수 있는 결과인지 보려는 값이다(short_of_memory). 스왑 조회와 파일 쓰기가 늦어져도 메모리 상한 검사가 밀리지 않게
+    Monitor와 다른 스레드에서 돈다. 샘플마다 memory_log에 한 줄을 남기고, 읽지 못한 값은 빈칸으로 둔다."""
+
+    values = ('k6가 쓴 메모리', '장비 스왑')
+
+    def __init__(self, k6, monitor, memory_log):
+        super().__init__(k6)
+        self.monitor, self.memory_log = monitor, memory_log
+        self.used_memory_max_mb = None
+        self.swap_mb = None
+
+    def _sample(self):
+        while not self._stop.wait(SAMPLE_SECONDS):
+            used = self._got('k6가 쓴 메모리', used_memory_mb(self.k6.pid))
+            if used is not None:
+                # 이어지는 스왑 조회가 걸려 stop()이 기다리다 돌아와도, 이미 읽은 값은 판정에 들어가게 바로 넣는다
+                self.used_memory_max_mb = max(self.used_memory_max_mb or 0, used)
+            swap = self._got('장비 스왑', swap_used_mb())
+            if used is None and swap is None and self.k6.poll() is not None:
+                return
+            self._record_swap(swap)
+            self._record_memory(self.monitor.resident_mb, used, swap)
+
+    def _record_swap(self, used):
+        if used is None:
+            return
+        first = self.swap_mb or {'start': used, 'max': used}
+        self.swap_mb = {'start': first['start'], 'end': used, 'max': max(first['max'], used)}
+
+    def _record_memory(self, resident, used, swap):
+        try:
+            new = not os.path.exists(self.memory_log)
+            with open(self.memory_log, 'a') as f:
+                if new:
+                    f.write('\t'.join(MEMORY_COLUMNS) + '\n')
+                values = ['' if value is None else f'{value:.0f}' for value in (resident, used, swap)]
+                f.write('\t'.join([local_iso(time.time() * 1000)] + values) + '\n')
+        except OSError as e:
+            # 디스크 부족 등으로 한 줄이라도 남기지 못하면 무효지만, 결과 요약에 적을 최댓값은 이어서 본다
+            self.error = self.error or f'{os.path.basename(self.memory_log)}에 쓰지 못함({e!r})'
 
 
 def analyse_raw(path):
-    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다."""
+    """k6 원시 기록에서 서버 실패(30초 동안 응답 없음, 연결 거부·끊김)와 k6 쪽 오류를 찾는다. 측정용 로그인의 연결
+    거부·끊김은 세지 않는다. 재려는 부하가 아니라 k6가 다시 시도하는 준비 작업이다(부하 측정 명세 2.4절, 4절)."""
     result = {'server_failures': [], 'invalid': []}
     if not os.path.exists(path):
         result['invalid'].append('k6 원시 기록이 없어 응답 없음·연결 거부를 판정할 수 없다')
@@ -723,9 +854,9 @@ def analyse_raw(path):
                     counted[0] += status == 0 and ('timeout' in error or 'deadline' in error)
                     counted[1] += 1
                 if 'connection refused' in error:
-                    connection_refused += 1
+                    connection_refused += kind != 'login'
                 elif any(closed in error for closed in SERVER_CLOSED_ERRORS):
-                    connection_closed += 1
+                    connection_closed += kind != 'login'
                 elif status == 0 and error and 'timeout' not in error and 'deadline' not in error:
                     client_errors[error[:80]] = client_errors.get(error[:80], 0) + 1
     except (OSError, EOFError, zlib.error, csv.Error, ValueError, KeyError, TypeError) as e:
@@ -783,6 +914,7 @@ def judge_invalid(run, summary):
     unexpected = metrics.get('unexpected_responses', {}).get('values', {}).get('count', 0)
     if unexpected:
         run['invalid'].append(f'예상 밖 응답 {unexpected}건')
+    run['login_retries'] = metrics.get('login_retries', {}).get('values', {}).get('count')
     login_failed = metrics.get('session_steps{step:login_failed}', {}).get('values', {}).get('count', 0)
     if login_failed:
         run['invalid'].append(f'측정용 로그인 {login_failed}건이 실패했다(측정 준비 실패)')
@@ -968,12 +1100,13 @@ def command_output(command):
 
 
 def sysctl_value(key):
-    """macOS sysctl 값. macOS가 아니거나 읽지 못하면 None."""
+    """macOS sysctl 값. macOS가 아니거나 시간 안에 읽지 못하면 None."""
     if platform.system() != 'Darwin':
         return None
     try:
-        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True)
-    except OSError:
+        result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True,
+                                timeout=SYSCTL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
@@ -999,6 +1132,46 @@ def memory_gb():
         return round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024 ** 3)
     except (ValueError, OSError, AttributeError):
         return None
+
+
+class ResourceUsage(ctypes.Structure):
+    """macOS sys/resource.h의 rusage_info_v0."""
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        'user_time', 'system_time', 'pkg_idle_wkups', 'interrupt_wkups', 'pageins', 'wired_size', 'resident_size',
+        'phys_footprint', 'proc_start_abstime', 'proc_exit_abstime')]
+
+
+def used_memory_mb(pid):
+    """프로세스가 쓰는 메모리(MB). 압축되거나 스왑으로 옮겨진 몫까지 센다. macOS는 libproc의 phys_footprint, Linux는
+    /proc/<pid>/status의 VmRSS와 VmSwap을 더한 값이고, 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        usage = ResourceUsage()
+        try:
+            failed = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage(pid, 0, ctypes.byref(usage))
+        except (OSError, AttributeError):
+            return None
+        return None if failed else usage.phys_footprint / 1024 ** 2
+    try:
+        with open(f'/proc/{pid}/status') as f:
+            sizes = dict(re.findall(r'^(VmRSS|VmSwap):\s+(\d+) kB$', f.read(), re.MULTILINE))
+    except OSError:
+        return None
+    return sum(int(size) for size in sizes.values()) / 1024 if 'VmRSS' in sizes else None
+
+
+def swap_used_mb():
+    """장비의 스왑 사용량(MB). macOS는 sysctl vm.swapusage, Linux는 /proc/meminfo에서 읽고, 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        used = re.search(r'used = ([\d.]+)M', sysctl_value('vm.swapusage') or '')
+        return float(used.group(1)) if used else None
+    try:
+        with open('/proc/meminfo') as f:
+            sizes = dict(re.findall(r'^(SwapTotal|SwapFree):\s+(\d+) kB$', f.read(), re.MULTILINE))
+    except OSError:
+        return None
+    if len(sizes) != 2:
+        return None
+    return (int(sizes['SwapTotal']) - int(sizes['SwapFree'])) / 1024
 
 
 def as_int(text):
@@ -1058,6 +1231,38 @@ def strategy_title(seat_type, runs):
     return f'{strategy_of(seat_type, runs)[1]}({runs[0].get("seat_lock", DEFAULT_SEAT_LOCK)})'
 
 
+# 장비 메모리가 모자랐다고 보는 기준(부하 측정 명세 4절)
+K6_MEMORY_PUSHED_OUT_LIMIT_MB = 300
+SWAP_GROWTH_LIMIT_MB = 200
+
+
+def short_of_memory(run):
+    """k6가 도는 동안 장비 메모리가 모자랐는지 본다. k6 메모리가 많이 압축·스왑으로 밀려났거나 장비 스왑이 많이 늘었으면
+    모자란 것이다. 기록이 없거나 읽지 못한 값으로는 모자랐다고 보지 않는다."""
+    resident, used, swap = run.get('k6_memory_max_mb'), run.get('k6_used_memory_max_mb'), run.get('swap_mb')
+    pushed_out = used - resident if used is not None and resident is not None else 0
+    swap_growth = swap['max'] - swap['start'] if swap else 0
+    return pushed_out > K6_MEMORY_PUSHED_OUT_LIMIT_MB or swap_growth > SWAP_GROWTH_LIMIT_MB
+
+
+def comparison_use_line(runs):
+    """이 결과를 어디에 쓸 수 있는지 적는 줄. 메모리가 모자랐던 반복이나, 서버 실패인데 메모리 기록이 빠져 모자랐는지 알 수 없는 반복이
+    하나라도 있으면 비교에 쓰지 않는다. 서버 실패가 아닌 반복은 기록이 빠지면 무효라 결과에 들어가지 않는다."""
+    short = [str(run['n']) for run in runs if short_of_memory(run)]
+    unknown = [str(run['n']) for run in runs if run.get('verdict') == 'server_failure' and run.get('memory_record_error')]
+    if short:
+        reason = f'k6가 도는 동안 장비 메모리가 모자랐던 반복이 있어({", ".join(short)})'
+        again = '메모리가 모자라지 않는 장비에서 다시 잰다'
+    elif unknown:
+        reason = f'메모리 기록이 빠져 장비 메모리가 모자랐는지 알 수 없는 반복이 있어({", ".join(unknown)})'
+        again = '다시 잰다'
+    else:
+        return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
+                '상대 비교에 쓴다')
+    return (f'- 노트북 측정이고 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
+            f'{again}(부하 측정 명세 4절)')
+
+
 def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
@@ -1076,8 +1281,7 @@ def render_markdown(args, preset, label, runs, env):
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
-             '- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
-             '상대 비교에 쓴다', '', '## 환경', '',
+             comparison_use_line(runs), '', '## 환경', '',
              f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
              f'{env["os"]}. '
              'k6와 서버가 같은 장비',
@@ -1096,6 +1300,12 @@ def render_markdown(args, preset, label, runs, env):
         lines.append(f'| {run["n"]} | {run["verdict"]} | {"; ".join(run["server_failures"]) or "-"} | '
                      f'{"; ".join(run["invalid"]) or "-"} | {run.get("k6_cpu_max_ratio", 0):.0%} | '
                      f'{run.get("k6_memory_max_mb", 0):.0f}MB | {shutdown_text(run)} |')
+    lines += ['', '장비 스왑 사용량(k6가 도는 동안 시작 → 끝, 괄호는 최대): '
+              + ', '.join(f'반복 {run["n"]} {swap_text(run)}' for run in runs)]
+    lines += ['', 'k6가 쓴 메모리 최대(압축되거나 스왑으로 옮겨진 몫까지 센 크기. 위 표의 k6 메모리 최대는 실제 메모리에 '
+                  '올라와 있던 크기다): ' + ', '.join(f'반복 {run["n"]} {used_memory_text(run)}' for run in runs)]
+    lines += ['', '측정용 로그인을 다시 시도한 횟수(판정에는 쓰지 않는다): '
+              + ', '.join(f'반복 {run["n"]} {known(run.get("login_retries"), "번")}' for run in runs)]
     lines += ['', '## 지표 (무효가 아닌 반복의 중앙값, 괄호는 최솟값~최댓값. 서버 실패한 반복도 넣는다)', '']
     if not valid:
         lines.append('무효가 아닌 반복이 없어 지표를 내지 않는다.')
@@ -1125,7 +1335,7 @@ def render_markdown(args, preset, label, runs, env):
     return '\n'.join(lines)
 
 
-RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
+RAW_RESULTS_NOTE = ('원시 결과(k6 요약 `summary.json`, 요청별 기록, k6 메모리·스왑 기록, 앱·k6 로그)는 측정한 장비의 아래 폴더에 있고 '
                     '커밋하지 않는다.')
 
 
@@ -1239,6 +1449,16 @@ def shutdown_text(run):
         return '-'
     seconds = run['shutdown_seconds']
     return f'{SHUTDOWN_LIMIT_SECONDS}초 넘음' if seconds is None else f'{seconds}초'
+
+
+def swap_text(run):
+    swap = run.get('swap_mb')
+    return UNKNOWN if swap is None else f'{swap["start"]:.0f} → {swap["end"]:.0f}MB({swap["max"]:.0f}MB)'
+
+
+def used_memory_text(run):
+    used = run.get('k6_used_memory_max_mb')
+    return known(None if used is None else round(used), 'MB')
 
 
 def spread(values, digits=1, fmt=None):

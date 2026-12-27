@@ -16,10 +16,15 @@ const BUYERS = Number(__ENV.BUYERS);
 const SESSIONS = Number(__ENV.SESSIONS);
 const RUSH_SECONDS = Number(__ENV.RUSH_SECONDS);
 
+// 준비 구간은 2분이다(2.3절). 앞 1분에는 k6가 세션을 모두 띄우느라 멈출 수 있어 요청을 보내지 않고, 뒤 1분에 서버를 데우고 로그인한다
+const SETTLE_SECONDS = 60;
 const WARMUP_SECONDS = 60;
+const PREPARE_SECONDS = SETTLE_SECONDS + WARMUP_SECONDS;
 const AFTER_SECONDS = 180;
 const GRACEFUL_STOP_SECONDS = 30;
-const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - 10;
+// 로그인 첫 시도는 러시 10초 전까지 나눠 시작하고, 실패한 로그인도 이때까지만 다시 시작한다(2.4절)
+const LAST_LOGIN_START_BEFORE_RUSH_SECONDS = 10;
+const LOGIN_WINDOW_SECONDS = WARMUP_SECONDS - LAST_LOGIN_START_BEFORE_RUSH_SECONDS;
 const LATE_ARRIVAL_MS = 1000;
 const REFRESH_MS = 3000;
 const REQUEST_TIMEOUT = '10s';
@@ -38,56 +43,66 @@ const sentRequests = new Counter('sent_requests');
 const sessionSteps = new Counter('session_steps');
 const lateArrivals = new Counter('late_arrivals');
 const lateLogins = new Counter('late_logins');
+const loginRetries = new Counter('login_retries');
 
-const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'] };
-for (const kind of KINDS) {
-    thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
-    thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
-    for (const reason of ['5xx', 'no_response']) {
-        thresholds[`failed_requests{kind:${kind},reason:${reason}}`] = ['count>=0'];
-    }
-    for (const phase of ['rush', 'after']) {
-        thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
-    }
-}
-for (const phase of ['warmup', 'rush', 'after']) {
-    for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
-        thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
-    }
-}
-for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
-    thresholds[`hold_results{result:${result}}`] = ['count>=0'];
-}
-for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
-    'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
-    thresholds[`session_steps{step:${step}}`] = ['count>=0'];
-}
+// k6는 이 파일의 함수 밖 코드를 세션마다 한 번씩 실행하고, 옵션은 첫 실행(__VU가 0)에서만 읽는다.
+// 그때만 만들어, 결과 요약용 설정 100여 개가 세션마다 메모리에 남지 않게 한다
+export const options = __VU === 0 ? buildOptions() : {};
 
-export const options = {
-    setupTimeout: '180s',
-    summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
-    thresholds,
-    scenarios: {
-        warmup: {
-            executor: 'constant-arrival-rate',
-            exec: 'warmup',
-            rate: 1,
-            timeUnit: '1s',
-            duration: `${WARMUP_SECONDS}s`,
-            preAllocatedVUs: 5,
-            maxVUs: 20,
-            gracefulStop: '10s',
+function buildOptions() {
+    const thresholds = { late_arrivals: ['count>=0'], late_logins: ['count>=0'], login_retries: ['count>=0'] };
+    for (const kind of KINDS) {
+        thresholds[`http_req_duration{kind:${kind}}`] = ['max>=0'];
+        thresholds[`failed_requests{kind:${kind}}`] = ['count>=0'];
+        for (const reason of ['5xx', 'no_response']) {
+            thresholds[`failed_requests{kind:${kind},reason:${reason}}`] = ['count>=0'];
+        }
+        for (const phase of ['rush', 'after']) {
+            thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
+        }
+    }
+    for (const phase of ['warmup', 'rush', 'after']) {
+        for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
+            thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];
+        }
+    }
+    for (const result of ['201', 'SEAT_NOT_AVAILABLE', 'SEAT_LIMIT_EXCEEDED', 'failed', 'unexpected']) {
+        thresholds[`hold_results{result:${result}}`] = ['count>=0'];
+    }
+    for (const step of ['login_failed', 'arrived', 'left_entry_failed', 'no_hold', 'hold_success', 'stopped', 'waiting', 'left_waiting',
+        'confirm', 'cancel', 'abandon', 'left_after_failure', 'left_at_measure_end']) {
+        thresholds[`session_steps{step:${step}}`] = ['count>=0'];
+    }
+
+    return {
+        // 세션이 끝나면 그 세션의 연결을 닫는다. 떠난 구매자의 연결이 서버의 연결 수를 차지하지 않게 한다(2.4절)
+        noVUConnectionReuse: true,
+        setupTimeout: '180s',
+        summaryTrendStats: ['count', 'min', 'med', 'p(95)', 'p(99)', 'max'],
+        thresholds,
+        scenarios: {
+            warmup: {
+                executor: 'constant-arrival-rate',
+                exec: 'warmup',
+                startTime: `${SETTLE_SECONDS}s`,
+                rate: 1,
+                timeUnit: '1s',
+                duration: `${WARMUP_SECONDS}s`,
+                preAllocatedVUs: 5,
+                maxVUs: 20,
+                gracefulStop: '10s',
+            },
+            session: {
+                executor: 'per-vu-iterations',
+                exec: 'session',
+                vus: SESSIONS,
+                iterations: 1,
+                maxDuration: `${PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
+                gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
+            },
         },
-        session: {
-            executor: 'per-vu-iterations',
-            exec: 'session',
-            vus: SESSIONS,
-            iterations: 1,
-            maxDuration: `${WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS}s`,
-            gracefulStop: `${GRACEFUL_STOP_SECONDS}s`,
-        },
-    },
-};
+    };
+}
 
 export function setup() {
     if (!LOADTEST_TOKEN) {
@@ -96,7 +111,7 @@ export function setup() {
     const jar = new http.CookieJar();
     http.get(`${BASE_URL}/api/me`, { jar, tags: { kind: 'setup' } });
     const setupStartedAt = Date.now();
-    const salesOpenAt = new Date(setupStartedAt + (WARMUP_SECONDS - 1) * 1000);
+    const salesOpenAt = new Date(setupStartedAt + (PREPARE_SECONDS - 1) * 1000);
     const salesCloseAt = new Date(setupStartedAt + 60 * 60 * 1000);
     const request = { seatType: SEAT_TYPE, buyers: BUYERS, salesOpenAt, salesCloseAt };
     if (SEAT_TYPE === 'RESERVED') {
@@ -115,16 +130,16 @@ export function setup() {
     // 키를 담은 요청의 응답 본문은 받은 쪽이 키를 되돌려 줄 수 있어, 실패 메시지와 요약(setup_data)에 그대로 남기지 않는다
     const dataset = res.status === 200 ? datasetOf(res) : null;
     if (!dataset) {
-        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
+        const reason = res.status === 200 ? '응답이 측정 데이터 모양(양의 정수 ID, 번호가 이어지는 구매자 ID 목록)이 아니다' : '원인은 앱 로그(app.log)에서 본다';
         exec.test.abort(`측정 데이터 준비 실패: ${res.status}. ${reason}`);
     }
     const startedAt = Date.now();
     return {
         dataset,
         salesOpenAt: salesOpenAt.toISOString(),
-        rushStart: startedAt + WARMUP_SECONDS * 1000,
-        rushEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS) * 1000,
-        measureEnd: startedAt + (WARMUP_SECONDS + RUSH_SECONDS + AFTER_SECONDS) * 1000,
+        rushStart: startedAt + PREPARE_SECONDS * 1000,
+        rushEnd: startedAt + (PREPARE_SECONDS + RUSH_SECONDS) * 1000,
+        measureEnd: startedAt + (PREPARE_SECONDS + RUSH_SECONDS + AFTER_SECONDS) * 1000,
     };
 }
 
@@ -134,16 +149,16 @@ export function warmup(data) {
 
 export function session(data) {
     const index = exec.scenario.iterationInTest;
-    const buyerId = buyerOf(index, data.dataset.buyerIds);
+    const buyerId = buyerOf(index, data.dataset);
     const ctx = { data, jar: new http.CookieJar(), buyerId };
     const warmupStart = data.rushStart - WARMUP_SECONDS * 1000;
     sleepUntil(ctx, warmupStart + (index / SESSIONS) * LOGIN_WINDOW_SECONDS * 1000);
-    const loggedIn = login(ctx);
-    if (loggedIn !== 'stopped' && Date.now() >= data.rushStart) {
+    const loggedIn = loginWithRetry(ctx);
+    if (Date.now() >= data.rushStart) {
         lateLogins.add(1);
     }
     if (loggedIn !== 'ok') {
-        step(loggedIn === 'stopped' ? 'left_at_measure_end' : 'login_failed');
+        step('login_failed');
         return;
     }
     const arrivalAt = data.rushStart + (index * RUSH_SECONDS * 1000) / SESSIONS;
@@ -190,10 +205,14 @@ export function session(data) {
     }
 }
 
-function buyerOf(index, buyerIds) {
-    const owner = Math.floor((index * buyerIds.length) / SESSIONS);
-    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * buyerIds.length) / SESSIONS);
-    return firstOfOwner ? buyerIds[owner] : buyerIds[Math.floor(Math.random() * buyerIds.length)];
+function buyerOf(index, dataset) {
+    const owner = Math.floor((index * dataset.buyers) / SESSIONS);
+    const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * dataset.buyers) / SESSIONS);
+    return buyerIdAt(dataset, firstOfOwner ? owner : Math.floor(Math.random() * dataset.buyers));
+}
+
+function buyerIdAt(dataset, position) {
+    return dataset.buyerIdPrefix + String(position + 1).padStart(BUYER_NUMBER_DIGITS, '0');
 }
 
 function holdWithOneRetry(ctx, desired) {
@@ -328,14 +347,44 @@ function rereadSnapshot(ctx, kind) {
     return result;
 }
 
-function login(ctx) {
-    const page = send(ctx, 'login', 'GET', '/api/me');
-    if (page.stopped || page.failed) {
-        return page.stopped ? 'stopped' : 'failed';
+// 로그인은 재려는 부하가 아니라 준비 작업이라, 연결이 끊기거나 응답이 없거나 5xx를 받으면 1~3초 뒤 처음부터 다시 한다.
+// 다시 보내도 같은 답을 받을 실패(4xx)는 다시 하지 않는다
+function loginWithRetry(ctx) {
+    const retryUntil = ctx.data.rushStart - LAST_LOGIN_START_BEFORE_RUSH_SECONDS * 1000;
+    let result = login(ctx);
+    while (result === 'failed') {
+        const retryAt = Date.now() + 1000 + Math.random() * 2000;
+        if (retryAt > retryUntil) {
+            return result;
+        }
+        sleepUntil(ctx, retryAt);
+        // k6가 멈췄다 풀리면 정한 시각보다 늦게 깬다. 그때 기한이 지났으면 다시 시작하지 않는다
+        if (Date.now() > retryUntil) {
+            return result;
+        }
+        loginRetries.add(1);
+        result = login(ctx);
     }
-    const result = send(ctx, 'login', 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
-        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN }, { redirects: 0 });
-    return result.stopped ? 'stopped' : result.ok ? 'ok' : 'failed';
+    return result;
+}
+
+// 로그인해 두고 판매를 기다리는 구매자는 연결을 쥐고 있지 않으므로(2.4절), 로그인 응답을 받으면 연결을 닫는다
+function login(ctx) {
+    const page = sendLogin(ctx, 'GET', '/api/me');
+    if (page.failed) {
+        return 'failed';
+    }
+    const result = sendLogin(ctx, 'POST', '/api/loadtest/login', JSON.stringify({ buyerId: ctx.buyerId }),
+        { [LOADTEST_TOKEN_HEADER]: LOADTEST_TOKEN, Connection: 'close' }, { redirects: 0 });
+    if (result.failed) {
+        return 'failed';
+    }
+    return result.ok ? 'ok' : 'rejected';
+}
+
+// 러시가 시작된 뒤에는 로그인 요청을 보내지 않고 실패로 끝낸다. 늦은 로그인이 재려는 러시 부하에 섞이지 않게 하려는 것이다
+function sendLogin(ctx, method, path, ...rest) {
+    return Date.now() >= ctx.data.rushStart ? { failed: true, ok: false } : send(ctx, 'login', method, path, ...rest);
 }
 
 // 접근 키를 담은 요청은 extraParams로 redirects: 0을 넘겨, 다른 출처로 리다이렉트될 때 키가 따라가지 않게 한다
@@ -403,9 +452,12 @@ function groupOf(kind) {
     return READ_KINDS.has(kind) ? 'read' : 'write';
 }
 
-const BUYER_ID = /^b_[A-Za-z0-9_-]{22}$/;
+// 측정용 구매자 ID는 측정 데이터마다 다른 앞부분에 1부터 시작하는 여섯 자리 번호를 붙인 값이다(LoadTestBuyerService).
+// k6는 setup()이 돌려준 값을 세션마다 복사하므로, 구매자 목록 대신 앞부분과 구매자 수만 넘기고 세션이 자기 ID를 만든다
+const BUYER_ID_PREFIX = /^b_[A-Za-z0-9_-]{16}$/;
+const BUYER_NUMBER_DIGITS = 6;
 
-// 측정에 쓰는 네 값만, 앱이 만드는 모양(양의 정수, 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
+// 측정에 쓰는 값만, 앱이 만드는 모양(양의 정수, 번호가 이어지는 구매자 ID)일 때만 꺼낸다. 모양이 다르면 null이다
 function datasetOf(res) {
     let body;
     try {
@@ -415,12 +467,15 @@ function datasetOf(res) {
     }
     const ids = ['performanceId', 'showtimeId', 'warmupPerformanceId'];
     if (!body || ids.some((key) => !Number.isSafeInteger(body[key]) || body[key] <= 0)
-        || !Array.isArray(body.buyerIds) || body.buyerIds.length === 0
-        || body.buyerIds.some((id) => typeof id !== 'string' || !BUYER_ID.test(id))) {
+        || !Array.isArray(body.buyerIds) || typeof body.buyerIds[0] !== 'string') {
         return null;
     }
-    return { performanceId: body.performanceId, showtimeId: body.showtimeId,
-        warmupPerformanceId: body.warmupPerformanceId, buyerIds: body.buyerIds.slice() };
+    const dataset = { performanceId: body.performanceId, showtimeId: body.showtimeId,
+        warmupPerformanceId: body.warmupPerformanceId,
+        buyerIdPrefix: body.buyerIds[0].slice(0, -BUYER_NUMBER_DIGITS), buyers: body.buyerIds.length };
+    const numbered = BUYER_ID_PREFIX.test(dataset.buyerIdPrefix)
+        && body.buyerIds.every((id, position) => id === buyerIdAt(dataset, position));
+    return numbered ? dataset : null;
 }
 
 function problemCode(res) {
