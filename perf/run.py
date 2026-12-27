@@ -302,6 +302,7 @@ def run_once(args, preset, jar, label, n):
         run['k6_memory_max_mb'] = monitor.memory_max_mb
         run['k6_used_memory_max_mb'] = recorder.used_memory_max_mb
         run['swap_mb'] = recorder.swap_mb
+        run['memory_record_error'] = recorder.error
         if monitor.memory_exceeded:
             run['invalid'].append(f'k6 메모리가 {args.k6_memory_limit_mb}MB를 넘어 k6를 멈췄다(부하 발생기 한계)')
         if monitor.error:
@@ -1235,13 +1236,21 @@ def short_of_memory(run):
 
 
 def comparison_use_line(runs):
-    """이 결과를 어디에 쓸 수 있는지 적는 줄. 메모리가 모자랐던 반복이 하나라도 있으면 비교에 쓰지 않는다."""
+    """이 결과를 어디에 쓸 수 있는지 적는 줄. 메모리가 모자랐던 반복이나, 서버 실패인데 메모리 기록이 빠져 모자랐는지 알 수 없는 반복이
+    하나라도 있으면 비교에 쓰지 않는다. 서버 실패가 아닌 반복은 기록이 빠지면 무효라 결과에 들어가지 않는다."""
     short = [str(run['n']) for run in runs if short_of_memory(run)]
+    unknown = [str(run['n']) for run in runs if run.get('verdict') == 'server_failure' and run.get('memory_record_error')]
     if short:
-        return (f'- 노트북 측정이고 합성 부하다. k6가 도는 동안 장비 메모리가 모자랐던 반복이 있어({", ".join(short)}) 전략끼리의 상대 '
-                '비교에도, 다음 비교의 출발점으로도 쓰지 않는다. 메모리가 모자라지 않는 장비에서 다시 잰다(부하 측정 명세 4절)')
-    return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
-            '상대 비교에 쓴다')
+        reason = f'k6가 도는 동안 장비 메모리가 모자랐던 반복이 있어({", ".join(short)})'
+        again = '메모리가 모자라지 않는 장비에서 다시 잰다'
+    elif unknown:
+        reason = f'메모리 기록이 빠져 장비 메모리가 모자랐는지 알 수 없는 반복이 있어({", ".join(unknown)})'
+        again = '다시 잰다'
+    else:
+        return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
+                '상대 비교에 쓴다')
+    return (f'- 노트북 측정이고 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
+            f'{again}(부하 측정 명세 4절)')
 
 
 def write_results(args, preset, label, runs, env):

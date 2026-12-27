@@ -1240,7 +1240,7 @@ class SampleGapTest(unittest.TestCase):
 class LostValueVerdictTest(unittest.TestCase):
     """감시나 기록이 이유를 남긴 반복은 판정하거나 비교에 쓸 수 없어 무효다(부하 측정 명세 4절)."""
 
-    def run_once(self, **errors):
+    def run_once(self, server_failures=(), **errors):
         watched = {'Monitor': {'cpu_max_ratio': 0.1, 'memory_max_mb': 100, 'memory_exceeded': False},
                    'MemoryRecorder': {'used_memory_max_mb': 100, 'swap_mb': None},
                    'AppWatcher': {'app_died': False, 'listener_lost': False}}
@@ -1255,7 +1255,8 @@ class LostValueVerdictTest(unittest.TestCase):
                 run, OUT_DIR=out, git_head=mock.Mock(return_value='abc'), git_branch=mock.Mock(return_value='b'),
                 git_dirty=mock.Mock(return_value=False), spawn=mock.Mock(return_value=mock.Mock(returncode=0)),
                 stop_children=mock.Mock(return_value=1.0), load_json=mock.Mock(return_value=None),
-                analyse_raw=mock.Mock(return_value={'server_failures': [], 'invalid': []}), **replaced):
+                analyse_raw=mock.Mock(return_value={'server_failures': list(server_failures), 'invalid': []}),
+                **replaced):
             return run.run_once(args, preset, 'app.jar', 'baseline', 1)
 
     def test_lost_value_makes_run_invalid(self):
@@ -1267,6 +1268,12 @@ class LostValueVerdictTest(unittest.TestCase):
                 self.assertEqual('invalid', result['verdict'])
                 self.assertEqual(1, len(result['invalid']))
                 self.assertIn('(이유)', result['invalid'][0])
+
+    def test_server_failure_without_record_is_not_for_comparison(self):
+        """서버 실패를 먼저 보므로 메모리 기록이 빠져도 서버 실패로 남고, 결과 요약에는 비교에 쓰지 않는다고 적는다"""
+        result = self.run_once(server_failures=['서버가 연결을 끊었다'], MemoryRecorder='이유')
+        self.assertEqual('server_failure', result['verdict'])
+        self.assertNotIn('상대 비교에 쓴다', run.comparison_use_line([result]))
 
 
 class ComparisonUseTest(unittest.TestCase):
@@ -1293,8 +1300,18 @@ class ComparisonUseTest(unittest.TestCase):
                 self.assertIn('쓰지 않는다', line)
                 self.assertNotIn('상대 비교에 쓴다', line)
 
+    def test_unknown_in_server_failure_rules_out_comparison(self):
+        """기록이 빠진 서버 실패가 있으면 그 반복을 밝히고 비교와 출발점에 쓰지 않는다고 적는다. 무효인 반복은 결과에 들어가지 않아
+        기록이 빠져도 상관없다"""
+        for verdict, usable in [('server_failure', False), ('invalid', True)]:
+            with self.subTest(verdict):
+                line = run.comparison_use_line([{'n': 1, 'verdict': 'server_failure', 'memory_record_error': None},
+                                                {'n': 2, 'verdict': verdict, 'memory_record_error': '이유'}])
+                self.assertEqual(usable, '상대 비교에 쓴다' in line)
+                self.assertEqual(not usable, '모자랐는지 알 수 없는 반복이 있어(2)' in line)
+
     def test_runs_without_records_keep_sentence(self):
-        """기록이 없거나 읽지 못한 반복은 모자랐다고 보지 않는다"""
+        """메모리를 기록하지 않던 때의 반복은 모자랐다고 보지 않는다"""
         self.assertIn('상대 비교에 쓴다', self.usage((1000, None, None)))
         self.assertIn('상대 비교에 쓴다', run.comparison_use_line([{'n': 1}]))
 
