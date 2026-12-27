@@ -42,3 +42,22 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
 }
+
+tasks.register('reproduceHoldOverlap', Test) {
+    group = 'verification'
+    description = '좌석 잠금이 없을 때와 있을 때 같은 좌석을 두 명이 선점하는지 비교해 표로 보여 준다'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching '*HoldOverlapTest'
+    }
+    systemProperty 'holdOverlapRounds', 3
+    systemProperty 'logging.level.root', 'warn'
+    outputs.upToDateWhen { false }
+    addTestOutputListener { test, output ->
+        if (output.message.startsWith('|')) {
+            print output.message
+        }
+    }
+}
