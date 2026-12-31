@@ -127,8 +127,17 @@ class HoldOverlapTest {
 
         print(none, current);
 
-        assertThat(current).isEqualTo(new Result(SEATS * ROUNDS, 0, 0, 0, 0));
-        assertThat(countSoldSeats()).isEqualTo(SEATS * ROUNDS);
+        int sold = SEATS * ROUNDS;
+        assertThat(current).isEqualTo(new Result(sold, 0, 0, 0, 0));
+        assertThat(countSoldSeats()).isEqualTo(sold);
+        assertThat(count("SELECT COUNT(*) FROM orders")).isEqualTo(sold);
+        assertThat(countConfirmedOrders()).isEqualTo(sold);
+        assertThat(count("SELECT COUNT(*) FROM order_seat")).isEqualTo(sold);
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                JOIN orders o ON o.id = s.current_order_id AND o.status = 'CONFIRMED'
+                JOIN order_seat os ON os.order_id = o.id AND os.seat_id = s.id
+                """)).isEqualTo(sold);
         assertThat(none.seatsSoldTwice()).isZero();
     }
 
