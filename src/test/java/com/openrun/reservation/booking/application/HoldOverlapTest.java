@@ -88,18 +88,12 @@ class HoldOverlapTest {
     }
 
     @Test
-    @DisplayName("좌석을 잠그지 않으면 두 구매자가 같은 좌석을 선점하고, 먼저 선점한 구매자는 확정하지 못한다")
+    @DisplayName("좌석을 잠그지 않으면 두 구매자가 같은 좌석을 선점하고, 그 뒤에 확정하면 먼저 선점한 구매자는 확정하지 못한다")
     void twoBuyersHoldSameSeatWithoutLock() {
         Showtime showtime = createShowtime();
         Long seatId = createSeats(showtime, 1).getFirst();
         AtomicReference<String> firstToken = new AtomicReference<>();
-        seatLock.use(seatIds -> {
-            List<Seat> readBeforeFirstHold = noSeatLock.lock(seatIds);
-            seatLock.use(noSeatLock);
-            firstToken.set(CompletableFuture.supplyAsync(() -> hold(1L, showtime, seatId))
-                    .orTimeout(30, TimeUnit.SECONDS).join());
-            return readBeforeFirstHold;
-        });
+        runBetweenReadAndWriteOfNextHold(() -> firstToken.set(hold(1L, showtime, seatId)));
 
         String secondToken = hold(2L, showtime, seatId);
 
@@ -109,6 +103,20 @@ class HoldOverlapTest {
         orderService.confirm(2L, secondToken);
         assertThat(countSoldSeats()).isEqualTo(1);
         assertThat(countSeatsSoldTwice()).isZero();
+    }
+
+    @Test
+    @DisplayName("좌석을 잠그지 않고 읽은 뒤 쓰기 전에 다른 구매자가 선점하고 확정하면, 한 좌석이 두 번 확정된다")
+    void sameSeatIsSoldTwiceWithoutLock() {
+        Showtime showtime = createShowtime();
+        Long seatId = createSeats(showtime, 1).getFirst();
+        runBetweenReadAndWriteOfNextHold(() -> orderService.confirm(1L, hold(1L, showtime, seatId)));
+
+        orderService.confirm(2L, hold(2L, showtime, seatId));
+
+        assertThat(countSoldSeats()).isEqualTo(1);
+        assertThat(countConfirmedOrders()).isEqualTo(2);
+        assertThat(countSeatsSoldTwice()).isEqualTo(1);
     }
 
     @Test
@@ -122,6 +130,15 @@ class HoldOverlapTest {
         assertThat(current).isEqualTo(new Result(SEATS * ROUNDS, 0, 0, 0, 0));
         assertThat(countSoldSeats()).isEqualTo(SEATS * ROUNDS);
         assertThat(none.seatsSoldTwice()).isZero();
+    }
+
+    private void runBetweenReadAndWriteOfNextHold(Runnable otherBuyer) {
+        seatLock.use(seatIds -> {
+            List<Seat> readBeforeOtherBuyer = noSeatLock.lock(seatIds);
+            seatLock.use(noSeatLock);
+            CompletableFuture.runAsync(otherBuyer).orTimeout(30, TimeUnit.SECONDS).join();
+            return readBeforeOtherBuyer;
+        });
     }
 
     private Result run(ReservedSeatLock lock) throws Exception {
@@ -184,21 +201,29 @@ class HoldOverlapTest {
     }
 
     private int countSeatsHeldByTwo() {
-        return jdbcTemplate.queryForObject("""
+        return count("""
                 SELECT COUNT(*) FROM (SELECT seat_id FROM order_seat GROUP BY seat_id HAVING COUNT(*) > 1) overlapped
-                """, Integer.class);
+                """);
     }
 
     private int countSoldSeats() {
-        return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM seat WHERE status = 'SOLD'", Integer.class);
+        return count("SELECT COUNT(*) FROM seat WHERE status = 'SOLD'");
+    }
+
+    private int countConfirmedOrders() {
+        return count("SELECT COUNT(*) FROM orders WHERE status = 'CONFIRMED'");
     }
 
     private int countSeatsSoldTwice() {
-        return jdbcTemplate.queryForObject("""
+        return count("""
                 SELECT COUNT(*) FROM (
                     SELECT os.seat_id FROM order_seat os JOIN orders o ON o.id = os.order_id
                     WHERE o.status = 'CONFIRMED' GROUP BY os.seat_id HAVING COUNT(*) > 1) sold_twice
-                """, Integer.class);
+                """);
+    }
+
+    private int count(String sql) {
+        return jdbcTemplate.queryForObject(sql, Integer.class);
     }
 
     private Showtime createShowtime() {
