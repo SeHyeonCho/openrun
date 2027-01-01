@@ -46,6 +46,24 @@ class SeatHoldTest {
     }
 
     @Test
+    @DisplayName("좌석을 선점하거나 취소로 풀 때마다 버전이 하나씩 올라가고, 거절된 선점은 버전을 바꾸지 않는다")
+    void everyHoldAndReleaseRaisesVersion() {
+        Seat seat = Seat.forSale(showtime, SeatType.RESERVED, "A1");
+        Order order = Order.hold(showtime, 1L, "밤산책", NOW);
+        assertThat(seat.getVersion()).isZero();
+
+        seat.hold(order, NOW);
+        assertThat(seat.getVersion()).isEqualTo(1);
+
+        assertThatThrownBy(() -> seat.hold(Order.hold(showtime, 2L, "밤산책", NOW), NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(seat.getVersion()).isEqualTo(1);
+
+        seat.release(order);
+        assertThat(seat.getVersion()).isEqualTo(2);
+    }
+
+    @Test
     @DisplayName("판매하지 않는 좌석은 선점할 수 없다")
     void rejectsSeatNotForSale() {
         Seat seat = Seat.notForSale(showtime, SeatType.RESERVED, "A1");
