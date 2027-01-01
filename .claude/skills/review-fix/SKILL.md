@@ -60,6 +60,7 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 3번 판단 표를 보여 줄 때 함께 고칠 곳과 점검했지만 고치지 않은 곳을 같이 적는다
 5. 반영한 커밋을 `/open-pr` 4·5번대로 검증한다(`scripts/verify-pr.sh`). 서버 빌드만 따로 돌리면 화면 테스트와 앱 실행 확인이 이전 커밋의 결과로 남는다. 통과하지 못하면 push하지 않고 보고한다.
 6. push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
+   - 리뷰가 도는 동안에는 PR 본문을 고치지 않는다. 고치면 사전 병합 체크가 결론 없음(`Inconclusive`)이 되어 승인이 막힐 수 있다(#123). 8·9번의 본문은 push하기 직전에 올리고, CI 줄은 리뷰가 끝난 뒤에 넣는다
    - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라, PR 마지막 커밋의 CodeRabbit 체크가 `completed success`이고 새 리뷰의 커밋(1번 리뷰 명령)이 PR 마지막 커밋과 같은지로 판단한다:
      `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | select(.name == "CodeRabbit") | "\(.status) \(.conclusion) \(.output.title)"'`
    - `completed neutral`이나 `completed skipped`면 리뷰를 건너뛴 것이고, 까닭은 뒤에 나오는 체크 제목에 있다. `Review rate limited`는 한도, `bot user not eligible for review`는 봇이 연 PR, `Already reviewed the last commit`은 이미 리뷰한 커밋이라 건너뛴 것이다(그 커밋의 리뷰는 끝나 있다)
@@ -88,7 +89,8 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
 - 답글에 동의하고도 스레드를 해결하지 않으면, 직접 해결하지 않고 그 스레드에 `@coderabbitai`로 다시 확인해 달라는 답글을 단다
 - `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크 가운데 `적용된 마이그레이션 불변`은 `error` 모드라 실패하거나 결론을 내지 못하면 승인하지 않고, 나머지는 `warning` 모드라 실패해도 승인을 막지 않는다
 - 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`와 `@coderabbitai resolve`는 쓰지 않는다. PR 작성자가 쓰면 동작하지 않게 `.coderabbit.yaml`에서도 막았다
-- 스레드가 모두 해결되고 마지막 커밋까지 리뷰했는데 승인하지 않으면, 리뷰 본문에만 적은 지적이 승인을 막고 있는지 본다(#121). 작은 수정으로 풀리면 고쳐서 새 커밋으로 다시 리뷰받는다. 고칠 것이 크게 늘거나 이미 정한 결정을 바꿔야 하면 까닭을 알리고 어떻게 할지 묻는다
-- 리뷰를 직접 요청했으면, 그 리뷰가 끝난 뒤(체크 완료, 새 리뷰가 그 커밋) 묻지 않고 요청 댓글과 CodeRabbit의 "Action performed"·"Action not completed" 답을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
+- 스레드가 모두 해결되고 마지막 커밋까지 리뷰했는데 승인하지 않으면 사전 병합 체크부터 본다. 결론 없음인 체크가 있으면, 본문까지 더 고칠 것이 없을 때 PR에 `@coderabbitai run pre-merge checks`를 요청한다. `error` 모드 체크가 통과로 바뀌면 승인이 이어서 나온다(#123)
+- 사전 병합 체크가 막는 것도 아니면, 리뷰 본문에만 적은 지적이 승인을 막고 있는지 본다(#121). 작은 수정으로 풀리면 고쳐서 새 커밋으로 다시 리뷰받는다. 고칠 것이 크게 늘거나 이미 정한 결정을 바꿔야 하면 까닭을 알리고 어떻게 할지 묻는다
+- 리뷰나 사전 병합 체크를 직접 요청했으면, 끝난 뒤(리뷰는 체크 완료와 새 리뷰가 그 커밋인지로, 사전 병합 체크는 요약 댓글의 결과로 본다) 묻지 않고 요청 댓글과 CodeRabbit이 그 요청에 단 답("Action performed" 등)을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
 - CodeRabbit 체크 제목이 `Review rate limited`이면(6번 명령) 리뷰 한도(시간당 1회)에 걸려 그 커밋을 건너뛴 것이다. 남은 시간은 요약 댓글의 `Next included review available in`에 나온다. 한도가 풀린 뒤 PR에 `@coderabbitai review`를 요청한다
 - 위 방법으로도 리뷰나 승인을 받을 수 없으면(리뷰에서 빠지는 파일만 바꿨거나, 반박한 스레드를 CodeRabbit이 계속 열어 두는 경우 등) 계속 기다리지 않고 까닭을 알리고 어떻게 할지 묻는다. PR 작성자는 자기 PR을 승인할 수 없어, 승인 없이 머지하려면 룰셋의 승인 조건을 잠시 풀어야 한다. 저장소 설정이라 사용자가 정한다

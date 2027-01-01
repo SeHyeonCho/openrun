@@ -42,7 +42,7 @@ allowed-tools: Bash(git status *) Bash(git log *) Bash(git diff *) Bash(gh issue
    - 쓰기 전에 직전에 머지한 PR 본문을 `timeout 30 gh pr view <번호> --json body --jq .body`로 꺼내 섹션 모양을 맞춘다. 본문을 고치거나 줄인 뒤에도 다시 대조한다
    - `📌 관련 이슈`: `Closes #<번호>`
    - `✨ 변경 사항`: `git diff main...HEAD`를 기준으로 무엇이 바뀌었는지 요약한다. 커밋 목록을 그대로 옮기지 않는다
-   - `🧪 테스트 증명`: 5번 검증 기록(`.git/openrun-pr-check`)에 남은 명령과 결과만 적는다. 빌드 출력 블록 다음은 CLAUDE.md의 순서를 따른다(CI 링크 → 테스트 수와 이번에 추가한 것 → 테스트별 상세 → `bootRun` 같은 수동 확인 → 출력에서 다듬은 부분). 테스트 수는 검증 기록의 집계(테스트 결과 XML)를 쓴다. CI 링크는 PR을 연 뒤 빌드가 끝나면 넣는다
+   - `🧪 테스트 증명`: 5번 검증 기록(`.git/openrun-pr-check`)에 남은 명령과 결과만 적는다. 빌드 출력 블록 다음은 CLAUDE.md의 순서를 따른다(CI 링크 → 테스트 수와 이번에 추가한 것 → 테스트별 상세 → `bootRun` 같은 수동 확인 → 출력에서 다듬은 부분). 테스트 수는 검증 기록의 집계(테스트 결과 XML)를 쓴다. CI 링크는 PR을 연 뒤 빌드가 끝나면 넣는다. CodeRabbit이 리뷰하는 중이면 리뷰가 끝난 뒤에 넣는다(`/review-fix` 6번)
      - 빌드 출력 블록은 `$ ./gradlew build --rerun-tasks` 다음에 `> Task :compileJava`, `:bootJar`, `:compileTestJava`, `:test`, `:build` 다섯 줄과 `BUILD SUCCESSFUL in Ns`, `N actionable tasks: N executed`를 둔다. 줄이지 않는다
      - `frontend/`를 바꾼 PR은 같은 블록에서 서버 빌드 앞에 `$ (cd frontend && npm ci && npm test && npm run build)`의 테스트 수와 빌드 결과를 둔다
    - `⚡ 성능 · 동시성`: 락·트랜잭션·공유 자원 변경이 없으면 섹션을 삭제한다. 있으면 실제로 확인한 항목만 체크하고, 측정하지 않은 수치 칸은 비워 둔다
