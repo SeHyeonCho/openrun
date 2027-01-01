@@ -60,10 +60,12 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
    - 3번 판단 표를 보여 줄 때 함께 고칠 곳과 점검했지만 고치지 않은 곳을 같이 적는다
 5. 반영한 커밋을 `/open-pr` 4·5번대로 검증한다(`scripts/verify-pr.sh`). 서버 빌드만 따로 돌리면 화면 테스트와 앱 실행 확인이 이전 커밋의 결과로 남는다. 통과하지 못하면 push하지 않고 보고한다.
 6. push하기 전에 PR 본문을 로컬 `HEAD`에 맞춰 올린다. push하면 이 커밋이 PR 마지막 커밋이 된다. 리뷰가 도는 동안에는 본문을 고치지 않는다. 고치면 사전 병합 체크가 결론 없음(`Inconclusive`)이 되어 승인이 막힐 수 있다(#123).
+   - 먼저 로컬 브랜치가 PR 마지막 커밋을 담고 있는지 본다. `git fetch` 뒤 `git status -sb`에 `behind`가 나오면 다른 곳에서 push한 커밋이 빠진 것이라, 그 커밋을 합치고 5번부터 다시 한다
    - 변경 내용은 리뷰를 반영한 지금의 변경(`git diff main...HEAD`)에 맞춘다. 섹션마다 쓰는 법은 `/open-pr` 6번과 같다. 반영하지 않은 주요 지적과 그 이유는 `💭 결정 · 고민 사항`에 추가한다
    - `🧪 테스트 증명`의 빌드 출력 블록, 테스트 수, `bootRun` 확인에는 로컬 `HEAD`에서 `scripts/verify-pr.sh`를 통과한 결과를 둔다. 그런 결과가 없으면 5번부터 한다. 이전 커밋의 CI 줄은 지운다
-   - 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게)
-7. 반영한 커밋이 있으면 push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
+   - 본문은 로컬에 남은 초안이 아니라 `timeout 30 gh pr view <번호> --json body --jq .body`로 받은 지금 본문을 고친다. 받은 파일은 남겨 두고 새 파일에 고친다. 받기·고치기를 먼저 실행하고, 다음 명령에서 `test -s <파일> && timeout 30 gh pr edit <번호> --body-file <파일>`로 올린다(글쓰기 훅이 올릴 본문을 읽을 수 있게)
+7. PR에 아직 없는 커밋이 로컬 브랜치에 있으면 push한다. CodeRabbit이 새 커밋을 다시 리뷰한다.
+   - push가 실패하면 원인을 고치고 6번부터 다시 한다. 고치지 못해 멈출 때는 6번에서 받아 둔 본문을 다시 올려, 본문이 PR에 없는 커밋을 설명한 채로 남지 않게 한다. 성공했는지 알 수 없으면 PR 마지막 커밋(`headRefOid`)이 로컬 `HEAD`와 같은지로 본다
    - 리뷰가 끝났는지는 리뷰 본문 문구가 아니라, PR 마지막 커밋의 CodeRabbit 체크가 `completed success`이고 새 리뷰의 커밋(1번 리뷰 명령)이 PR 마지막 커밋과 같은지로 판단한다:
      `head=$(timeout 30 gh pr view <번호> --json headRefOid --jq .headRefOid) && test -n "$head" && timeout 30 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | select(.name == "CodeRabbit") | "\(.status) \(.conclusion) \(.output.title)"'`
    - `completed neutral`이나 `completed skipped`면 리뷰를 건너뛴 것이고, 까닭은 뒤에 나오는 체크 제목에 있다. `Review rate limited`는 한도, `bot user not eligible for review`는 봇이 연 PR, `Already reviewed the last commit`은 이미 리뷰한 커밋이라 건너뛴 것이다(그 커밋의 리뷰는 끝나 있다)
