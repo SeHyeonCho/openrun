@@ -70,6 +70,18 @@ class SeatConfirmTest {
     }
 
     @Test
+    @DisplayName("좌석을 확정하면 버전이 올라간다")
+    void confirmRaisesVersion() {
+        Seat seat = Seat.forSale(showtime, SeatType.RESERVED, "A1");
+        Order order = Order.hold(showtime, 1L, "밤산책", NOW);
+        seat.hold(order, NOW);
+
+        seat.confirm(order);
+
+        assertThat(seat.getVersion()).isEqualTo(2);
+    }
+
+    @Test
     @DisplayName("다른 주문이 선점한 좌석이나 선점되지 않은 좌석은 확정할 수 없다")
     void rejectsSeatNotHeldByOrder() {
         Seat heldByOther = Seat.forSale(showtime, SeatType.RESERVED, "A1");

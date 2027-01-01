@@ -16,12 +16,20 @@ public class HoldService {
     public OrderResponse hold(Long buyerId, UUID idempotencyKey, CreateOrderRequest request) {
         Optional<HoldOutcome> outcome;
         try {
-            outcome = orderService.hold(buyerId, idempotencyKey, request);
+            outcome = holdRestartingOnce(buyerId, idempotencyKey, request);
         } catch (DataIntegrityViolationException | ObjectOptimisticLockingFailureException e) {
             return orderService.replayRecordedHold(buyerId, idempotencyKey, request).orElseThrow(() -> e).orThrow();
         }
         return outcome.or(() -> orderService.replayRecordedHold(buyerId, idempotencyKey, request))
                 .orElseThrow(() -> new IllegalStateException("선점 요청 기록을 다시 읽지 못했습니다."))
                 .orThrow();
+    }
+
+    private Optional<HoldOutcome> holdRestartingOnce(Long buyerId, UUID idempotencyKey, CreateOrderRequest request) {
+        try {
+            return orderService.hold(buyerId, idempotencyKey, request);
+        } catch (HoldRestartException e) {
+            return orderService.hold(buyerId, idempotencyKey, request);
+        }
     }
 }

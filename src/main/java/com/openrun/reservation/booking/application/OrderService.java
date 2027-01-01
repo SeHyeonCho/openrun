@@ -1,5 +1,6 @@
 package com.openrun.reservation.booking.application;
 
+import com.openrun.reservation.booking.domain.CheckOnWriteSeatLock;
 import com.openrun.reservation.booking.domain.EntrySequence;
 import com.openrun.reservation.booking.domain.HoldRequest;
 import com.openrun.reservation.booking.domain.HoldRequestRepository;
@@ -126,6 +127,9 @@ public class OrderService {
         } else {
             rejectSeatsOutsideShowtime(showtime, request.seatIds(), seats);
             rejectUnavailableSeats(seats, now);
+            if (reservedSeatLock instanceof CheckOnWriteSeatLock seatLock) {
+                return holdCheckingOnWrite(seatLock, buyerId, showtime, request, seats, now);
+            }
         }
         List<Order> previousOrders = lockPreviousOrders(seats, now);
         rejectIfSalesClosed(showtime, clock.instant());
@@ -135,6 +139,32 @@ public class OrderService {
         seats.forEach(seat -> seat.hold(order, now));
         orderSeatRepository.saveAll(seats.stream().map(seat -> OrderSeat.of(order, seat)).toList());
         return order;
+    }
+
+    // 좌석은 저장한 주문을 가리켜야 선점 상태가 되므로(chk_seat_state) 겹친 것을 알았을 때는 주문이 이미 있다.
+    // 거절하면 그 주문이 함께 커밋되므로 전부 되돌리고 다시 처리한다.
+    // 주문 좌석을 먼저 넣으면 외래 키 확인이 좌석에 공유 잠금을 걸어 교착이 나므로 좌석을 바꾼 뒤에 넣는다
+    private Order holdCheckingOnWrite(CheckOnWriteSeatLock seatLock, Long buyerId, Showtime showtime,
+            CreateOrderRequest request, List<Seat> seats, Instant now) {
+        Order order = orderRepository.save(Order.hold(showtime, buyerId, request.buyerName(), now));
+        for (Seat seat : seats) {
+            if (!seatLock.hold(seat, order, now)) {
+                throw new HoldRestartException("좌석을 읽은 뒤 다른 요청이 먼저 바꿨다: " + seat.getId());
+            }
+        }
+        restartIfSalesClosed(showtime);
+        // seats에는 UPDATE 전에 읽은 상태가 남아 있어, 기한이 지난 이전 주문을 그대로 찾을 수 있다
+        List<Order> previousOrders = lockPreviousOrders(seats, now);
+        restartIfSalesClosed(showtime);
+        previousOrders.forEach(Order::expire);
+        orderSeatRepository.saveAll(seats.stream().map(seat -> OrderSeat.of(order, seat)).toList());
+        return order;
+    }
+
+    private void restartIfSalesClosed(Showtime showtime) {
+        if (showtime.isSalesClosedAt(clock.instant())) {
+            throw new HoldRestartException("좌석이나 이전 주문을 기다리는 사이 판매가 끝났다: " + showtime.getId());
+        }
     }
 
     private void rejectIfSalesClosed(Showtime showtime, Instant at) {

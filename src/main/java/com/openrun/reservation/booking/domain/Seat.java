@@ -46,6 +46,11 @@ public class Seat extends BaseEntity {
 
     private Instant heldUntil;
 
+    // @Version으로 두면 모든 방식의 UPDATE에 버전 확인이 붙어 좌석 잠금 방식을 비교할 수 없다.
+    // 바뀔 때마다 올리기만 하고, 확인은 낙관적 락 방식만 한다
+    @Column(nullable = false)
+    private long version;
+
     private Seat(Showtime showtime, SeatType type, String label, SeatStatus status) {
         this.showtime = showtime;
         this.type = type;
@@ -80,6 +85,7 @@ public class Seat extends BaseEntity {
         this.status = SeatStatus.HELD;
         this.currentOrder = order;
         this.heldUntil = order.getHeldUntil();
+        this.version++;
     }
 
     public void confirm(Order order) {
@@ -88,6 +94,7 @@ public class Seat extends BaseEntity {
         }
         this.status = SeatStatus.SOLD;
         this.heldUntil = null;
+        this.version++;
     }
 
     public void release(Order order) {
@@ -97,5 +104,6 @@ public class Seat extends BaseEntity {
         this.status = SeatStatus.AVAILABLE;
         this.currentOrder = null;
         this.heldUntil = null;
+        this.version++;
     }
 }

@@ -1,0 +1,2 @@
+ALTER TABLE seat
+    ADD COLUMN version BIGINT NOT NULL DEFAULT 0 AFTER held_until;
