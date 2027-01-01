@@ -7,6 +7,7 @@ reviews:
     auto_pause_after_reviewed_commits: 0
   auto_approvals:
     enabled: true
+    allow_author_approval: false
   high_level_summary: false
   pre_merge_checks:
     docstrings:
