@@ -25,8 +25,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -207,6 +210,8 @@ class CheckOnWriteHoldTest {
 
         assertThat(readAgain.get()).isEqualTo(readsAgain);
         assertThat(seatStatusOwnedBy(token, seatId)).isEqualTo("HELD");
+        assertThat(seatRow(seatId)).containsEntry("version", 3L)
+                .containsEntry("updated_at", LocalDateTime.ofInstant(NOW, ZoneOffset.UTC));
         assertThat(count("SELECT COUNT(*) FROM orders WHERE status = 'HELD'")).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM orders")).isEqualTo(2);
     }
@@ -261,12 +266,12 @@ class CheckOnWriteHoldTest {
             inAnotherThread(() -> hold(OTHER_BUYER, seatId));
             resent.set(CompletableFuture.runAsync(() -> {
                 seatLock.aroundNextRead(resentRead -> {
-                    awaitWaiting("insert into hold_request %");
+                    awaitWaiting("insert into hold_request %", 1);
                     return resentRead.get();
                 });
                 assertRejected(() -> hold(LATE_BUYER, key, seatId), SeatHoldRejection.SEAT_NOT_AVAILABLE, seatId);
             }));
-            awaitWaiting("insert into hold_request %");
+            awaitWaiting("insert into hold_request %", 1);
             return seats;
         });
 
@@ -275,6 +280,45 @@ class CheckOnWriteHoldTest {
         resent.get().get(30, TimeUnit.SECONDS);
         assertThat(count("SELECT COUNT(*) FROM hold_request WHERE buyer_id = " + LATE_BUYER)).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM orders")).isEqualTo(1);
+    }
+
+    @EachSeatLock
+    @DisplayName("회차에 처음 온 구매자의 요청 셋이 겹치고 먼저 온 요청이 되돌려지면, 기다리던 요청은 선점하거나 교착으로 끝나고 끝난 요청은 아무것도 남기지 않는다")
+    void requestsWaitingForRestartedHoldSucceedOrLeaveNoTrace(String seatLockName) {
+        use(seatLockName);
+        Long contended = saveSeat("A1");
+        List<Long> others = List.of(saveSeat("A2"), saveSeat("A3"));
+        List<CompletableFuture<Boolean>> waiting = new ArrayList<>();
+        seatLock.aroundNextRead(read -> {
+            List<Seat> seats = read.get();
+            inAnotherThread(() -> hold(OTHER_BUYER, contended));
+            others.forEach(seatId -> waiting.add(CompletableFuture.supplyAsync(() -> holdsUnlessDeadlock(seatId))));
+            awaitWaiting("INSERT INTO showtime_buyer %", others.size());
+            return seats;
+        });
+
+        assertRejected(() -> hold(LATE_BUYER, contended), SeatHoldRejection.SEAT_NOT_AVAILABLE, contended);
+
+        int held = (int) waiting.stream().filter(CompletableFuture::join).count();
+        assertThat(held).isPositive();
+        assertThat(count("SELECT COUNT(*) FROM orders WHERE buyer_id = " + LATE_BUYER)).isEqualTo(held);
+        assertThat(count("""
+                SELECT COUNT(*) FROM seat s
+                JOIN orders o ON o.id = s.current_order_id
+                JOIN order_seat os ON os.order_id = o.id AND os.seat_id = s.id
+                WHERE s.status = 'HELD' AND o.buyer_id = %d
+                """.formatted(LATE_BUYER))).isEqualTo(held);
+        assertThat(count("SELECT COUNT(*) FROM hold_request WHERE buyer_id = " + LATE_BUYER)).isEqualTo(held + 1);
+    }
+
+    private boolean holdsUnlessDeadlock(Long seatId) {
+        try {
+            hold(LATE_BUYER, seatId);
+            return true;
+        } catch (PessimisticLockingFailureException e) {
+            assertThat(e).rootCause().hasMessageContaining("Deadlock found");
+            return false;
+        }
     }
 
     @EachSeatLock
@@ -317,7 +361,7 @@ class CheckOnWriteHoldTest {
             CompletableFuture<Void> lateHold = CompletableFuture.runAsync(() ->
                     assertRejected(() -> hold(LATE_BUYER, seatId), SeatHoldRejection.SALES_CLOSED));
             try {
-                awaitWaiting(waitingQuery);
+                awaitWaiting(waitingQuery, 1);
                 clock.setInstant(SALES_CLOSE_AT);
             } finally {
                 blocker.rollback();
@@ -344,10 +388,10 @@ class CheckOnWriteHoldTest {
         CompletableFuture.runAsync(request).orTimeout(30, TimeUnit.SECONDS).join();
     }
 
-    private void awaitWaiting(String waitingQuery) {
+    private void awaitWaiting(String waitingQuery, int requests) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (jdbcTemplate.queryForObject("SELECT COUNT(*) FROM information_schema.processlist"
-                + " WHERE id <> CONNECTION_ID() AND info LIKE ?", Integer.class, waitingQuery) == 0) {
+                + " WHERE id <> CONNECTION_ID() AND info LIKE ?", Integer.class, waitingQuery) < requests) {
             assertThat(System.nanoTime()).isLessThan(deadline);
             try {
                 Thread.sleep(20);
@@ -426,13 +470,12 @@ class CheckOnWriteHoldTest {
 
         static final String NAME = "interleaved-by-test";
 
-        private final ThreadLocal<Queue<Function<Supplier<List<Seat>>, List<Seat>>>> nextReads =
-                ThreadLocal.withInitial(ArrayDeque::new);
         private volatile CheckOnWriteSeatLock seatLock;
+        private volatile ThreadLocal<Queue<Function<Supplier<List<Seat>>, List<Seat>>>> nextReads;
 
         void use(CheckOnWriteSeatLock chosen) {
             seatLock = chosen;
-            nextReads.get().clear();
+            nextReads = ThreadLocal.withInitial(ArrayDeque::new);
         }
 
         void aroundNextRead(Function<Supplier<List<Seat>>, List<Seat>> around) {
