@@ -9,6 +9,7 @@ import com.openrun.reservation.MutableClockConfiguration;
 import com.openrun.reservation.TestcontainersConfiguration;
 import com.openrun.reservation.booking.domain.CheckOnWriteSeatLock;
 import com.openrun.reservation.booking.domain.ConditionalUpdateSeatLock;
+import com.openrun.reservation.booking.domain.OptimisticSeatLock;
 import com.openrun.reservation.booking.domain.Order;
 import com.openrun.reservation.booking.domain.Performance;
 import com.openrun.reservation.booking.domain.PerformanceRepository;
@@ -190,8 +191,8 @@ class CheckOnWriteHoldTest {
     }
 
     @ParameterizedTest
-    @CsvSource(ConditionalUpdateSeatLock.NAME + ", false")
-    @DisplayName("좌석을 읽은 뒤 바꾸기 전에 다른 구매자가 선점했다가 취소하면 선점에 성공한다. 조건부 UPDATE는 다시 읽지 않는다")
+    @CsvSource({ConditionalUpdateSeatLock.NAME + ", false", OptimisticSeatLock.NAME + ", true"})
+    @DisplayName("좌석을 읽은 뒤 바꾸기 전에 다른 구매자가 선점했다가 취소하면 선점에 성공한다. 낙관적 락만 좌석을 다시 읽는다")
     void holdsSeatThatAnotherBuyerHeldAndCancelled(String seatLockName, boolean readsAgain) {
         use(seatLockName);
         Long seatId = saveSeat("A1");
@@ -416,7 +417,7 @@ class CheckOnWriteHoldTest {
 
     @Retention(RetentionPolicy.RUNTIME)
     @ParameterizedTest
-    @ValueSource(strings = ConditionalUpdateSeatLock.NAME)
+    @ValueSource(strings = {ConditionalUpdateSeatLock.NAME, OptimisticSeatLock.NAME})
     @interface EachSeatLock {
     }
 

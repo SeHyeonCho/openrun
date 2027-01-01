@@ -27,7 +27,7 @@ class ReservedSeatLockSelectionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {NoSeatLock.NAME, ConditionalUpdateSeatLock.NAME})
+    @ValueSource(strings = {NoSeatLock.NAME, ConditionalUpdateSeatLock.NAME, OptimisticSeatLock.NAME})
     @DisplayName("좌석을 읽을 때 잠그지 않는 방식은 측정 전용 프로필이 아니면 앱이 시작되지 않는다")
     void measurementOnlyLockNeedsLoadTestProfile(String name) {
         runner().withPropertyValues(ReservedSeatLockSelection.PROPERTY + "=" + name)
@@ -37,7 +37,7 @@ class ReservedSeatLockSelectionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {NoSeatLock.NAME, ConditionalUpdateSeatLock.NAME})
+    @ValueSource(strings = {NoSeatLock.NAME, ConditionalUpdateSeatLock.NAME, OptimisticSeatLock.NAME})
     @DisplayName("측정 전용 프로필에서는 좌석을 읽을 때 잠그지 않는 방식을 고를 수 있다")
     void measurementOnlyLockStartsWithLoadTestProfile(String name) {
         runner().withPropertyValues(ReservedSeatLockSelection.PROPERTY + "=" + name)
@@ -50,6 +50,6 @@ class ReservedSeatLockSelectionTest {
         return new ApplicationContextRunner()
                 .withBean(SeatRepository.class, () -> mock(SeatRepository.class))
                 .withUserConfiguration(ForUpdateSeatLock.class, NoSeatLock.class, ConditionalUpdateSeatLock.class,
-                        ReservedSeatLockSelection.class);
+                        OptimisticSeatLock.class, ReservedSeatLockSelection.class);
     }
 }

@@ -33,6 +33,16 @@ public interface SeatRepository extends JpaRepository<Seat, Long> {
     int holdIfAvailable(@Param("id") Long id, @Param("order") Order order, @Param("heldUntil") Instant heldUntil,
             @Param("now") Instant now);
 
+    @Modifying
+    @Query("""
+            update Seat s
+            set s.status = com.openrun.reservation.booking.domain.SeatStatus.HELD, s.currentOrder = :order,
+                s.heldUntil = :heldUntil, s.version = s.version + 1, s.updatedAt = :now
+            where s.id = :id and s.version = :version
+            """)
+    int holdIfUnchanged(@Param("id") Long id, @Param("version") long version, @Param("order") Order order,
+            @Param("heldUntil") Instant heldUntil, @Param("now") Instant now);
+
     // 쓰는 인덱스에 따라 잠그는 좌석이 달라져 인덱스를 고정한다(ADR 0002).
     // 순서를 정하면 남은 좌석을 모두 잠근 뒤 정렬할 수 있어 정하지 않는다
     @Query(value = """
