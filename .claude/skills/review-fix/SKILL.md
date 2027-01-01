@@ -91,7 +91,7 @@ Dependabot이 연 PR은 본문이 템플릿이 아니고 CodeRabbit이 리뷰를
 
 - 답글에 동의하고도 스레드를 해결하지 않으면, 직접 해결하지 않고 그 스레드에 `@coderabbitai`로 다시 확인해 달라는 답글을 단다
 - `@coderabbitai review`는 새 커밋이 없으면 이미 리뷰한 커밋이라며 실행되지 않는다. 판정이 `CHANGES_REQUESTED`로 남아 있으면 미해결 스레드부터 확인한다. CodeRabbit은 자기 스레드가 모두 해결되고 PR 마지막 커밋까지 리뷰했으면 자동으로 승인한다. 이 저장소의 사전 병합 체크 가운데 `적용된 마이그레이션 불변`은 `error` 모드라 실패하거나 결론을 내지 못하면 승인하지 않고, 나머지는 `warning` 모드라 실패해도 승인을 막지 않는다
-- 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`와 `@coderabbitai resolve`는 쓰지 않는다. PR 작성자가 쓰면 동작하지 않게 `.coderabbit.yaml`에서도 막았다
+- 자동 승인이 "이 커밋 리뷰가 경로 필터에 드는 파일을 모두 봤는지 확인하지 못했다"는 이유로 보류되면, 증분 리뷰만 한 경우라 PR에 `@coderabbitai full review`를 요청한다. `@coderabbitai approve`와 `@coderabbitai resolve`는 스레드 답글로도 쓰지 않는다. `.coderabbit.yaml`의 `allow_author_approval: false`는 PR 작성자가 PR 댓글로 쓴 명령만 막고, 스레드 하나를 닫는 답글의 `@coderabbitai resolve`는 막지 않는다
 - 스레드가 모두 해결되고 마지막 커밋까지 리뷰했는데 승인하지 않으면 사전 병합 체크부터 본다. 결론 없음인 체크가 있으면, 본문까지 더 고칠 것이 없을 때 PR에 `@coderabbitai run pre-merge checks`를 요청한다. `error` 모드 체크가 통과로 바뀌면 승인이 이어서 나온다(#123)
 - 사전 병합 체크가 막는 것도 아니면, 리뷰 본문에만 적은 지적이 승인을 막고 있는지 본다(#121). 작은 수정으로 풀리면 고쳐서 새 커밋으로 다시 리뷰받는다. 고칠 것이 크게 늘거나 이미 정한 결정을 바꿔야 하면 까닭을 알리고 어떻게 할지 묻는다
 - 리뷰나 사전 병합 체크를 직접 요청했으면, 끝난 뒤(리뷰는 체크 완료와 새 리뷰가 그 커밋인지로, 사전 병합 체크는 요약 댓글의 결과로 본다) 묻지 않고 요청 댓글과 CodeRabbit이 그 요청에 단 답("Action performed" 등)을 GitHub에서 숨기고, 숨겼다고 알린다(`minimizeComment`, `OUTDATED`). 리뷰 본문, 스레드, 요약 댓글은 숨기지 않는다
