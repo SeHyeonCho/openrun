@@ -153,6 +153,7 @@ public class OrderService {
             }
         }
         restartIfSalesClosed(showtime);
+        // seats에는 UPDATE 전에 읽은 상태가 남아 있어, 기한이 지난 이전 주문을 그대로 찾을 수 있다
         List<Order> previousOrders = lockPreviousOrders(seats, now);
         restartIfSalesClosed(showtime);
         previousOrders.forEach(Order::expire);
