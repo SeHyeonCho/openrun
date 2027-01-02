@@ -64,6 +64,9 @@ REQUEST_TIMEOUT_MS = 10_000  # perf/k6/hold-session.js의 REQUEST_TIMEOUT
 MEASURED_GROUPS = ['read', 'hold', 'write']
 SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
+# k6 메모리 상한의 기본값은 장비 메모리에 이 비율을 곱한 값이다(8GB 장비에서 3,072MB). 나머지는 앱, MySQL, 운영체제가 쓴다
+K6_MEMORY_SHARE = 3 / 8
+K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB = 3072
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
@@ -204,9 +207,15 @@ def parse_args():
     parser.add_argument('--record', action='store_true', help='docs/perf/results/에 결과를 남긴다')
     parser.add_argument('--management-address', default='127.0.0.1',
                         help='서버 지표를 내보내는 관리 포트 8081을 열 주소. Linux에서는 Docker 브리지 주소(예: 172.17.0.1)')
-    parser.add_argument('--k6-memory-limit-mb', type=int, default=3072,
-                        help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(노트북이 스왑에 빠지지 않게)')
+    parser.add_argument('--k6-memory-limit-mb', type=int, default=default_k6_memory_limit_mb(),
+                        help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(장비가 스왑에 빠지지 않게). '
+                             f'기본값은 장비 메모리의 3/8이고, 크기를 읽지 못하면 {K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB}을 쓴다')
     return parser.parse_args()
+
+
+def default_k6_memory_limit_mb():
+    memory = memory_bytes()
+    return K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB if memory is None else int(memory * K6_MEMORY_SHARE / 1024 ** 2)
 
 
 def raise_open_file_limit():
@@ -272,7 +281,8 @@ def run_once(args, preset, jar, label, n):
            'commit': git_head(), 'branch': git_branch(),
            'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
-           'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
+           'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'k6_memory_limit_mb': args.k6_memory_limit_mb,
+           'server_failures': [], 'invalid': []}
 
     require_port_free()
     token = loadtest_token()
@@ -1111,6 +1121,10 @@ def sysctl_value(key):
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
 
+# 같은 코어를 쓰는 스레드 목록(예: 0-1). 코어마다 내용이 하나다
+CORE_SIBLINGS = '/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list'
+
+
 def cpu_model():
     """macOS는 sysctl, Linux는 /proc/cpuinfo의 model name(Arm은 Hardware·Model)에서 읽는다."""
     if platform.system() == 'Darwin':
@@ -1127,11 +1141,35 @@ def cpu_model():
     return found.get('model name') or found.get('Hardware') or found.get('Model')
 
 
-def memory_gb():
+def physical_cores():
+    """물리 코어 수. 코어 하나가 스레드 두 개를 돌리는 CPU에서는 os.cpu_count()가 스레드 수라 따로 센다. 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        return as_int(sysctl_value('hw.physicalcpu'))
+    cores = set()
+    for siblings in glob.glob(CORE_SIBLINGS):
+        try:
+            with open(siblings) as f:
+                cores.add(f.read().strip())
+        except OSError:
+            return None
+    return len(cores) or None
+
+
+def in_wsl():
+    """Windows가 띄운 가상 머신(WSL2)의 Linux인지. WSL2의 커널 이름에는 microsoft가 들어간다."""
+    return 'microsoft' in platform.release().lower()
+
+
+def memory_bytes():
     try:
-        return round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024 ** 3)
+        return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
     except (ValueError, OSError, AttributeError):
         return None
+
+
+def memory_gb():
+    memory = memory_bytes()
+    return None if memory is None else round(memory / 1024 ** 3, 1)
 
 
 class ResourceUsage(ctypes.Structure):
@@ -1192,7 +1230,8 @@ def environment():
     java = command_output([java_command(), '-version']).splitlines()
     return {
         'cpu': cpu_model(),
-        'cores': os.cpu_count(),
+        'cores': physical_cores(),
+        'threads': os.cpu_count(),
         'performance_cores': as_int(sysctl_value('hw.perflevel0.physicalcpu')),
         'efficiency_cores': as_int(sysctl_value('hw.perflevel1.physicalcpu')),
         'k6_and_server_same_machine': True,
@@ -1205,6 +1244,7 @@ def environment():
         'docker_cpus': as_int(docker[0]) if len(docker) == 2 else None,
         'docker_memory_gb': round(docker_memory / 1024 ** 3, 1) if docker_memory else None,
         'memory_gb': memory_gb(),
+        'wsl': in_wsl(),
         'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
         'java': java[0] if java else None,
         'k6': command_output(['k6', 'version']).split(' (')[0] or None,
@@ -1216,6 +1256,24 @@ def environment():
 
 def known(value, suffix=''):
     return UNKNOWN if value is None else f'{value}{suffix}'
+
+
+def cores_text(env):
+    """코어 수와, 그보다 많으면 스레드 수. 물리 코어를 읽지 못하면 운영체제에 보이는 수라고 밝힌다."""
+    if env['cores'] is None:
+        return f'운영체제에 보이는 CPU {known(env["threads"], "개")}'
+    detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
+              if env['performance_cores'] and env['efficiency_cores'] else '')
+    threads = f' {env["threads"]}스레드' if env['threads'] not in (None, env['cores']) else ''
+    return f'{env["cores"]}코어{detail}{threads}'
+
+
+def gigabytes(value):
+    return UNKNOWN if value is None else f'{value:g}GB'
+
+
+WSL_NOTE = ('. Windows의 가상 머신(WSL2)에서 읽은 값이라, 메모리는 PC 전체가 아니라 가상 머신의 몫이고 CPU 사용률과 스왑에도 '
+            'Windows 쪽은 들어가지 않는다(PC 사양은 부하 측정 명세 4절)')
 
 
 def strategy_of(seat_type, runs):
@@ -1257,9 +1315,9 @@ def comparison_use_line(runs):
         reason = f'메모리 기록이 빠져 장비 메모리가 모자랐는지 알 수 없는 반복이 있어({", ".join(unknown)})'
         again = '다시 잰다'
     else:
-        return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
+        return ('- 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
                 '상대 비교에 쓴다')
-    return (f'- 노트북 측정이고 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
+    return (f'- 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
             f'{again}(부하 측정 명세 4절)')
 
 
@@ -1275,24 +1333,21 @@ def write_results(args, preset, label, runs, env):
 
 def render_markdown(args, preset, label, runs, env):
     valid = [run for run in runs if run['verdict'] != 'invalid' and run.get('metrics')]
-    core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
-                   if env['performance_cores'] and env['efficiency_cores'] else '')
     lines = [f'# {label} · {args.seat_type} · {strategy_title(args.seat_type, runs)}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              comparison_use_line(runs), '', '## 환경', '',
-             f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
-             f'{env["os"]}. '
-             'k6와 서버가 같은 장비',
+             f'- 장비: {known(env["cpu"])}, {cores_text(env)}, 메모리 {gigabytes(env["memory_gb"])}, {env["os"]}. '
+             f'k6와 서버가 같은 장비{WSL_NOTE if env["wsl"] else ""}',
              f'- 앱: {known(env["java"])}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {known(env["max_heap_mb"], "MB")}), '
              f'커넥션 풀 최대 {env["pool_size"]}, 커넥션 대기 상한 {env["connection_timeout_ms"] / 1000:g}초, '
              f'잠금 대기 상한 {env["lock_wait_seconds"]}초(앱 세션), Tomcat 최대 스레드 {env["tomcat_threads"]}, '
              'SQL 로그 끔(측정 전용 프로필)',
-             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {known(env["docker_cpus"], "개")}·'
-             f'메모리 {known(env["docker_memory_gb"], "GB")}), '
+             f'- DB: MySQL {env["mysql"]}(Docker가 쓸 수 있는 CPU {known(env["docker_cpus"], "개")}·'
+             f'메모리 {gigabytes(env["docker_memory_gb"])}), '
              f'DB 기본 잠금 대기(innodb_lock_wait_timeout) {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {known(env["k6"])}',
+             f'- k6: {known(env["k6"])}, 메모리 상한 {known(runs[0].get("k6_memory_limit_mb"), "MB")}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
