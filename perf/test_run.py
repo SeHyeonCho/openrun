@@ -923,6 +923,12 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(16, env['memory_gb'])
         self.assertFalse(env['wsl'])
 
+    def test_cores_and_threads_recorded_apart(self):
+        """물리 코어 수와 스레드 수를 따로 남긴다. 스레드가 더 많은 CPU의 스레드 수를 코어 수로 남기지 않는다"""
+        with mock.patch.object(run, 'physical_cores', return_value=6), mock.patch.object(run.os, 'cpu_count', return_value=12):
+            env = self.environment(CPUINFO_X86)
+        self.assertEqual((6, 12), (env['cores'], env['threads']))
+
     def test_resource_wait_limits_recorded(self):
         """앱에 넘긴 커넥션 대기·세션 잠금 대기 상한을 환경에 남기고, DB 기본 잠금 대기와 나눠 적는다"""
         env = self.environment(CPUINFO_X86)
