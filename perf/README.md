@@ -4,7 +4,8 @@
 
 ## 준비
 
-- k6: `brew install k6`. 결과에 버전을 기록한다
+- 운영체제: macOS나 Linux. 측정 도구가 Windows에서 바로 돌지 않아, Windows에서는 WSL2의 Ubuntu 안에 Docker까지 설치하고 아래의 Linux 설명대로 한다
+- k6: macOS는 `brew install k6`, Linux는 k6 공식 저장소에서 설치한다. 결과에 버전을 기록한다
 - Java 21: 앱은 `JAVA_HOME`의 `java`(없으면 PATH의 `java`)로 띄운다. 메이저 버전이 21이 아니면 측정을 시작하지 않는다. macOS에서는 `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`로 지정한다
 - MySQL: 저장소 루트에서 `docker compose up -d`. `.env`가 있어야 한다(README 로컬 실행)
 - 8080(앱)과 8081(관리 포트, 서버 지표) 포트가 비어 있어야 한다. 실행 명령이 앱을 직접 띄우고 끈다. 앱은 `127.0.0.1:8080`에만 열고 k6도 그 주소로 붙는다
