@@ -47,10 +47,22 @@ GRAFANA_DASHBOARD_URL = 'http://localhost:3000/d/openrun-load'
 PREPARE_SECONDS = 120
 AFTER_SECONDS = 180
 MYSQL_CONTAINER = 'openrun-mysql'
-# 지정석 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved의 값): (결과 파일 이름 끝, 결과 요약 제목)
-SEAT_LOCKS = {'for-update': ('current', '좌석 ID 순 FOR UPDATE')}
-DEFAULT_SEAT_LOCK = 'for-update'
-GENERAL_STRATEGY = ('current', 'FOR UPDATE SKIP LOCKED')
+# 좌석 종류마다 고를 수 있는 좌석 잠금 방식(부하 측정 명세 2.1절). 앱 설정값: (결과 파일 이름 끝, 결과 요약 제목)
+SEAT_LOCKS = {
+    'RESERVED': {
+        'for-update': ('current', '좌석 ID 순 FOR UPDATE'),
+        'none': ('none', '방어 없음'),
+        'conditional-update': ('conditional-update', '조건부 UPDATE'),
+        'optimistic': ('optimistic', '낙관적 락'),
+    },
+    'GENERAL': {
+        'skip-locked': ('current', 'FOR UPDATE SKIP LOCKED'),
+        'conditional-update': ('conditional-update', '조건부 UPDATE'),
+    },
+}
+DEFAULT_SEAT_LOCKS = {'RESERVED': 'for-update', 'GENERAL': 'skip-locked'}
+SEAT_LOCK_PROPERTIES = {'RESERVED': 'openrun.seat-lock.reserved', 'GENERAL': 'openrun.seat-lock.general'}
+UNJUDGED_SEAT_LOCK = 'none'
 SHUTDOWN_LIMIT_SECONDS = 60
 JAVA_MAJOR = 21
 JVM_OPTIONS = []
@@ -190,12 +202,12 @@ def main():
     print(json.dumps([summary_line(run) for run in runs], ensure_ascii=False, indent=2))
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--scenario', choices=PRESETS.keys(), required=True)
     parser.add_argument('--seat-type', choices=['RESERVED', 'GENERAL'], required=True)
-    parser.add_argument('--seat-lock', choices=SEAT_LOCKS.keys(), default=DEFAULT_SEAT_LOCK,
-                        help='지정석 선점의 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved). 자유석 측정에는 쓰지 않는다')
+    parser.add_argument('--seat-lock', help='좌석 잠금 방식. 정하지 않으면 지금 방식이다. '
+                        + ', '.join(f'{seat_type}: {"·".join(locks)}' for seat_type, locks in SEAT_LOCKS.items()))
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--r', type=float)
     parser.add_argument('--w', type=int)
@@ -210,7 +222,11 @@ def parse_args():
     parser.add_argument('--k6-memory-limit-mb', type=int, default=default_k6_memory_limit_mb(),
                         help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(장비가 스왑에 빠지지 않게). '
                              f'기본값은 장비 메모리의 3/8이고, 크기를 읽지 못하면 {K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB}을 쓴다')
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    args.seat_lock = args.seat_lock or DEFAULT_SEAT_LOCKS[args.seat_type]
+    if args.seat_lock not in SEAT_LOCKS[args.seat_type]:
+        parser.error(f'{args.seat_type}에서 고를 수 있는 좌석 잠금 방식: {", ".join(SEAT_LOCKS[args.seat_type])}')
+    return args
 
 
 def default_k6_memory_limit_mb():
@@ -289,7 +305,7 @@ def run_once(args, preset, jar, label, n):
     # 앱과 k6는 띄우는 순간 이 목록에 담겨, 그 뒤 어디서 예외·중단이 나도 finally가 끈다
     children = {}
     try:
-        app = start_app(children, jar, run_dir, args.management_address, token, args.seat_lock)
+        app = start_app(children, jar, run_dir, args.management_address, token, args.seat_type, args.seat_lock)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
@@ -507,7 +523,7 @@ def k6_environment(token):
     return env
 
 
-def start_app(children, jar, run_dir, management_address, token, seat_lock=DEFAULT_SEAT_LOCK):
+def start_app(children, jar, run_dir, management_address, token, seat_type='RESERVED', seat_lock='for-update'):
     """앱을 띄워 정리 목록에 담고 준비될 때까지 기다린다. 준비 확인이 어떤 예외나 중단으로 끝나도 앱은 이미 목록에 있어
     run_once의 정리가 끈다."""
     with open(os.path.join(run_dir, 'app.log'), 'w') as log:
@@ -518,7 +534,7 @@ def start_app(children, jar, run_dir, management_address, token, seat_lock=DEFAU
                      f'--spring.datasource.hikari.connection-timeout={CONNECTION_TIMEOUT_MS}',
                      f'--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_SECONDS}',
                      f'--management.server.address={management_address}',
-                     f'--openrun.seat-lock.reserved={seat_lock}'], cwd=ROOT,
+                     f'--{SEAT_LOCK_PROPERTIES[seat_type]}={seat_lock}'], cwd=ROOT,
                     stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LOADTEST_TOKEN=token))
     return wait_until_ready(app, run_dir)
 
@@ -1278,16 +1294,16 @@ WSL_NOTE = ('. Windows의 가상 머신(WSL2)에서 읽은 값이라, 메모리�
 
 
 def strategy_of(seat_type, runs):
-    """(결과 파일 이름 끝, 제목). 자유석은 바꿔 끼우지 않는다. 좌석 잠금을 기록하지 않은 예전 반복은 지금 방식이다."""
-    if seat_type == 'GENERAL':
-        return GENERAL_STRATEGY
-    return SEAT_LOCKS[runs[0].get('seat_lock', DEFAULT_SEAT_LOCK)]
+    """(앱 설정값, 결과 파일 이름 끝, 제목). 좌석 잠금을 기록하지 않았거나, 자유석인데 지정석 방식을 적어 둔 예전 반복은 지금 방식이다."""
+    name = runs[0].get('seat_lock')
+    if name not in SEAT_LOCKS[seat_type]:
+        name = DEFAULT_SEAT_LOCKS[seat_type]
+    return (name, *SEAT_LOCKS[seat_type][name])
 
 
 def strategy_title(seat_type, runs):
-    if seat_type == 'GENERAL':
-        return GENERAL_STRATEGY[1]
-    return f'{strategy_of(seat_type, runs)[1]}({runs[0].get("seat_lock", DEFAULT_SEAT_LOCK)})'
+    name, _, title = strategy_of(seat_type, runs)
+    return f'{title}({name})'
 
 
 # 장비 메모리가 모자랐다고 보는 기준(부하 측정 명세 4절)
@@ -1325,7 +1341,7 @@ def comparison_use_line(runs):
 def write_results(args, preset, label, runs, env):
     os.makedirs(RESULTS_DIR, exist_ok=True)
     date = dt.date.today().isoformat()
-    base = f'{date}-{label}-{args.seat_type.lower()}-{strategy_of(args.seat_type, runs)[0]}'
+    base = f'{date}-{label}-{args.seat_type.lower()}-{strategy_of(args.seat_type, runs)[1]}'
     text = render_markdown(args, preset, label, runs, env)
     with open(os.path.join(RESULTS_DIR, f'{base}.md'), 'w') as f:
         f.write(text)
@@ -1473,6 +1489,8 @@ def per_run(runs, key):
 def invariant_verdict(runs):
     """부하 측정 명세 5.2절의 3번 판정 2단계. 무효가 아닌 3번으로 판정하고, 1단계(서버 실패)에서 어겼으면 판정하지
     않는다. 위반은 무효인 반복까지 모든 반복에서 찾아 함께 적는다. 한 번이라도 있으면 그 전략은 비교에서 빼기 때문이다."""
+    if runs[0].get('seat_lock') == UNJUDGED_SEAT_LOCK:
+        return '판정하지 않음(방어 없음은 겹친 선점과 확정 중복이 얼마나 나오는지 보는 기준선이다)'
     judged = [run for run in runs if run['verdict'] != 'invalid']
     broken = [run for run in runs if any(run.get(key) for key in INVARIANTS)]
     violations = ('. 위반 반복: ' + ', '.join(f'{run["n"]}(무효)' if run['verdict'] == 'invalid' else str(run['n'])

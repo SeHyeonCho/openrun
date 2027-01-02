@@ -197,18 +197,20 @@ class LoadTestTokenTest(unittest.TestCase):
                       f'SET SESSION innodb_lock_wait_timeout = {run.LOCK_WAIT_SECONDS}', command)
 
     def test_app_gets_chosen_seat_lock(self):
-        """앱 실행 명령에 고른 지정석 좌석 잠금 방식을 넘기고, 고르지 않으면 지금 방식(for-update)을 넘긴다"""
+        """앱 실행 명령에 고른 좌석 잠금 방식을 그 좌석 종류의 설정으로 넘기고, 고르지 않으면 지정석의 지금 방식을 넘긴다"""
         app = mock.Mock(pid=4242)
         app.poll.return_value = None
         unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
-        for chosen, expected in [(None, 'for-update'), ('for-update', 'for-update')]:
+        for extra, expected in [({}, 'openrun.seat-lock.reserved=for-update'),
+                                ({'seat_type': 'RESERVED', 'seat_lock': 'optimistic'}, 'openrun.seat-lock.reserved=optimistic'),
+                                ({'seat_type': 'GENERAL', 'seat_lock': 'conditional-update'},
+                                 'openrun.seat-lock.general=conditional-update')]:
             with tempfile.TemporaryDirectory() as run_dir, \
                     mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
                     mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
                     mock.patch.object(run, 'listening_pids', return_value={4242}):
-                extra = {} if chosen is None else {'seat_lock': chosen}
                 run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123', **extra)
-            self.assertIn(f'--openrun.seat-lock.reserved={expected}', popen.call_args.args[0])
+            self.assertIn(f'--{expected}', popen.call_args.args[0])
 
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
@@ -970,13 +972,50 @@ class EnvironmentTest(unittest.TestCase):
         reserved = run.render_markdown(mock.Mock(seat_type='RESERVED'), preset, 'baseline', runs, env)
         self.assertTrue(reserved.startswith('# baseline · RESERVED · 좌석 ID 순 FOR UPDATE(for-update)'), reserved[:80])
         general = run.render_markdown(mock.Mock(seat_type='GENERAL'), preset, 'baseline', runs, env)
-        self.assertTrue(general.startswith('# baseline · GENERAL · FOR UPDATE SKIP LOCKED'), general[:80])
+        self.assertTrue(general.startswith('# baseline · GENERAL · FOR UPDATE SKIP LOCKED(skip-locked)'), general[:80])
         old_runs = [{k: v for k, v in runs[0].items() if k != 'seat_lock'}]
         self.assertIn('좌석 ID 순 FOR UPDATE(for-update)',
                       run.render_markdown(mock.Mock(seat_type='RESERVED'), preset, 'baseline', old_runs, env))
         with tempfile.TemporaryDirectory() as results, mock.patch.object(run, 'RESULTS_DIR', results):
             run.write_results(mock.Mock(seat_type='RESERVED'), preset, 'baseline', runs, env)
             self.assertTrue(os.listdir(results)[0].endswith('-baseline-reserved-current.md'))
+
+    def test_other_seat_locks_named_in_results(self):
+        """지금 방식이 아닌 결과는 제목과 파일 이름에 그 방식이 남아 지금 방식의 결과를 덮어쓰지 않는다"""
+        env = self.environment(CPUINFO_X86)
+        preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
+        for seat_type, seat_lock, title in [('RESERVED', 'none', '방어 없음'), ('RESERVED', 'optimistic', '낙관적 락'),
+                                            ('GENERAL', 'conditional-update', '조건부 UPDATE')]:
+            runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234',
+                     'started_at': 's', 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1',
+                     'seat_lock': seat_lock}]
+            with tempfile.TemporaryDirectory() as results, mock.patch.object(run, 'RESULTS_DIR', results):
+                run.write_results(mock.Mock(seat_type=seat_type), preset, 'baseline', runs, env)
+                name = os.listdir(results)[0]
+                with open(os.path.join(results, name)) as f:
+                    self.assertEqual(f'# baseline · {seat_type} · {title}({seat_lock})', f.readline().strip())
+            self.assertTrue(name.endswith(f'-baseline-{seat_type.lower()}-{seat_lock}.md'), name)
+
+    def test_seat_lock_must_fit_seat_type(self):
+        """정하지 않으면 그 좌석 종류의 지금 방식이고, 다른 좌석 종류의 방식이면 재기 전에 멈춘다"""
+        def chosen(seat_type, *extra):
+            return run.parse_args(['--scenario', 'stress', '--seat-type', seat_type, *extra]).seat_lock
+
+        self.assertEqual('for-update', chosen('RESERVED'))
+        self.assertEqual('skip-locked', chosen('GENERAL'))
+        self.assertEqual('conditional-update', chosen('GENERAL', '--seat-lock', 'conditional-update'))
+        for seat_type, seat_lock in [('GENERAL', 'optimistic'), ('RESERVED', 'skip-locked'), ('RESERVED', 'typo')]:
+            with self.assertRaises(SystemExit), mock.patch('sys.stderr'):
+                chosen(seat_type, '--seat-lock', seat_lock)
+
+    def test_no_defence_is_not_judged(self):
+        """방어 없음은 겹친 건수가 있어도 판정을 어겼다거나 비교에서 뺀다고 적지 않는다"""
+        runs = [{'n': n, 'verdict': 'ok', 'seat_lock': 'none', 'confirmed_duplicates': 1, 'hold_overlaps': 30,
+                 'buyers_over_limit': 0} for n in (1, 2, 3)]
+        verdict = run.invariant_verdict(runs)
+        self.assertIn('판정하지 않음', verdict)
+        self.assertNotIn('비교에서 뺀다', verdict)
+        self.assertIn('어김', run.invariant_verdict([{**r, 'seat_lock': 'optimistic'} for r in runs]))
 
     def test_memory_shortage_named_in_results(self):
         """장비 메모리가 모자랐던 반복이 있으면 결과 요약에 비교에 쓰지 않는다고 적는다"""
