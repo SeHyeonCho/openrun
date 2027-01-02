@@ -1,0 +1,5 @@
+package com.openrun.reservation.booking.application;
+
+@ConditionalUpdateGeneralHold
+class ConditionalUpdateGeneralAdmissionHoldExpiryTest extends GeneralAdmissionHoldExpiryTest {
+}

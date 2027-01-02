@@ -214,7 +214,8 @@ class GeneralAdmissionHoldConcurrencyTest {
         return attempts;
     }
 
-    // 두 선점이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다
+    // 두 선점이 이전 주문을 늘 같은 순간에 잠그도록, 주문을 먼저 잠가 두고 모두 기다릴 때 놓는다.
+    // 좌석을 건너뛰지 않는 방식에서는 뒤의 선점이 주문까지 가지 못하고 앞의 선점이 잡은 좌석에서 기다린다
     private void holdTwoSeatsEachMeetingAtOrderLock(Showtime showtime) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try (Connection blocker = dataSource.getConnection(); Statement statement = blocker.createStatement()) {
@@ -225,7 +226,7 @@ class GeneralAdmissionHoldConcurrencyTest {
             for (int i = 0; i < 2; i++) {
                 long buyerId = i + 3L;
                 holds.add(executor.submit(() -> holdTwoSeats(showtime, buyerId)));
-                awaitWaitingForOrders(i + 1);
+                awaitWaitingHolds(i + 1);
             }
             blocker.rollback();
             for (Future<?> hold : holds) {
@@ -237,11 +238,12 @@ class GeneralAdmissionHoldConcurrencyTest {
         }
     }
 
-    private void awaitWaitingForOrders(int holds) throws InterruptedException {
+    private void awaitWaitingHolds(int holds) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (count("""
                 SELECT COUNT(*) FROM information_schema.processlist
-                WHERE id <> CONNECTION_ID() AND (info LIKE 'update orders %' OR info LIKE '%from orders %for update%')
+                WHERE id <> CONNECTION_ID()
+                  AND (info LIKE 'update orders %' OR info LIKE '%from orders %for update%' OR info LIKE 'update seat %')
                 """) < holds) {
             assertThat(System.nanoTime()).isLessThan(deadline);
             Thread.sleep(20);

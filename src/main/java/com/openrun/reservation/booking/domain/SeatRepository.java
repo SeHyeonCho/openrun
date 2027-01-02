@@ -57,6 +57,35 @@ public interface SeatRepository extends JpaRepository<Seat, Long> {
             @Param("count") int count);
 
     @Query("""
+            select new com.openrun.reservation.booking.domain.HoldableSeatRange(count(s), min(s.id), max(s.id))
+            from Seat s
+            where s.showtime.id = :showtimeId
+              and s.type = com.openrun.reservation.booking.domain.SeatType.GENERAL
+              and (s.status = com.openrun.reservation.booking.domain.SeatStatus.AVAILABLE
+                or (s.status = com.openrun.reservation.booking.domain.SeatStatus.HELD and s.heldUntil <= :now))
+            """)
+    HoldableSeatRange findHoldableGeneralSeatRange(@Param("showtimeId") Long showtimeId, @Param("now") Instant now);
+
+    // 확정과 취소는 좌석을 ID 순으로 잠그므로 기본 키로 찾아 같은 순서로 잠근다. 다른 인덱스로 찾으면 순서가 엇갈려,
+    // 기한이 지난 좌석을 다시 잡을 때 그 주문의 확정과 서로 기다린다
+    @Modifying
+    @Query(value = """
+            UPDATE seat FORCE INDEX (PRIMARY)
+            SET status = 'HELD', current_order_id = :orderId, held_until = :heldUntil,
+                version = version + 1, updated_at = :now
+            WHERE id BETWEEN :firstId AND :lastId
+              AND showtime_id = :showtimeId
+              AND type = 'GENERAL'
+              AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until <= :now))
+            LIMIT :count
+            """, nativeQuery = true)
+    int holdGeneralSeats(@Param("showtimeId") Long showtimeId, @Param("firstId") Long firstId,
+            @Param("lastId") Long lastId, @Param("orderId") Long orderId, @Param("heldUntil") Instant heldUntil,
+            @Param("now") Instant now, @Param("count") int count);
+
+    List<Seat> findByCurrentOrderIdOrderByIdAsc(Long orderId);
+
+    @Query("""
             select new com.openrun.reservation.booking.domain.ShowtimeRemaining(s.showtime.id, count(s))
             from Seat s
             where s.showtime.id in :showtimeIds

@@ -2,8 +2,10 @@ package com.openrun.reservation.booking.application;
 
 import com.openrun.reservation.booking.domain.CheckOnWriteSeatLock;
 import com.openrun.reservation.booking.domain.EntrySequence;
+import com.openrun.reservation.booking.domain.GeneralSeatLock;
 import com.openrun.reservation.booking.domain.HoldRequest;
 import com.openrun.reservation.booking.domain.HoldRequestRepository;
+import com.openrun.reservation.booking.domain.HoldableSeatRange;
 import com.openrun.reservation.booking.domain.Order;
 import com.openrun.reservation.booking.domain.OrderEntryNumber;
 import com.openrun.reservation.booking.domain.OrderEntryNumberRepository;
@@ -41,6 +43,7 @@ public class OrderService {
     private final OrderSeatRepository orderSeatRepository;
     private final ShowtimeBuyerLock showtimeBuyerLock;
     private final ReservedSeatLock reservedSeatLock;
+    private final GeneralSeatLock generalSeatLock;
     private final OrderEntryNumberRepository orderEntryNumberRepository;
     private final EntrySequence entrySequence;
     private final HoldRequestRepository holdRequestRepository;
@@ -118,12 +121,15 @@ public class OrderService {
                     "1인 최대 좌석 수(" + showtime.getMaxSeatsPerUser() + "석)를 넘습니다.");
         }
 
+        if (request.choosesQuantity() && generalSeatLock.equals(GeneralSeatLock.CONDITIONAL_UPDATE)) {
+            return holdGeneralCheckingOnWrite(buyerId, showtime, request, now);
+        }
         List<Seat> seats = request.choosesQuantity()
                 ? seatRepository.findHoldableGeneralSeatsForUpdate(showtime.getId(), now, request.quantity())
                 : reservedSeatLock.lock(request.seatIds());
         rejectIfSalesClosed(showtime, clock.instant());
         if (request.choosesQuantity()) {
-            rejectShortGeneralSeats(seats, request.quantity());
+            rejectShortGeneralSeats(seats.size(), request.quantity());
         } else {
             rejectSeatsOutsideShowtime(showtime, request.seatIds(), seats);
             rejectUnavailableSeats(seats, now);
@@ -131,7 +137,7 @@ public class OrderService {
                 return holdCheckingOnWrite(seatLock, buyerId, showtime, request, seats, now);
             }
         }
-        List<Order> previousOrders = lockPreviousOrders(seats, now);
+        List<Order> previousOrders = lockOrders(previousOrderIds(seats, now));
         rejectIfSalesClosed(showtime, clock.instant());
         previousOrders.forEach(Order::expire);
 
@@ -154,7 +160,31 @@ public class OrderService {
         }
         restartIfSalesClosed(showtime);
         // seats에는 UPDATE 전에 읽은 상태가 남아 있어, 기한이 지난 이전 주문을 그대로 찾을 수 있다
-        List<Order> previousOrders = lockPreviousOrders(seats, now);
+        return completeHoldCheckedOnWrite(showtime, order, seats, previousOrderIds(seats, now));
+    }
+
+    // 어느 좌석을 잡을지는 UPDATE가 정하고, 센 뒤에 다른 요청이 먼저 잡아 모자라면 위와 같이 되돌리고 다시 처리한다
+    private Order holdGeneralCheckingOnWrite(Long buyerId, Showtime showtime, CreateOrderRequest request, Instant now) {
+        HoldableSeatRange holdable = seatRepository.findHoldableGeneralSeatRange(showtime.getId(), now);
+        rejectShortGeneralSeats(holdable.count(), request.quantity());
+
+        Order order = orderRepository.save(Order.hold(showtime, buyerId, request.buyerName(), now));
+        int held = seatRepository.holdGeneralSeats(showtime.getId(), holdable.firstId(), holdable.lastId(),
+                order.getId(), order.getHeldUntil(), now, request.quantity());
+        if (held < request.quantity()) {
+            throw new HoldRestartException("자유석을 센 뒤 다른 요청이 먼저 잡았다: " + showtime.getId());
+        }
+        restartIfSalesClosed(showtime);
+        List<Seat> seats = seatRepository.findByCurrentOrderIdOrderByIdAsc(order.getId());
+        // 좌석은 이미 새 주문을 가리키므로, 기한이 지난 이전 주문은 주문 좌석에서 찾는다
+        List<Long> previousOrderIds = orderSeatRepository.findHoldExpiredOrderIdsBySeatIds(
+                seats.stream().map(Seat::getId).toList(), now);
+        return completeHoldCheckedOnWrite(showtime, order, seats, previousOrderIds);
+    }
+
+    private Order completeHoldCheckedOnWrite(Showtime showtime, Order order, List<Seat> seats,
+            List<Long> previousOrderIds) {
+        List<Order> previousOrders = lockOrders(previousOrderIds);
         restartIfSalesClosed(showtime);
         previousOrders.forEach(Order::expire);
         orderSeatRepository.saveAll(seats.stream().map(seat -> OrderSeat.of(order, seat)).toList());
@@ -255,8 +285,8 @@ public class OrderService {
         }
     }
 
-    private void rejectShortGeneralSeats(List<Seat> seats, int quantity) {
-        if (seats.size() < quantity) {
+    private void rejectShortGeneralSeats(long holdable, int quantity) {
+        if (holdable < quantity) {
             throw new SeatHoldRejectedException(SeatHoldRejection.SEAT_NOT_AVAILABLE, "남은 좌석이 요청한 수량보다 적습니다.");
         }
     }
@@ -283,12 +313,15 @@ public class OrderService {
         }
     }
 
-    private List<Order> lockPreviousOrders(List<Seat> seats, Instant now) {
-        List<Long> previousOrderIds = seats.stream()
+    private List<Long> previousOrderIds(List<Seat> seats, Instant now) {
+        return seats.stream()
                 .filter(seat -> seat.isHoldExpiredAt(now))
                 .map(seat -> seat.getCurrentOrder().getId())
                 .distinct()
                 .toList();
-        return previousOrderIds.isEmpty() ? List.of() : orderRepository.findAllByIdForUpdate(previousOrderIds);
+    }
+
+    private List<Order> lockOrders(List<Long> orderIds) {
+        return orderIds.isEmpty() ? List.of() : orderRepository.findAllByIdForUpdate(orderIds);
     }
 }
