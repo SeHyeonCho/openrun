@@ -171,19 +171,11 @@ export function session(data) {
     }
     step('arrived');
     const arrivedAt = Date.now();
-    const showtimeId = data.dataset.showtimeId;
-    const entry = [
-        send(ctx, 'entry_me', 'GET', '/api/me'),
-        send(ctx, 'entry_performance', 'GET', `/api/performances/${data.dataset.performanceId}`),
-        SEAT_TYPE === 'RESERVED'
-            ? send(ctx, 'entry_seats', 'GET', `/api/showtimes/${showtimeId}/seats`)
-            : send(ctx, 'entry_availability', 'GET', `/api/showtimes/${showtimeId}/availability`),
-    ];
-    if (entry.some((result) => !result.ok)) {
-        step(entry.some((result) => !result.ok && !result.stopped) ? 'left_entry_failed' : 'left_at_measure_end');
+    const left = enter(ctx);
+    if (left) {
+        step(left);
         return;
     }
-    ctx.snapshot = entry[2].res.json();
     ctx.nextRefresh = arrivedAt + REFRESH_MS;
     const desired = Math.random() < 0.59 ? 1 : 2;
 
@@ -205,6 +197,19 @@ export function session(data) {
     }
 }
 
+// 입장 조회 3건을 차례로 보낸다. 모두 성공하면 null을, 하나라도 실패하면 세션이 떠나는 단계를 돌려준다
+function enter(ctx) {
+    const results = [
+        send(ctx, 'entry_me', 'GET', '/api/me'),
+        send(ctx, 'entry_performance', 'GET', `/api/performances/${ctx.data.dataset.performanceId}`),
+        readSeats(ctx, SEAT_TYPE === 'RESERVED' ? 'entry_seats' : 'entry_availability'),
+    ];
+    if (results.every((result) => result.ok)) {
+        return null;
+    }
+    return results.some((result) => !result.ok && !result.stopped) ? 'left_entry_failed' : 'left_at_measure_end';
+}
+
 function buyerOf(index, dataset) {
     const owner = Math.floor((index * dataset.buyers) / SESSIONS);
     const firstOfOwner = index === 0 || owner !== Math.floor(((index - 1) * dataset.buyers) / SESSIONS);
@@ -220,7 +225,7 @@ function holdWithOneRetry(ctx, desired) {
     if (first.kind !== 'rejected' || first.code !== 'SEAT_NOT_AVAILABLE') {
         return first.kind === 'rejected' || first.kind === 'zero' ? { kind: 'stopped' } : first;
     }
-    const reread = rereadSnapshot(ctx, 'reread');
+    const reread = readSeats(ctx, 'reread');
     if (!reread.ok) {
         return { kind: reread.stopped ? 'measure_end' : 'failed' };
     }
@@ -255,15 +260,14 @@ function hold(ctx, desired) {
 function holdBody(ctx, desired) {
     const showtimeId = ctx.data.dataset.showtimeId;
     if (SEAT_TYPE === 'RESERVED') {
-        const available = ctx.snapshot.seats.filter((seat) => seat.status === 'AVAILABLE');
-        const count = Math.min(desired, available.length);
+        const count = Math.min(desired, ctx.availableSeatIds.length);
         if (count === 0) {
             return null;
         }
-        return { showtimeId, seatIds: pick(available, count).map((seat) => seat.seatId), buyerName: BUYER_NAME };
+        return { showtimeId, seatIds: pick(ctx.availableSeatIds, count), buyerName: BUYER_NAME };
     }
-    const snapshot = ctx.snapshot;
-    const purchasable = Math.min(snapshot.remaining, snapshot.maxSeatsPerBuyer - snapshot.ownedCount);
+    const { remaining, maxSeatsPerBuyer, ownedCount } = ctx.availability;
+    const purchasable = Math.min(remaining, maxSeatsPerBuyer - ownedCount);
     const count = Math.min(desired, purchasable);
     if (count <= 0) {
         return null;
@@ -310,7 +314,7 @@ function waitForCancellations(ctx, desired) {
     let nextPoll = Date.now();
     while (sleepUntil(ctx, nextPoll)) {
         nextPoll += REFRESH_MS;
-        const poll = rereadSnapshot(ctx, 'poll');
+        const poll = readSeats(ctx, 'poll');
         if (poll.stopped) {
             break;
         }
@@ -339,15 +343,18 @@ function refreshUntil(ctx, until) {
     sleepUntil(ctx, until);
 }
 
-function rereadSnapshot(ctx, kind) {
+// 좌석을 읽고 고르는 데 필요한 값만 세션에 남긴다. 지정석은 비어 보이는 좌석의 ID뿐이다. 세션 8,333개가 저마다 좌석 500개의
+// 목록과 응답을 떠날 때까지 들고 있으면 k6 메모리가 커져, 같은 장비에서 도는 앱과 MySQL까지 느려진다(6.4절)
+function readSeats(ctx, kind) {
     const showtimeId = ctx.data.dataset.showtimeId;
-    const result = SEAT_TYPE === 'RESERVED'
-        ? send(ctx, kind, 'GET', `/api/showtimes/${showtimeId}/seats`)
-        : send(ctx, kind, 'GET', `/api/showtimes/${showtimeId}/availability`);
-    if (result.ok) {
-        ctx.snapshot = result.res.json();
+    const reserved = SEAT_TYPE === 'RESERVED';
+    const result = send(ctx, kind, 'GET', `/api/showtimes/${showtimeId}/${reserved ? 'seats' : 'availability'}`);
+    if (result.ok && reserved) {
+        ctx.availableSeatIds = result.res.json('seats.#(status=="AVAILABLE")#.seatId');
+    } else if (result.ok) {
+        ctx.availability = result.res.json();
     }
-    return result;
+    return { ok: result.ok, stopped: result.stopped };
 }
 
 // 로그인은 재려는 부하가 아니라 준비 작업이라, 연결이 끊기거나 응답이 없거나 5xx를 받으면 1~3초 뒤 처음부터 다시 한다.
