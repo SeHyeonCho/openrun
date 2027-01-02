@@ -314,7 +314,8 @@ function waitForCancellations(ctx, desired) {
         step('left_at_measure_end');
         return;
     }
-    let nextPoll = Date.now();
+    // 기다리던 세션이 모두 같은 순간에 조회하지 않게 첫 조회를 한 주기 안에서 흩는다
+    let nextPoll = Date.now() + Math.random() * REFRESH_MS;
     while (sleepUntil(ctx, nextPoll)) {
         nextPoll += REFRESH_MS;
         const poll = readSeats(ctx, 'poll');
