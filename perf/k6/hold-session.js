@@ -282,12 +282,15 @@ function afterHold(ctx, token) {
         step('left_at_measure_end');
         return;
     }
+    // 서버가 쉬던 연결을 닫는 순간과 겹친 요청은 응답 없이 끊긴다. k6가 쓰는 Go net/http는 GET이나 이 머리글이 있는 요청이면
+    // 그때 새 연결로 다시 보낸다(2.4절). 서버는 이 머리글을 읽지 않는다
+    const resendable = { 'X-Idempotency-Key': token };
     const choice = Math.random();
     if (choice < 0.9) {
-        const result = send(ctx, 'confirm', 'POST', `/api/orders/${token}/confirm`);
+        const result = send(ctx, 'confirm', 'POST', `/api/orders/${token}/confirm`, null, resendable);
         step(result.stopped ? 'left_at_measure_end' : 'confirm');
     } else if (choice < 0.95) {
-        const result = send(ctx, 'cancel', 'POST', `/api/orders/${token}/cancel`);
+        const result = send(ctx, 'cancel', 'POST', `/api/orders/${token}/cancel`, null, resendable);
         step(result.stopped ? 'left_at_measure_end' : 'cancel');
     } else {
         step('abandon');
