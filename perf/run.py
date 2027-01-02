@@ -64,6 +64,9 @@ REQUEST_TIMEOUT_MS = 10_000  # perf/k6/hold-session.js의 REQUEST_TIMEOUT
 MEASURED_GROUPS = ['read', 'hold', 'write']
 SERVER_CLOSED_ERRORS = ['connection reset by peer', 'broken pipe', 'eof']
 K6_CPU_LIMIT = 0.8
+# k6 메모리 상한의 기본값은 장비 메모리에 이 비율을 곱한 값이다(8GB 장비에서 3,072MB). 나머지는 앱, MySQL, 운영체제가 쓴다
+K6_MEMORY_SHARE = 3 / 8
+K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB = 3072
 REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availability', 'refresh', 'reread', 'poll',
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
@@ -204,9 +207,15 @@ def parse_args():
     parser.add_argument('--record', action='store_true', help='docs/perf/results/에 결과를 남긴다')
     parser.add_argument('--management-address', default='127.0.0.1',
                         help='서버 지표를 내보내는 관리 포트 8081을 열 주소. Linux에서는 Docker 브리지 주소(예: 172.17.0.1)')
-    parser.add_argument('--k6-memory-limit-mb', type=int, default=3072,
-                        help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(노트북이 스왑에 빠지지 않게)')
+    parser.add_argument('--k6-memory-limit-mb', type=int, default=default_k6_memory_limit_mb(),
+                        help='k6 메모리가 이 값을 넘으면 k6를 멈추고 무효로 기록한다(장비가 스왑에 빠지지 않게). '
+                             f'기본값은 장비 메모리의 3/8이고, 크기를 읽지 못하면 {K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB}을 쓴다')
     return parser.parse_args()
+
+
+def default_k6_memory_limit_mb():
+    memory = memory_bytes()
+    return K6_MEMORY_LIMIT_WHEN_UNKNOWN_MB if memory is None else int(memory * K6_MEMORY_SHARE / 1024 ** 2)
 
 
 def raise_open_file_limit():
@@ -1127,11 +1136,16 @@ def cpu_model():
     return found.get('model name') or found.get('Hardware') or found.get('Model')
 
 
-def memory_gb():
+def memory_bytes():
     try:
-        return round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024 ** 3)
+        return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
     except (ValueError, OSError, AttributeError):
         return None
+
+
+def memory_gb():
+    memory = memory_bytes()
+    return None if memory is None else round(memory / 1024 ** 3)
 
 
 class ResourceUsage(ctypes.Structure):

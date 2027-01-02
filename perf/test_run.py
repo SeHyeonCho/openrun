@@ -1224,6 +1224,33 @@ class MemoryLimitTest(unittest.TestCase):
         self.assertEqual(run.SYSCTL_TIMEOUT_SECONDS, called.call_args.kwargs['timeout'])
 
 
+class MemoryLimitDefaultTest(unittest.TestCase):
+    """k6 메모리 상한의 기본값은 장비 메모리의 3/8이다. 메모리가 작은 장비에 맞춘 값으로 고정하면, 넉넉한 장비에서 정상으로 도는
+    k6가 상한에 걸려 무효가 된다."""
+
+    def limit(self, memory, *options):
+        command = ['run.py', '--scenario', 'stress', '--seat-type', 'RESERVED', *options]
+        with mock.patch.object(run, 'memory_bytes', return_value=memory), mock.patch.object(run.sys, 'argv', command):
+            return run.parse_args().k6_memory_limit_mb
+
+    def test_three_eighths_of_memory(self):
+        """메모리 8GB면 3,072MB, 15.5GB면 5,952MB, 16GB면 6,144MB다"""
+        for gigabytes, limit in [(8, 3072), (15.5, 5952), (16, 6144)]:
+            with self.subTest(gigabytes):
+                self.assertEqual(limit, self.limit(gigabytes * 1024 ** 3))
+
+    def test_unknown_memory(self):
+        """운영체제가 메모리 크기를 알려 주지 않으면 3,072MB를 쓴다"""
+        for error in [ValueError('unknown name'), OSError('not available'), AttributeError('sysconf')]:
+            with self.subTest(error=error), mock.patch.object(run.os, 'sysconf', side_effect=error):
+                self.assertIsNone(run.memory_bytes())
+        self.assertEqual(3072, self.limit(None))
+
+    def test_option_overrides_default(self):
+        """값을 직접 넘기면 장비 메모리와 상관없이 그 값을 쓴다"""
+        self.assertEqual(8192, self.limit(8 * 1024 ** 3, '--k6-memory-limit-mb', '8192'))
+
+
 class SampleGapTest(unittest.TestCase):
     """1초마다 읽는 값이 k6가 도는 동안 10초 넘게 비면 끝까지 얻지 못한 것이라 무효다(부하 측정 명세 4절)."""
 
