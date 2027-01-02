@@ -83,8 +83,10 @@ REFRESH_KINDS = ['entry_me', 'entry_performance', 'entry_seats', 'entry_availabi
                  'order']
 KINDS = ['login', 'warmup'] + REFRESH_KINDS + ['hold', 'confirm', 'cancel']
 MEASURED_KINDS = REFRESH_KINDS + ['hold', 'confirm', 'cancel']
-# 응답 시간 표에서 선점을 성공과 거절로 나눈 줄의 이름과 k6 태그. 5xx와 응답 없음은 어느 쪽에도 들지 않는다
-HOLD_OUTCOMES = {'hold(성공 201)': 'kind:hold,status:201', 'hold(거절 409)': 'kind:hold,status:409'}
+# 응답 시간 표에서 선점을 보낸 구간과 결과로 나눈 줄의 이름과 k6 태그. 5xx와 응답 없음은 어느 줄에도 들지 않는다
+HOLD_PARTS = {f'hold({phase_name}, {result})': f'kind:hold,phase:{phase},status:{status}'
+              for phase, phase_name in [('rush', '러시'), ('after', '소진 뒤')]
+              for status, result in [('201', '성공'), ('409', '거절')]}
 
 # 러시 구간(W초)의 서버 지표. {w}는 러시 길이다. Prometheus가 켜져 있을 때만 잰다(perf/metrics).
 # 타이머의 _max는 러시 전 몇 분의 최댓값까지 남기므로 쓰지 않고, 러시 안에서 늘어난 히스토그램·합계로 센다
@@ -968,7 +970,7 @@ def metrics_of(summary, rush_seconds):
     total_sent = sum(count for key, count in sent.items() if key.split('_', 1)[1] in MEASURED_GROUPS)
     failed = sum(value(f'failed_requests{{kind:{kind}}}') for kind in KINDS if kind not in ('login', 'warmup'))
     durations = {}
-    for name, tags in [(kind, f'kind:{kind}') for kind in KINDS] + list(HOLD_OUTCOMES.items()):
+    for name, tags in [(kind, f'kind:{kind}') for kind in KINDS] + list(HOLD_PARTS.items()):
         values = metrics.get(f'http_req_duration{{{tags}}}', {}).get('values')
         if values and values.get('count'):
             durations[name] = {k: round(values[k], 1) for k in ['count', 'med', 'p(95)', 'p(99)', 'max']}
@@ -1564,11 +1566,11 @@ def clipped_value(run, kind, key, percent, value):
 
 def duration_lines(valid):
     """요청 종류별 건수와 p50·p95·p99 표 줄, 그리고 제한 시간에 걸린 백분위가 있었는지. 요청 종류는 명세 5.1절의
-    응답 시간 지표와 실패 표와 같게(MEASURED_KINDS) 준비 구간의 측정용 로그인과 준비 조회를 빼고, 선점은 성공과 거절로 나눈
+    응답 시간 지표와 실패 표와 같게(MEASURED_KINDS) 준비 구간의 측정용 로그인과 준비 조회를 빼고, 선점은 구간과 결과로 나눈
     줄을 더한다. 건수는 그 종류의 요청이 없던 반복을 0으로 넣고, 백분위는 응답 시간이 있는 반복으로만 낸다."""
     lines, clipped = ['| 요청 종류 | 건수(측정 전체) | p50(ms) | p95(ms) | p99(ms) |', '|---|---|---|---|---|'], False
     after_hold = MEASURED_KINDS.index('hold') + 1
-    for kind in MEASURED_KINDS[:after_hold] + list(HOLD_OUTCOMES) + MEASURED_KINDS[after_hold:]:
+    for kind in MEASURED_KINDS[:after_hold] + list(HOLD_PARTS) + MEASURED_KINDS[after_hold:]:
         with_stats = [(run, run['metrics']['durations_ms'].get(kind)) for run in valid]
         if not any(stats for _, stats in with_stats):
             continue

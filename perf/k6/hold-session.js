@@ -61,8 +61,10 @@ function buildOptions() {
             thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
         }
     }
-    for (const status of ['201', '409']) {
-        thresholds[`http_req_duration{kind:hold,status:${status}}`] = ['max>=0'];
+    for (const phase of ['rush', 'after']) {
+        for (const status of ['201', '409']) {
+            thresholds[`http_req_duration{kind:hold,phase:${phase},status:${status}}`] = ['max>=0'];
+        }
     }
     for (const phase of ['warmup', 'rush', 'after']) {
         for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
@@ -418,7 +420,7 @@ function send(ctx, kind, method, path, body = null, extraHeaders = {}, extraPara
         jar: ctx.jar,
         headers,
         timeout: REQUEST_TIMEOUT,
-        tags: { kind },
+        tags: { kind, phase },
         responseCallback: http.expectedStatuses({ min: 200, max: 499 }),
     }, extraParams));
     const failed = res.status === 0 || res.status >= 500;

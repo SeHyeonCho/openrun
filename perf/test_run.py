@@ -700,8 +700,8 @@ class DurationLinesTest(unittest.TestCase):
         self.assertFalse(any(line.startswith('| login |') or line.startswith('| warmup |') for line in lines))
         self.assertTrue(any(line.startswith('| hold |') for line in lines))
 
-    def test_hold_split_by_outcome(self):
-        """선점은 전체 다음에 성공과 거절을 나눠 적고, 나눈 지표가 없던 예전 요약에는 그 줄을 내지 않는다"""
+    def test_hold_split_by_phase_and_result(self):
+        """선점은 전체 다음에 보낸 구간과 결과로 나눠 적고, 나눈 지표가 없던 예전 요약에는 그 줄을 내지 않는다"""
         def rows(extra):
             summary = k6_summary(hold_5xx=0, hold_no_response=0)
             summary['metrics']['http_req_duration{kind:confirm}'] = {'values': self.stats(30)}
@@ -710,11 +710,13 @@ class DurationLinesTest(unittest.TestCase):
             return [line.split(' | ')[:2] + [line.split(' | ')[3]] for line in lines[2:]]
 
         self.assertEqual([['| hold', '100 (100~100)', '82.0 (82.0~82.0)'],
-                          ['| hold(성공 201)', '60 (60~60)', '15.0 (15.0~15.0)'],
-                          ['| hold(거절 409)', '40 (40~40)', '59.0 (59.0~59.0)'],
+                          ['| hold(러시, 성공)', '60 (60~60)', '15.0 (15.0~15.0)'],
+                          ['| hold(러시, 거절)', '10 (10~10)', '11.0 (11.0~11.0)'],
+                          ['| hold(소진 뒤, 거절)', '30 (30~30)', '59.0 (59.0~59.0)'],
                           ['| confirm', '30 (30~30)', '80.0 (80.0~80.0)']],
-                         rows({'http_req_duration{kind:hold,status:201}': {'values': self.stats(60, p95=15.0)},
-                               'http_req_duration{kind:hold,status:409}': {'values': self.stats(40, p95=59.0)}}))
+                         rows({'http_req_duration{kind:hold,phase:after,status:409}': {'values': self.stats(30, p95=59.0)},
+                               'http_req_duration{kind:hold,phase:rush,status:409}': {'values': self.stats(10, p95=11.0)},
+                               'http_req_duration{kind:hold,phase:rush,status:201}': {'values': self.stats(60, p95=15.0)}}))
         self.assertEqual(['| hold', '| confirm'], [name for name, *_ in rows({})])
 
     def test_timeout_share_fills_percentile(self):
