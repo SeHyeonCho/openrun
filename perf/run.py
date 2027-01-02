@@ -1120,6 +1120,10 @@ def sysctl_value(key):
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
 
+# 같은 코어를 쓰는 스레드 목록(예: 0-1). 코어마다 내용이 하나다
+CORE_SIBLINGS = '/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list'
+
+
 def cpu_model():
     """macOS는 sysctl, Linux는 /proc/cpuinfo의 model name(Arm은 Hardware·Model)에서 읽는다."""
     if platform.system() == 'Darwin':
@@ -1136,6 +1140,25 @@ def cpu_model():
     return found.get('model name') or found.get('Hardware') or found.get('Model')
 
 
+def physical_cores():
+    """물리 코어 수. 코어 하나가 스레드 두 개를 돌리는 CPU에서는 os.cpu_count()가 스레드 수라 따로 센다. 읽지 못하면 None."""
+    if platform.system() == 'Darwin':
+        return as_int(sysctl_value('hw.physicalcpu'))
+    cores = set()
+    for siblings in glob.glob(CORE_SIBLINGS):
+        try:
+            with open(siblings) as f:
+                cores.add(f.read().strip())
+        except OSError:
+            return None
+    return len(cores) or None
+
+
+def in_wsl():
+    """Windows가 띄운 가상 머신(WSL2)의 Linux인지. WSL2의 커널 이름에는 microsoft가 들어간다."""
+    return 'microsoft' in platform.release().lower()
+
+
 def memory_bytes():
     try:
         return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
@@ -1145,7 +1168,7 @@ def memory_bytes():
 
 def memory_gb():
     memory = memory_bytes()
-    return None if memory is None else round(memory / 1024 ** 3)
+    return None if memory is None else round(memory / 1024 ** 3, 1)
 
 
 class ResourceUsage(ctypes.Structure):
@@ -1206,7 +1229,8 @@ def environment():
     java = command_output([java_command(), '-version']).splitlines()
     return {
         'cpu': cpu_model(),
-        'cores': os.cpu_count(),
+        'cores': physical_cores(),
+        'threads': os.cpu_count(),
         'performance_cores': as_int(sysctl_value('hw.perflevel0.physicalcpu')),
         'efficiency_cores': as_int(sysctl_value('hw.perflevel1.physicalcpu')),
         'k6_and_server_same_machine': True,
@@ -1219,6 +1243,7 @@ def environment():
         'docker_cpus': as_int(docker[0]) if len(docker) == 2 else None,
         'docker_memory_gb': round(docker_memory / 1024 ** 3, 1) if docker_memory else None,
         'memory_gb': memory_gb(),
+        'wsl': in_wsl(),
         'os': f'macOS {platform.mac_ver()[0]}' if platform.mac_ver()[0] else f'{platform.system()} {platform.release()}',
         'java': java[0] if java else None,
         'k6': command_output(['k6', 'version']).split(' (')[0] or None,
@@ -1230,6 +1255,24 @@ def environment():
 
 def known(value, suffix=''):
     return UNKNOWN if value is None else f'{value}{suffix}'
+
+
+def cores_text(env):
+    """코어 수와, 그보다 많으면 스레드 수. 물리 코어를 읽지 못하면 운영체제에 보이는 수라고 밝힌다."""
+    if env['cores'] is None:
+        return f'운영체제에 보이는 CPU {known(env["threads"], "개")}'
+    detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
+              if env['performance_cores'] and env['efficiency_cores'] else '')
+    threads = f' {env["threads"]}스레드' if env['threads'] != env['cores'] else ''
+    return f'{env["cores"]}코어{detail}{threads}'
+
+
+def gigabytes(value):
+    return UNKNOWN if value is None else f'{value:g}GB'
+
+
+WSL_NOTE = ('. Windows의 가상 머신(WSL2)에서 읽은 값이라, 메모리는 PC 전체가 아니라 가상 머신의 몫이고 CPU 사용률과 스왑에도 '
+            'Windows 쪽은 들어가지 않는다(PC 사양은 부하 측정 명세 4절)')
 
 
 def strategy_of(seat_type, runs):
@@ -1271,9 +1314,9 @@ def comparison_use_line(runs):
         reason = f'메모리 기록이 빠져 장비 메모리가 모자랐는지 알 수 없는 반복이 있어({", ".join(unknown)})'
         again = '다시 잰다'
     else:
-        return ('- 노트북 측정이고 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
+        return ('- 합성 부하다. k6와 앱·DB가 같은 장비에서 CPU를 나눠 쓰므로 절대값이 아니라 전략끼리의 '
                 '상대 비교에 쓴다')
-    return (f'- 노트북 측정이고 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
+    return (f'- 합성 부하다. {reason} 전략끼리의 상대 비교에도, 다음 비교의 출발점으로도 쓰지 않는다. '
             f'{again}(부하 측정 명세 4절)')
 
 
@@ -1289,22 +1332,19 @@ def write_results(args, preset, label, runs, env):
 
 def render_markdown(args, preset, label, runs, env):
     valid = [run for run in runs if run['verdict'] != 'invalid' and run.get('metrics')]
-    core_detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
-                   if env['performance_cores'] and env['efficiency_cores'] else '')
     lines = [f'# {label} · {args.seat_type} · {strategy_title(args.seat_type, runs)}', '',
              f'- 시나리오: S {preset["seats"]}, r {preset["r"]}, b {round(preset["b"], 3)}, W {preset["w"]}초, '
              f'구매자 {runs[0]["buyers"]}명, 세션 {runs[0]["sessions"]}개',
              f'- 커밋: {code_text(runs)}, 측정 시각: {runs[0]["started_at"]} ~ {runs[-1]["aggregated_at"]}',
              comparison_use_line(runs), '', '## 환경', '',
-             f'- 장비: {known(env["cpu"])}, {known(env["cores"], "코어")}{core_detail}, 메모리 {known(env["memory_gb"], "GB")}, '
-             f'{env["os"]}. '
-             'k6와 서버가 같은 장비',
+             f'- 장비: {known(env["cpu"])}, {cores_text(env)}, 메모리 {gigabytes(env["memory_gb"])}, {env["os"]}. '
+             f'k6와 서버가 같은 장비{WSL_NOTE if env["wsl"] else ""}',
              f'- 앱: {known(env["java"])}, JVM 옵션 {" ".join(env["jvm_options"]) or "없음"}(최대 힙 {known(env["max_heap_mb"], "MB")}), '
              f'커넥션 풀 최대 {env["pool_size"]}, 커넥션 대기 상한 {env["connection_timeout_ms"] / 1000:g}초, '
              f'잠금 대기 상한 {env["lock_wait_seconds"]}초(앱 세션), Tomcat 최대 스레드 {env["tomcat_threads"]}, '
              'SQL 로그 끔(측정 전용 프로필)',
-             f'- DB: MySQL {env["mysql"]}(Docker 가상 머신 CPU {known(env["docker_cpus"], "개")}·'
-             f'메모리 {known(env["docker_memory_gb"], "GB")}), '
+             f'- DB: MySQL {env["mysql"]}(Docker가 쓸 수 있는 CPU {known(env["docker_cpus"], "개")}·'
+             f'메모리 {gigabytes(env["docker_memory_gb"])}), '
              f'DB 기본 잠금 대기(innodb_lock_wait_timeout) {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
              f'- k6: {known(env["k6"])}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',

@@ -516,6 +516,16 @@ class InvariantCountTest(unittest.TestCase):
         self.assertEqual('\t'.join(rows[0]), lines[1])
 
 
+def environment_values(**values):
+    """결과 요약에 넘기는 환경 값. 넘기지 않은 장비 값은 읽지 못한 것(None)이다."""
+    env = {key: None for key in ['cpu', 'cores', 'threads', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
+                                 'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
+    env.update(wsl=False, jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
+               innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128, connection_timeout_ms=2000, lock_wait_seconds=2)
+    env.update(values)
+    return env
+
+
 class InvariantVerdictTest(unittest.TestCase):
     """결과 요약의 불변식 3번 판정(부하 측정 명세 5.2절)."""
 
@@ -576,11 +586,7 @@ class InvariantVerdictTest(unittest.TestCase):
         """반복이 모두 무효여도 반복마다 센 불변식 건수와 판정하지 않은 이유는 남긴다"""
         args = mock.Mock(seat_type='RESERVED')
         preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
-        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
-                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
-        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
-                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128,
-                   connection_timeout_ms=2000, lock_wait_seconds=2)
+        env = environment_values()
         runs = [{'n': n, 'verdict': 'invalid', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
                  'aggregated_at': 'e', 'server_failures': [], 'invalid': ['선점 중첩·1인 한도를 세지 못했다(OSError)'],
                  'id': f'r{n}', 'metrics': None, 'confirmed_duplicates': 1 if n == 2 else 0, 'hold_overlaps': None,
@@ -814,11 +820,7 @@ class ClippedPercentileTest(unittest.TestCase):
     def render(self, hold_p99):
         args = mock.Mock(seat_type='RESERVED')
         preset = {'seats': 300, 'r': 1, 'b': 1.2, 'w': 60}
-        env = {key: None for key in ['cpu', 'cores', 'performance_cores', 'efficiency_cores', 'max_heap_mb', 'memory_gb',
-                                     'docker_cpus', 'docker_memory_gb', 'java', 'k6']}
-        env.update(jvm_options=[], pool_size=10, tomcat_threads=200, os='Linux', mysql='8.4',
-                   innodb_lock_wait_timeout='50', innodb_buffer_pool_mb=128,
-                   connection_timeout_ms=2000, lock_wait_seconds=2)
+        env = environment_values()
         metrics = run.metrics_of(k6_summary(hold_5xx=0, hold_no_response=0, hold_p99=hold_p99), 60)
         runs = [{'n': 1, 'verdict': 'ok', 'buyers': 300, 'sessions': 360, 'commit': 'abcdef1234', 'started_at': 's',
                  'aggregated_at': 'e', 'server_failures': [], 'invalid': [], 'id': 'r1', 'metrics': metrics}]
@@ -898,6 +900,8 @@ class EnvironmentTest(unittest.TestCase):
                    mock.patch.object(run.platform, 'mac_ver', return_value=('', ('', '', ''), '')),
                    mock.patch.object(run.platform, 'release', return_value='6.8.0'),
                    mock.patch.object(run, 'command_output', side_effect=linux_command),
+                   mock.patch.object(run, 'physical_cores', return_value=None),
+                   mock.patch.object(run, 'memory_bytes', return_value=16 * 1024 ** 3),
                    mock.patch.object(run, 'mysql', return_value=[['8.4.7', '50', '134217728']])]
         for patch in patches:
             patch.start()
@@ -916,7 +920,8 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual('Linux 6.8.0', env['os'])
         self.assertEqual(2048, env['max_heap_mb'])
         self.assertEqual('k6 v2.4.0', env['k6'])
-        self.assertIsInstance(env['memory_gb'], int)
+        self.assertEqual(16, env['memory_gb'])
+        self.assertFalse(env['wsl'])
 
     def test_resource_wait_limits_recorded(self):
         """앱에 넘긴 커넥션 대기·세션 잠금 대기 상한을 환경에 남기고, DB 기본 잠금 대기와 나눠 적는다"""
@@ -983,6 +988,69 @@ class EnvironmentTest(unittest.TestCase):
         with mock.patch.object(run.subprocess, 'run') as called:
             self.assertIsNone(run.sysctl_value('hw.memsize'))
         called.assert_not_called()
+
+
+class MachineTextTest(unittest.TestCase):
+    """결과 요약의 장비 칸은 코어 수와 스레드 수를 나눠 적고, 가상 머신에서 읽은 값이면 PC 전체가 아니라고 밝힌다(부하 측정 명세 4절)."""
+
+    def machine(self, **values):
+        env = environment_values(**{'cpu': 'AMD Ryzen 5 7500F 6-Core Processor', 'cores': 6, 'threads': 12, 'memory_gb': 15.5,
+                                    'os': 'Linux 6.8.0', **values})
+        runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 1, 'sessions': 1, 'commit': 'abcdef1234', 'started_at': 's',
+                 'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1'}]
+        text = run.render_markdown(mock.Mock(seat_type='RESERVED'), {'seats': 1, 'r': 1, 'b': 1, 'w': 1}, 'x', runs, env)
+        return next(line for line in text.splitlines() if line.startswith('- 장비: '))
+
+    def test_threads_are_not_cores(self):
+        """코어 하나가 스레드 두 개를 돌리면 둘 다 적고, 수가 같으면 코어 수만 적는다"""
+        self.assertIn(', 6코어 12스레드, 메모리 15.5GB, Linux 6.8.0. k6와 서버가 같은 장비', self.machine())
+        self.assertIn(', 4코어, 메모리 16GB, ', self.machine(cores=4, threads=4, memory_gb=16.0))
+
+    def test_unknown_cores_are_named_as_seen(self):
+        """물리 코어 수를 읽지 못하면 코어라고 쓰지 않고 운영체제에 보이는 수라고 적는다"""
+        self.assertIn(', 운영체제에 보이는 CPU 12개, ', self.machine(cores=None))
+
+    def test_wsl_values_are_marked(self):
+        """WSL2에서 읽은 메모리, CPU 사용률, 스왑은 가상 머신의 것이라고 적고, 그 밖에서는 적지 않는다"""
+        note = '메모리는 PC 전체가 아니라 가상 머신의 몫이고 CPU 사용률과 스왑에도 Windows 쪽은 들어가지 않는다'
+        self.assertIn(note, self.machine(wsl=True))
+        self.assertNotIn('가상 머신', self.machine())
+
+    def test_mac_line_is_unchanged(self):
+        """지금까지 쓴 노트북의 장비 칸은 그대로다"""
+        self.assertEqual('- 장비: Apple M1, 8코어(성능 4·효율 4), 메모리 8GB, macOS 27.3.1. k6와 서버가 같은 장비',
+                         self.machine(cpu='Apple M1', cores=8, threads=8, performance_cores=4, efficiency_cores=4,
+                                      memory_gb=8.0, os='macOS 27.3.1'))
+
+    def test_wsl_kernel_name(self):
+        """WSL2인지는 커널 이름으로 본다"""
+        for release, wsl in [('6.18.33.1-microsoft-standard-WSL2', True), ('6.8.0-45-generic', False), ('27.3.0', False)]:
+            with self.subTest(release), mock.patch.object(run.platform, 'release', return_value=release):
+                self.assertEqual(wsl, run.in_wsl())
+
+    def linux_cores(self, siblings):
+        """CPU마다 같은 코어를 쓰는 스레드 목록이 siblings인 Linux에서 센 물리 코어 수."""
+        with tempfile.TemporaryDirectory() as root:
+            for cpu, threads in enumerate(siblings):
+                os.makedirs(os.path.join(root, f'cpu{cpu}'))
+                with open(os.path.join(root, f'cpu{cpu}', 'core_cpus_list'), 'w') as f:
+                    f.write(f'{threads}\n')
+            with mock.patch.object(run, 'CORE_SIBLINGS', os.path.join(root, 'cpu[0-9]*', 'core_cpus_list')), \
+                    mock.patch.object(run.platform, 'system', return_value='Linux'):
+                return run.physical_cores()
+
+    def test_linux_counts_core_siblings(self):
+        """스레드 12개가 둘씩 코어를 나눠 쓰면 6코어이고, 목록이 없으면 모르는 것으로 둔다"""
+        self.assertEqual(6, self.linux_cores(['0-1', '0-1', '2-3', '2-3', '4-5', '4-5', '6-7', '6-7', '8-9', '8-9', '10-11', '10-11']))
+        self.assertEqual(4, self.linux_cores(['0', '1', '2', '3']))
+        self.assertIsNone(self.linux_cores([]))
+
+    def test_mac_reads_physical_cpu(self):
+        """macOS는 sysctl의 물리 CPU 수를 쓴다"""
+        with mock.patch.object(run.platform, 'system', return_value='Darwin'), \
+                mock.patch.object(run, 'sysctl_value', return_value='8') as called:
+            self.assertEqual(8, run.physical_cores())
+        called.assert_called_once_with('hw.physicalcpu')
 
 
 class SwapUsageTest(unittest.TestCase):
