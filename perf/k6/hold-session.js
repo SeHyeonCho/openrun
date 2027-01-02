@@ -61,6 +61,9 @@ function buildOptions() {
             thresholds[`sent_requests{phase:${phase},kind:${kind}}`] = ['count>=0'];
         }
     }
+    for (const status of ['201', '409']) {
+        thresholds[`http_req_duration{kind:hold,status:${status}}`] = ['max>=0'];
+    }
     for (const phase of ['warmup', 'rush', 'after']) {
         for (const group of ['warmup', 'read', 'hold', 'write', 'login']) {
             thresholds[`sent_requests{phase:${phase},group:${group}}`] = ['count>=0'];

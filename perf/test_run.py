@@ -700,6 +700,23 @@ class DurationLinesTest(unittest.TestCase):
         self.assertFalse(any(line.startswith('| login |') or line.startswith('| warmup |') for line in lines))
         self.assertTrue(any(line.startswith('| hold |') for line in lines))
 
+    def test_hold_split_by_outcome(self):
+        """선점은 전체 다음에 성공과 거절을 나눠 적고, 나눈 지표가 없던 예전 요약에는 그 줄을 내지 않는다"""
+        def rows(extra):
+            summary = k6_summary(hold_5xx=0, hold_no_response=0)
+            summary['metrics']['http_req_duration{kind:confirm}'] = {'values': self.stats(30)}
+            summary['metrics'].update(extra)
+            lines, _ = run.duration_lines([{'metrics': run.metrics_of(summary, 60)}])
+            return [line.split(' | ')[:2] + [line.split(' | ')[3]] for line in lines[2:]]
+
+        self.assertEqual([['| hold', '100 (100~100)', '82.0 (82.0~82.0)'],
+                          ['| hold(성공 201)', '60 (60~60)', '15.0 (15.0~15.0)'],
+                          ['| hold(거절 409)', '40 (40~40)', '59.0 (59.0~59.0)'],
+                          ['| confirm', '30 (30~30)', '80.0 (80.0~80.0)']],
+                         rows({'http_req_duration{kind:hold,status:201}': {'values': self.stats(60, p95=15.0)},
+                               'http_req_duration{kind:hold,status:409}': {'values': self.stats(40, p95=59.0)}}))
+        self.assertEqual(['| hold', '| confirm'], [name for name, *_ in rows({})])
+
     def test_timeout_share_fills_percentile(self):
         """제한 시간에 걸린 요청 비율이 백분위 꼬리를 채우면, 기록된 값이 10초보다 짧아도 "10초 이상"으로 적는다"""
         valid = [{'metrics': {'durations_ms': {'hold': self.stats(100, p95=9995.7, p99=9999.0)}},
