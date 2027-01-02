@@ -1314,6 +1314,17 @@ class MemoryLimitDefaultTest(unittest.TestCase):
                 self.assertIsNone(run.memory_bytes())
         self.assertEqual(3072, self.limit(None))
 
+    def test_limit_is_written_in_results(self):
+        """상한은 장비와 옵션에 따라 달라지므로 결과 요약에 적는다. 기록하지 않던 예전 반복은 확인하지 못했다고 적는다"""
+        for recorded, text in [({'k6_memory_limit_mb': 8192}, '- k6: k6 v2.4.0, 메모리 상한 8192MB'),
+                               ({}, '- k6: k6 v2.4.0, 메모리 상한 확인 못 함')]:
+            runs = [{'n': 1, 'verdict': 'invalid', 'buyers': 1, 'sessions': 1, 'commit': 'abcdef1234', 'started_at': 's',
+                     'aggregated_at': 'e', 'server_failures': [], 'invalid': ['x'], 'id': 'r1', **recorded}]
+            with self.subTest(text):
+                self.assertIn(text, run.render_markdown(
+                    mock.Mock(seat_type='RESERVED'), {'seats': 1, 'r': 1, 'b': 1, 'w': 1}, 'x', runs,
+                    environment_values(k6='k6 v2.4.0')).splitlines())
+
     def test_option_overrides_default(self):
         """값을 직접 넘기면 장비 메모리와 상관없이 그 값을 쓴다"""
         self.assertEqual(8192, self.limit(8 * 1024 ** 3, '--k6-memory-limit-mb', '8192'))

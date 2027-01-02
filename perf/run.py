@@ -281,7 +281,8 @@ def run_once(args, preset, jar, label, n):
            'commit': git_head(), 'branch': git_branch(),
            'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
-           'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'server_failures': [], 'invalid': []}
+           'w': preset['w'], 'buyers': buyers, 'sessions': sessions, 'k6_memory_limit_mb': args.k6_memory_limit_mb,
+           'server_failures': [], 'invalid': []}
 
     require_port_free()
     token = loadtest_token()
@@ -1346,7 +1347,7 @@ def render_markdown(args, preset, label, runs, env):
              f'- DB: MySQL {env["mysql"]}(Docker가 쓸 수 있는 CPU {known(env["docker_cpus"], "개")}·'
              f'메모리 {gigabytes(env["docker_memory_gb"])}), '
              f'DB 기본 잠금 대기(innodb_lock_wait_timeout) {env["innodb_lock_wait_timeout"]}초, 버퍼 풀 {env["innodb_buffer_pool_mb"]}MB',
-             f'- k6: {known(env["k6"])}',
+             f'- k6: {known(env["k6"])}, 메모리 상한 {known(runs[0].get("k6_memory_limit_mb"), "MB")}',
              f'- 서버 지표: {metrics_collection_text(runs)}', '', '## 반복별 판정', '',
              '| 반복 | 판정 | 서버 실패 | 무효 사유 | k6 CPU 최대 | k6 메모리 최대 | 정상 종료 |',
              '|---|---|---|---|---|---|---|']
