@@ -443,8 +443,8 @@ class StopK6WithAppTest(unittest.TestCase):
 AGGREGATED = run.parse_time('2026-12-07 10:10:00')
 
 
-def order_seat(order_id, buyer_id, status, created, seat_id, updated='2026-12-07 10:09:00', held='2026-12-07 10:02:00'):
-    return [str(order_id), str(buyer_id), status, f'2026-12-07 {created}', updated, held, str(seat_id)]
+def order_seat(order_id, buyer_id, status, held_at, seat_id, updated='2026-12-07 10:09:00', held='2026-12-07 10:02:00'):
+    return [str(order_id), str(buyer_id), status, f'2026-12-07 {held_at}', updated, held, str(seat_id)]
 
 
 class InvariantCountTest(unittest.TestCase):
@@ -499,6 +499,24 @@ class InvariantCountTest(unittest.TestCase):
         rows = [order_seat(1, 10, 'HELD', '10:09:00', 7, held='2026-12-07 10:11:00'),
                 order_seat(2, 11, 'HELD', '10:09:30', 7, held='2026-12-07 10:11:30')]
         self.assertEqual((1, 0), self.count(rows))
+
+    def test_spans_start_when_seat_is_held(self):
+        """보유 구간은 주문을 저장한 시각이 아니라 좌석을 잡은 시각에 시작한다. 주문을 먼저 저장하고 좌석을 기다리는 방식에서, 앞 주문의
+        취소를 기다렸다가 잡은 좌석을 겹친 것으로 세지 않는다"""
+        queries = []
+
+        def mysql(query):
+            queries.append(query)
+            return [['4']] if 'max_seats_per_user' in query else []
+
+        with tempfile.TemporaryDirectory() as run_dir, mock.patch.object(run, 'mysql', side_effect=mysql):
+            run.invariant_counts(1, '2026-12-07T10:10:00+00:00', run_dir)
+            run.sold_out_seconds(1, 3, 0, '2026-12-07T10:10:00+00:00')
+        spans = [query for query in queries if 'order_seat' in query]
+        self.assertEqual(2, len(spans))
+        for query in spans:
+            self.assertIn('os.created_at', query)
+            self.assertNotIn('o.created_at', query)
 
     def test_no_orders(self):
         """주문이 없으면 0건이다"""
