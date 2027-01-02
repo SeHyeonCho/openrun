@@ -210,6 +210,19 @@ class LoadTestTokenTest(unittest.TestCase):
                 run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123', **extra)
             self.assertIn(f'--openrun.seat-lock.reserved={expected}', popen.call_args.args[0])
 
+    def test_app_gets_chosen_pool_size(self):
+        """앱 실행 명령에 고른 커넥션 풀 크기를 넘기고, 고르지 않으면 지금 설정(10)을 넘긴다"""
+        app = mock.Mock(pid=4242)
+        app.poll.return_value = None
+        unauthorized = run.urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        for extra, expected in [({}, 10), ({'pool_size': 40}, 40)]:
+            with tempfile.TemporaryDirectory() as run_dir, \
+                    mock.patch.object(run.subprocess, 'Popen', return_value=app) as popen, \
+                    mock.patch.object(run.urllib.request, 'urlopen', side_effect=unauthorized), \
+                    mock.patch.object(run, 'listening_pids', return_value={4242}):
+                run.start_app({}, 'app.jar', run_dir, '127.0.0.1', 'secret-token-0123456789abcdef0123', **extra)
+            self.assertIn(f'--spring.datasource.hikari.maximum-pool-size={expected}', popen.call_args.args[0])
+
     def test_app_gets_token_only_through_environment(self):
         """앱 실행 명령 인자에는 키가 없고 환경변수에만 있다"""
         app = mock.Mock(pid=4242)
@@ -857,6 +870,33 @@ class ClippedPercentileTest(unittest.TestCase):
         self.assertNotIn(run.TIMEOUT_NOTE, text)
 
 
+class PoolSizeResultTest(unittest.TestCase):
+    """커넥션 풀 크기를 바꾼 결과는 지금 설정의 결과와 이름이 다르고, 표에 그 크기가 남는다."""
+
+    def test_label_has_changed_pool_size(self):
+        """기본 크기(10)가 아니면 이름 끝에 크기를 붙인다. 직접 정한 이름도 같다"""
+        preset = {'r': 10, 'w': 10}
+        for label, pool_size, expected in [(None, 10, 'stress-r10-w10'), (None, 20, 'stress-r10-w10-pool20'),
+                                           ('stress-pc', 10, 'stress-pc'), ('stress-pc', 5, 'stress-pc-pool5')]:
+            args = mock.Mock(scenario='stress', label=label, pool_size=pool_size)
+            self.assertEqual(expected, run.result_label(args, preset))
+
+    def test_table_names_measured_pool_size(self):
+        """서버 지표 표에는 잰 크기를 적고, 크기를 기록하지 않은 예전 반복은 10으로 적는다"""
+        peaks = {key: 1.0 for key, _, _ in run.RUSH_PEAKS}
+        for extra, expected in [({'pool_size': 40}, '(40개 중)'), ({}, '(10개 중)')]:
+            text = '\n'.join(run.rush_peak_lines([{'n': 1, 'rush_start': 'a', 'rush_end': 'b', 'server_peaks': peaks, **extra}]))
+            self.assertIn(f'| 커넥션 풀 사용 중 최대{expected} | 1 |', text)
+            self.assertNotIn('{pool}', text)
+
+    def test_queries_take_rush_seconds(self):
+        """지표 질의에는 러시 길이가 빠짐없이 들어간다"""
+        for key, _, query in run.RUSH_PEAKS:
+            filled = query.replace('{w}', '10')
+            self.assertIn('[10s]', filled, key)
+            self.assertNotIn('{w', filled, key)
+
+
 class PeakTextTest(unittest.TestCase):
     """서버 지표 표의 건수는 increase 외삽으로 소수가 나와 반올림하고, 다른 값은 그대로 적는다."""
 
@@ -1459,7 +1499,7 @@ class LostValueVerdictTest(unittest.TestCase):
                      'require_started_app_listening', 'judge_summary']:
             replaced[name] = mock.Mock()
         preset = {'seats': 4, 'rows': 1, 'columns': 4, 'r': 1, 'b': 1.2, 'w': 10}
-        args = mock.Mock(seat_type='RESERVED', seat_lock='for-update', k6_memory_limit_mb=3072)
+        args = mock.Mock(seat_type='RESERVED', seat_lock='for-update', pool_size=10, k6_memory_limit_mb=3072)
         with tempfile.TemporaryDirectory() as out, mock.patch.multiple(
                 run, OUT_DIR=out, git_head=mock.Mock(return_value='abc'), git_branch=mock.Mock(return_value='b'),
                 git_dirty=mock.Mock(return_value=False), spawn=mock.Mock(return_value=mock.Mock(returncode=0)),

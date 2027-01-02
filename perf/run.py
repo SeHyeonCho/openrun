@@ -82,7 +82,12 @@ MAX_PROMETHEUS_RESPONSE_BYTES = 1_000_000
 COLLECTION_DEADLINE_SECONDS = 60
 COLLECTION_GRACE_SECONDS = 5
 RUSH_PEAKS = [
-    ('pool_active', '커넥션 풀 사용 중 최대(10개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
+    ('pool_active', '커넥션 풀 사용 중 최대({pool}개 중)', f'max(max_over_time(hikaricp_connections_active{{{APP}}}[{{w}}s]))'),
+    ('pool_used', '커넥션 풀 사용 중 평균(개, 근삿값)',
+     f'sum(increase(hikaricp_connections_usage_seconds_sum{{{APP}}}[{{w}}s])) / {{w}}'),
+    ('pool_usage_ms', '커넥션을 한 번 쥔 시간 평균(ms)',
+     f'sum(increase(hikaricp_connections_usage_seconds_sum{{{APP}}}[{{w}}s])) / '
+     f'sum(increase(hikaricp_connections_usage_seconds_count{{{APP}}}[{{w}}s])) * 1000'),
     ('pool_pending', '커넥션 풀 연결을 기다린 요청 최대', f'max(max_over_time(hikaricp_connections_pending{{{APP}}}[{{w}}s]))'),
     ('pool_acquire_p99_ms', '연결 획득 시간 p99(ms)',
      f'histogram_quantile(0.99, sum by (le) (increase(hikaricp_connections_acquire_seconds_bucket{{{APP}}}[{{w}}s]))) * 1000'),
@@ -93,6 +98,7 @@ RUSH_PEAKS = [
      f'max(max_over_time(tomcat_connections_current_connections{{{APP}}}[{{w}}s]))'),
     ('app_cpu', '앱 프로세스 CPU 최대(%)', f'max(max_over_time(process_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
     ('system_cpu', '장비 전체 CPU 최대(%)', f'max(max_over_time(system_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
+    ('system_cpu_avg', '장비 전체 CPU 평균(%)', f'avg(avg_over_time(system_cpu_usage{{{APP}}}[{{w}}s])) * 100'),
     ('gc_pause_total_ms', 'GC 멈춤 합계(ms)', f'sum(increase(jvm_gc_pause_seconds_sum{{{APP}}}[{{w}}s])) * 1000'),
     ('mysql_threads_running', 'MySQL 실행 중 스레드 최대',
      'max(max_over_time(mysql_global_status_threads_running{job="mysql"}[{w}s]))'),
@@ -178,9 +184,9 @@ def main():
         sys.exit('경계 탐색은 --r, 민감도는 --r와 --w가 필요하다')
     require_java()
     require_mysql()
-    env = environment() if args.record else None
+    env = environment(args.pool_size) if args.record else None
     jar = build_jar()
-    label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
+    label = result_label(args, preset)
     runs = []
     for n in range(1, args.repeat + 1):
         print(f'== {label} {args.seat_type} {n}/{args.repeat}', flush=True)
@@ -190,12 +196,20 @@ def main():
     print(json.dumps([summary_line(run) for run in runs], ensure_ascii=False, indent=2))
 
 
+def result_label(args, preset):
+    """측정 ID와 결과 파일에 쓸 이름. 풀 크기를 바꾼 결과가 지금 설정의 결과와 섞이지 않게 크기를 붙인다."""
+    label = args.label or f'{args.scenario}-r{preset["r"]}-w{preset["w"]}'
+    return label if args.pool_size == POOL_SIZE else f'{label}-pool{args.pool_size}'
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scenario', choices=PRESETS.keys(), required=True)
     parser.add_argument('--seat-type', choices=['RESERVED', 'GENERAL'], required=True)
     parser.add_argument('--seat-lock', choices=SEAT_LOCKS.keys(), default=DEFAULT_SEAT_LOCK,
                         help='지정석 선점의 좌석 잠금 방식(앱 설정 openrun.seat-lock.reserved). 자유석 측정에는 쓰지 않는다')
+    parser.add_argument('--pool-size', type=int, default=POOL_SIZE,
+                        help='앱의 커넥션 풀 최대 크기. 기본값이 아니면 결과 이름에 크기를 붙인다')
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--r', type=float)
     parser.add_argument('--w', type=int)
@@ -277,7 +291,7 @@ def run_once(args, preset, jar, label, n):
     sessions = round(preset['seats'] * preset['r'] * preset['b'])
     if preset.get('buyers_override'):
         sessions = max(buyers, round(buyers * preset['b']))
-    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'seat_lock': args.seat_lock,
+    run = {'id': run_id, 'n': n, 'started_at': iso_now(), 'seat_lock': args.seat_lock, 'pool_size': args.pool_size,
            'commit': git_head(), 'branch': git_branch(),
            'dirty': git_dirty(), 'seats': preset['seats'],
            'rows': preset['rows'], 'columns': preset['columns'], 'r': preset['r'], 'b': preset['b'],
@@ -289,7 +303,7 @@ def run_once(args, preset, jar, label, n):
     # 앱과 k6는 띄우는 순간 이 목록에 담겨, 그 뒤 어디서 예외·중단이 나도 finally가 끈다
     children = {}
     try:
-        app = start_app(children, jar, run_dir, args.management_address, token, args.seat_lock)
+        app = start_app(children, jar, run_dir, args.management_address, token, args.seat_lock, args.pool_size)
         k6_cmd = k6_command(run_dir, args.seat_type, preset, buyers, sessions)
         with open(os.path.join(run_dir, 'k6.log'), 'w') as k6_log:
             # 준비 확인 뒤 k6를 띄우기까지의 틈을 줄이려고 띄우기 직전에 다시 보고, 감시는 띄우자마자 시작한다
@@ -507,13 +521,13 @@ def k6_environment(token):
     return env
 
 
-def start_app(children, jar, run_dir, management_address, token, seat_lock=DEFAULT_SEAT_LOCK):
+def start_app(children, jar, run_dir, management_address, token, seat_lock=DEFAULT_SEAT_LOCK, pool_size=POOL_SIZE):
     """앱을 띄워 정리 목록에 담고 준비될 때까지 기다린다. 준비 확인이 어떤 예외나 중단으로 끝나도 앱은 이미 목록에 있어
     run_once의 정리가 끈다."""
     with open(os.path.join(run_dir, 'app.log'), 'w') as log:
         app = spawn(children, 'app',
                     [java_command(), *JVM_OPTIONS, '-jar', jar, '--spring.profiles.active=local,loadtest',
-                     f'--spring.datasource.hikari.maximum-pool-size={POOL_SIZE}',
+                     f'--spring.datasource.hikari.maximum-pool-size={pool_size}',
                      f'--server.tomcat.threads.max={TOMCAT_THREADS}', f'--server.address={APP_ADDRESS}',
                      f'--spring.datasource.hikari.connection-timeout={CONNECTION_TIMEOUT_MS}',
                      f'--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_SECONDS}',
@@ -1220,7 +1234,7 @@ def as_int(text):
         return None
 
 
-def environment():
+def environment(pool_size=POOL_SIZE):
     """부하 측정 명세 4절의 기록할 환경. 측정을 시작하기 전에 한 번 읽어, 읽는 데 실패하면 측정 전에 드러나게 한다.
     장비 값은 읽지 못하면 None으로 두고 결과 요약에 "확인 못 함"으로 적는다."""
     mysql_settings = mysql('SELECT VERSION(), @@innodb_lock_wait_timeout, @@innodb_buffer_pool_size')[0]
@@ -1238,7 +1252,7 @@ def environment():
         'k6_and_server_same_machine': True,
         'jvm_options': JVM_OPTIONS,
         'max_heap_mb': int(heap.group(1)) // 1024 // 1024 if heap else None,
-        'pool_size': POOL_SIZE,
+        'pool_size': pool_size,
         'tomcat_threads': TOMCAT_THREADS,
         'connection_timeout_ms': CONNECTION_TIMEOUT_MS,
         'lock_wait_seconds': LOCK_WAIT_SECONDS,
@@ -1447,9 +1461,10 @@ def rush_peak_lines(runs):
               '| 지표 | ' + ' | '.join(column(run) for run in collected) + ' |',
               '|---|' + '---|' * len(collected),
               '| 앱 지표 수집 성공(러시 동안 / 기대 횟수) | ' + ' | '.join(coverage_cell(run) for run in collected) + ' |']
+    pool_size = runs[0].get('pool_size', POOL_SIZE)
     for key, label, _ in RUSH_PEAKS:
         values = [run['server_peaks'].get(key) for run in collected]
-        lines.append(f'| {label} | ' + ' | '.join(peak_text(key, v) for v in values) + ' |')
+        lines.append(f'| {label.format(pool=pool_size)} | ' + ' | '.join(peak_text(key, v) for v in values) + ' |')
     return lines
 
 
