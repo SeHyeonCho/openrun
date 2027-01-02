@@ -1264,7 +1264,7 @@ def cores_text(env):
         return f'운영체제에 보이는 CPU {known(env["threads"], "개")}'
     detail = (f'(성능 {env["performance_cores"]}·효율 {env["efficiency_cores"]})'
               if env['performance_cores'] and env['efficiency_cores'] else '')
-    threads = f' {env["threads"]}스레드' if env['threads'] != env['cores'] else ''
+    threads = f' {env["threads"]}스레드' if env['threads'] not in (None, env['cores']) else ''
     return f'{env["cores"]}코어{detail}{threads}'
 
 

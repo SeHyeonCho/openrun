@@ -1007,8 +1007,9 @@ class MachineTextTest(unittest.TestCase):
         self.assertIn(', 4코어, 메모리 16GB, ', self.machine(cores=4, threads=4, memory_gb=16.0))
 
     def test_unknown_cores_are_named_as_seen(self):
-        """물리 코어 수를 읽지 못하면 코어라고 쓰지 않고 운영체제에 보이는 수라고 적는다"""
+        """물리 코어 수를 읽지 못하면 코어라고 쓰지 않고 운영체제에 보이는 수라고 적는다. 스레드 수만 읽지 못하면 코어 수만 적는다"""
         self.assertIn(', 운영체제에 보이는 CPU 12개, ', self.machine(cores=None))
+        self.assertIn(', 6코어, 메모리 ', self.machine(threads=None))
 
     def test_wsl_values_are_marked(self):
         """WSL2에서 읽은 메모리, CPU 사용률, 스왑은 가상 머신의 것이라고 적고, 그 밖에서는 적지 않는다"""
