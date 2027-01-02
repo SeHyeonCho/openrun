@@ -1010,7 +1010,8 @@ def hold_end(status, updated_at, held_until, aggregated):
     return min(parse_time(held_until), aggregated)
 
 
-ORDER_SEAT_COLUMNS = ['order_id', 'buyer_id', 'status', 'created_at', 'updated_at', 'held_until', 'seat_id']
+# seat_held_at은 좌석을 잡은 시각(order_seat.created_at)이다. 주문의 created_at은 좌석을 잡기 전일 수 있다(부하 측정 명세 5.1절)
+ORDER_SEAT_COLUMNS = ['order_id', 'buyer_id', 'status', 'seat_held_at', 'updated_at', 'held_until', 'seat_id']
 
 
 def invariant_counts(showtime_id, aggregated_at, run_dir):
@@ -1018,7 +1019,7 @@ def invariant_counts(showtime_id, aggregated_at, run_dir):
     주문·좌석 행을 run_dir/order_seats.tsv로 남겨, 세는 방식을 바꿨을 때 다시 셀 수 있게 한다. 먼저 세고 나서
     저장하므로, 저장만 실패해도 이미 센 건수는 돌려준다."""
     rows = mysql(f"""
-        SELECT o.id, o.buyer_id, o.status, o.created_at, o.updated_at, o.held_until, os.seat_id
+        SELECT o.id, o.buyer_id, o.status, os.created_at, o.updated_at, o.held_until, os.seat_id
         FROM orders o JOIN order_seat os ON os.order_id = o.id
         WHERE o.showtime_id = {int(showtime_id)}""")
     limit = int(mysql(f'SELECT max_seats_per_user FROM showtime WHERE id = {int(showtime_id)}')[0][0])
@@ -1040,12 +1041,12 @@ def invariant_counts(showtime_id, aggregated_at, run_dir):
 
 
 def count_invariant_violations(rows, aggregated, limit):
-    """rows는 ORDER_SEAT_COLUMNS 순서의 (주문, 구매자, 상태, created_at, updated_at, held_until, 좌석)이다.
+    """rows는 ORDER_SEAT_COLUMNS 순서의 (주문, 구매자, 상태, 좌석을 잡은 시각, updated_at, held_until, 좌석)이다.
     선점 중첩은 같은 좌석에서 보유 구간이 겹친 주문 쌍의 수, 1인 한도 초과는 같은 시각에 가진 좌석 수가
     한도를 넘은 적이 있는 구매자 수다. 한 구간이 끝나는 시각에 다른 구간이 시작하면 겹치지 않는다."""
     by_seat, by_buyer = {}, {}
-    for order_id, buyer_id, status, created_at, updated_at, held_until, seat_id in rows:
-        span = (parse_time(created_at), hold_end(status, updated_at, held_until, aggregated))
+    for order_id, buyer_id, status, seat_held_at, updated_at, held_until, seat_id in rows:
+        span = (parse_time(seat_held_at), hold_end(status, updated_at, held_until, aggregated))
         by_seat.setdefault(seat_id, []).append(span)
         orders = by_buyer.setdefault(buyer_id, {})
         orders[order_id] = (span, orders.get(order_id, (span, 0))[1] + 1)
@@ -1069,14 +1070,14 @@ def peak_held(spans_with_counts):
 def sold_out_seconds(showtime_id, seats, rush_start_ms, aggregated_at):
     """부하 측정 명세 5.1절의 보유 구간으로 셌을 때 잡혀 있는 좌석이 처음 S석이 된 시각(러시 시작 기준)."""
     rows = mysql(f"""
-        SELECT o.status, o.created_at, o.updated_at, o.held_until, COUNT(os.seat_id)
+        SELECT o.status, MAX(os.created_at), o.updated_at, o.held_until, COUNT(os.seat_id)
         FROM orders o JOIN order_seat os ON os.order_id = o.id
         WHERE o.showtime_id = {int(showtime_id)}
-        GROUP BY o.id, o.status, o.created_at, o.updated_at, o.held_until""")
+        GROUP BY o.id, o.status, o.updated_at, o.held_until""")
     aggregated = parse_time(aggregated_at)
     events = []
-    for status, created, updated, held_until, count in rows:
-        start, end = parse_time(created), hold_end(status, updated, held_until, aggregated)
+    for status, seats_held_at, updated, held_until, count in rows:
+        start, end = parse_time(seats_held_at), hold_end(status, updated, held_until, aggregated)
         events.append((start, int(count)))
         events.append((end, -int(count)))
     held_now = 0

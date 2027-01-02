@@ -30,4 +30,12 @@ public interface OrderSeatRepository extends JpaRepository<OrderSeat, Long> {
 
     @Query("select os.seat.id from OrderSeat os where os.order.id = :orderId order by os.seat.id")
     List<Long> findSeatIdsByOrderId(@Param("orderId") Long orderId);
+
+    @Query("""
+            select distinct os.order.id from OrderSeat os
+            where os.seat.id in :seatIds
+              and os.order.status = com.openrun.reservation.booking.domain.OrderStatus.HELD
+              and os.order.heldUntil <= :now
+            """)
+    List<Long> findHoldExpiredOrderIdsBySeatIds(@Param("seatIds") List<Long> seatIds, @Param("now") Instant now);
 }
